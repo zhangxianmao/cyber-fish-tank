@@ -17,6 +17,42 @@ float RandF(float lo, float hi) {
     return lo + (static_cast<float>(esp_random() & 0xFFFFU) / 65535.0f) * (hi - lo);
 }
 
+// 按品种区分真实游动速度区间（同品种内部也会叠加大幅个体随机差异！）
+void GetSpeciesSpeedRange(assets::AssetId id, float& out_min, float& out_max, bool& out_hover_prone) {
+    out_hover_prone = false;
+    switch (id) {
+        // 慢速悬停/优雅观赏型
+        case assets::AssetId::kFishBoxfish:
+            out_min = 13.0f; out_max = 26.0f; out_hover_prone = true; break;
+        case assets::AssetId::kFishCardinalfish:
+            out_min = 14.0f; out_max = 29.0f; out_hover_prone = true; break;
+        case assets::AssetId::kFishDiscus:
+            out_min = 16.0f; out_max = 31.0f; out_hover_prone = true; break;
+        case assets::AssetId::kFishAngelfish:
+            out_min = 17.0f; out_max = 33.0f; out_hover_prone = true; break;
+        case assets::AssetId::kFishGoldfish:
+            out_min = 19.0f; out_max = 36.0f; break;
+        // 中速灵动型
+        case assets::AssetId::kFishClownfish:
+            out_min = 23.0f; out_max = 45.0f; break;
+        case assets::AssetId::kFishButterflyfish:
+            out_min = 25.0f; out_max = 46.0f; out_hover_prone = true; break;
+        case assets::AssetId::kFishCorydoras:
+            out_min = 22.0f; out_max = 42.0f; break;
+        // 高速敏捷型
+        case assets::AssetId::kFishYellowTang:
+            out_min = 34.0f; out_max = 60.0f; break;
+        case assets::AssetId::kFishGuppy:
+            out_min = 36.0f; out_max = 66.0f; break;
+        case assets::AssetId::kFishBlueTang:
+            out_min = 42.0f; out_max = 76.0f; break;
+        case assets::AssetId::kFishNeonTetra:
+            out_min = 45.0f; out_max = 80.0f; break;
+        default:
+            out_min = 26.0f; out_max = 50.0f; break;
+    }
+}
+
 void DrawSoftGroundShadowBuf(uint16_t* dst_buf, int dst_w, int dst_h,
                              int cx, int cy, int rx, int ry,
                              uint16_t shadow_color, uint8_t peak_alpha) {
@@ -113,6 +149,8 @@ enum class RenderKind : uint8_t {
     kBenthic,
     kSwimmer,
     kShark,
+    kWhaleMom,
+    kWhaleCalf,
 };
 
 struct RenderItem {
@@ -188,8 +226,28 @@ bool RealisticTank::Init(int width, int height) {
     replenish_timer_ = 0.0f;
     benthic_refresh_timer_ = RandF(18.0f, 30.0f);
 
-    ESP_LOGI(kTag, "3D Aquarium ready | Biome=%s | Fish=%d | Benthic=%d | Shark in %.1fs",
-             CurrentBiomeName(), EdibleFishCount(), BenthicCount(), shark_.cooldown_sec);
+    // 鲸鲨母子：开机后 10~15 秒首次优雅现身，之后每随机 28~55 秒游过一次
+    whale_pair_ = {};
+    whale_pair_.active = false;
+    whale_pair_.cooldown_sec = RandF(10.0f, 15.0f);
+
+    // 初始化 24 颗 3D 浮游微尘
+    for (int i = 0; i < kMaxDust; ++i) {
+        const float wz = RandF(190.0f, 460.0f);
+        const float hv = (width_ * 0.5f) * (wz / kFocalLen);
+        dust_[i] = {
+            RandF(-hv, hv),
+            RandF(-62.0f, 82.0f),
+            wz,
+            RandF(-4.5f, 4.5f),
+            RandF(-2.0f, 3.0f),
+            RandF(0.0f, 6.28f),
+        };
+    }
+
+    ESP_LOGI(kTag, "3D Aquarium ready | Biome=%s | Fish=%d | Benthic=%d | Shark in %.1fs | WhalePair in %.1fs",
+             CurrentBiomeName(), EdibleFishCount(), BenthicCount(),
+             shark_.cooldown_sec, whale_pair_.cooldown_sec);
     return true;
 }
 
@@ -323,8 +381,8 @@ assets::AssetId RealisticTank::PickEdibleFishAsset() const {
 void RealisticTank::PopulateInitialEcosystem() {
     for (auto& s : swimmers_) s.active = false;
 
-    // 1. 初始 12 条可捕食写实鱼分布在真 3D 水体各深度
-    for (int i = 0; i < 12; ++i) {
+    // 1. 开机直接铺满 50 条可捕食写实鱼，均匀分布在整个宽阔 3D 水域（含左右延展水区）
+    for (int i = 0; i < kMaxEdibleFish; ++i) {
         SpawnEdibleFish(false);
     }
 
@@ -357,9 +415,18 @@ bool RealisticTank::SpawnEdibleFish(bool from_edge) {
     f.is_bottom = (f.asset_id == assets::AssetId::kFishCorydoras);
 
     f.wz = RandF(205.0f, 445.0f);
-    f.base_scale = RandF(0.90f, 1.08f);
+    f.base_scale = RandF(0.88f, 1.12f);
     f.facing_right = (esp_random() & 1U) == 0;
-    f.cruise_speed = f.is_bottom ? RandF(26.0f, 40.0f) : RandF(34.0f, 62.0f);
+
+    // 分品种基础速度 + 强烈个体差异（同品种里也有慢吞吞的懒鱼和爱冲刺的快鱼！）
+    float spd_min = 26.0f, spd_max = 50.0f;
+    bool hover_prone = false;
+    GetSpeciesSpeedRange(f.asset_id, spd_min, spd_max, hover_prone);
+    const float individual_factor = RandF(0.76f, 1.32f);
+    f.cruise_speed = std::clamp(RandF(spd_min, spd_max) * individual_factor, 11.0f, 92.0f);
+    f.cur_speed_mult = RandF(0.85f, 1.15f);
+    f.mood_timer = RandF(1.5f, 4.5f);
+    (void)hover_prone;
 
     const float min_wy = f.is_bottom ? -66.0f : -48.0f;
     const float max_wy = f.is_bottom ? -36.0f : 72.0f;
@@ -369,7 +436,8 @@ bool RealisticTank::SpawnEdibleFish(bool from_edge) {
     if (from_edge) {
         f.wx = f.facing_right ? (-half_vis_x - 36.0f) : (half_vis_x + 36.0f);
     } else {
-        f.wx = RandF(-half_vis_x * 0.85f, half_vis_x * 0.85f);
+        // 50 条鱼错落分布在宽阔 3D 水域（含左右屏外延展区），避免刚开机全挤在一块
+        f.wx = RandF(-half_vis_x * 1.25f, half_vis_x * 1.25f);
     }
 
     f.vx = f.facing_right ? f.cruise_speed : -f.cruise_speed;
@@ -672,6 +740,72 @@ void RealisticTank::EmitBiteBurst(float x, float y) {
     }
 }
 
+void RealisticTank::TriggerBiteShockwave(float bx, float by, float bz) {
+    // 鲨鱼张口吃鱼瞬间，周围一大片小鱼受惊爆发四散逃离一段距离！
+    constexpr float kShockRadius = 195.0f;
+    int startled = 0;
+    for (auto& f : swimmers_) {
+        if (!f.active || !f.is_edible_fish || f.being_eaten) continue;
+        const float dx = f.wx - bx;
+        const float dy = f.wy - by;
+        const float dz = f.wz - bz;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= kShockRadius * kShockRadius) continue;
+
+        const float dist = std::sqrt(d2) + 1.0f;
+        const float proximity = 1.0f - (dist / kShockRadius);  // 越近逃得越猛！
+        const float burst_spd = 138.0f + proximity * 78.0f;    // 138 ~ 216 爆发逃窜速度
+
+        // 若正好重叠则随机选逃跑方向，否则沿远离咬合点的 3D 射线猛窜
+        float nx = dx / dist;
+        float ny = dy / dist;
+        float nz = dz / dist;
+        if (dist < 8.0f) {
+            nx = (esp_random() & 1U) ? 0.85f : -0.85f;
+            ny = RandF(-0.35f, 0.45f);
+            nz = RandF(-0.35f, 0.35f);
+        }
+        // 给横向逃逸加权，视觉上“哗啦一下四散逃开一大段距离”更明显
+        nx = (nx >= 0.0f) ? std::max(0.45f, nx) : std::min(-0.45f, nx);
+        const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz) + 0.001f;
+
+        f.vx = (nx / nlen) * burst_spd;
+        f.vy = (ny / nlen) * (burst_spd * 0.65f);
+        f.vz = (nz / nlen) * (burst_spd * 0.70f);
+        f.facing_right = (f.vx >= 0.0f);
+        f.panic_timer = RandF(1.35f, 2.25f);  // 持续惊吓高速逃离 1.35~2.25 秒！
+        f.cur_speed_mult = 1.0f;
+
+        // 把新的漫游目标也推远，避免刚逃两步又立刻回头
+        f.tx = f.wx + (nx / nlen) * RandF(140.0f, 230.0f);
+        f.ty = std::clamp(f.wy + (ny / nlen) * 80.0f, -52.0f, 74.0f);
+        f.tz = std::clamp(f.wz + (nz / nlen) * 90.0f, 195.0f, 455.0f);
+        f.wander_timer = RandF(2.5f, 5.0f);
+
+        // 受惊小鱼吐一颗惊慌气泡
+        if (startled < 6) {
+            const auto proj = Project3D(f.wx, f.wy, f.wz);
+            if (proj.sx > 8 && proj.sx < width_ - 8) {
+                EmitBubble(static_cast<float>(proj.sx), static_cast<float>(proj.sy), 1);
+            }
+        }
+        ++startled;
+    }
+
+    // 沙滩上附近的螃蟹也会吓得横向快跑躲避
+    for (auto& b : benthic_) {
+        if (!b.active || b.kind != BenthicKind::kCrab) continue;
+        const float dx = b.wx - bx;
+        const float dz = b.wz - bz;
+        if (dx * dx + dz * dz < 160.0f * 160.0f) {
+            b.resting = false;
+            b.tx = b.wx + (dx >= 0.0f ? 110.0f : -110.0f);
+            b.action_timer = 2.0f;
+        }
+    }
+    ESP_LOGI(kTag, "Bite shockwave startled %d nearby fish!", startled);
+}
+
 int RealisticTank::PickEdiblePrey(float swx, float swy, float swz) const {
     int best = -1;
     float best_d2 = 1e12f;
@@ -718,22 +852,14 @@ void RealisticTank::StartSharkRaid() {
     shark_.hunt_total_sec = 0.0f;
     shark_.leave_right = from_left;
 
-    if (from_deep) {
-        shark_.wz = 475.0f;
-        shark_.wx = from_left ? -180.0f : 180.0f;
-        shark_.wy = RandF(-10.0f, 38.0f);
-        shark_.vx = from_left ? 68.0f : -68.0f;
-        shark_.vy = 0.0f;
-        shark_.vz = -75.0f;
-    } else {
-        shark_.wz = RandF(245.0f, 360.0f);
-        const float half_vis = (width_ * 0.5f) * (shark_.wz / kFocalLen);
-        shark_.wx = from_left ? (-half_vis - 88.0f) : (half_vis + 88.0f);
-        shark_.wy = RandF(-20.0f, 44.0f);
-        shark_.vx = from_left ? 85.0f : -85.0f;
-        shark_.vy = 0.0f;
-        shark_.vz = 0.0f;
-    }
+    // 统一从屏幕左/右侧外完全不可见处平滑游入（杜绝在屏幕正中凭空闪现！）
+    shark_.wz = from_deep ? RandF(385.0f, 430.0f) : RandF(240.0f, 340.0f);
+    const float half_vis = (width_ * 0.5f) * (shark_.wz / kFocalLen);
+    shark_.wx = from_left ? (-half_vis - 105.0f) : (half_vis + 105.0f);
+    shark_.wy = RandF(-16.0f, 44.0f);
+    shark_.vx = from_left ? 86.0f : -86.0f;
+    shark_.vy = 0.0f;
+    shark_.vz = from_deep ? -45.0f : 0.0f;
 
     shark_.prey_idx = PickEdiblePrey(shark_.wx, shark_.wy, shark_.wz);
     ESP_LOGI(kTag, "3D SHARK RAID (%s)! Prey=%d | EdibleFish=%d",
@@ -823,46 +949,62 @@ void RealisticTank::UpdateShark(float dt_sec) {
             }
         }
 
-        auto& prey = swimmers_[shark_.prey_idx];
         float mx = 0.0f, my = 0.0f, mz = 0.0f;
         get_mouth_3d(mx, my, mz);
 
-        const float dx = prey.wx - mx;
-        const float dy = prey.wy - my;
-        const float dz = prey.wz - mz;
-        const float dist3d = std::sqrt(dx * dx + dy * dy + dz * dz);
-        const bool prey_in_front = shark_.facing_right ? (prey.wx >= shark_.wx - 8.0f)
-                                                       : (prey.wx <= shark_.wx + 8.0f);
+        // 50 条鱼密集游动时，若途中正好有另一条小鱼撞到鲨鱼嘴前（< 32），立刻顺口锁定咬杀！
+        for (int j = 0; j < kMaxSwimmers; ++j) {
+            if (j == shark_.prey_idx || !swimmers_[j].active || !swimmers_[j].is_edible_fish) continue;
+            const auto& cand = swimmers_[j];
+            const bool in_front = shark_.facing_right ? (cand.wx >= shark_.wx + 6.0f)
+                                                      : (cand.wx <= shark_.wx - 6.0f);
+            if (!in_front) continue;
+            const float cdx = cand.wx - mx;
+            const float cdy = cand.wy - my;
+            const float cdz = (cand.wz - mz) * 0.65f;
+            if (cdx * cdx + cdy * cdy + cdz * cdz < 32.0f * 32.0f) {
+                shark_.prey_idx = j;
+                break;
+            }
+        }
+        auto& target_prey = swimmers_[shark_.prey_idx];
 
-        if (shark_.state == SharkState::kStalking && dist3d < 85.0f && prey_in_front) {
+        const float dx = target_prey.wx - mx;
+        const float dy = target_prey.wy - my;
+        const float dz = target_prey.wz - mz;
+        const float dist3d = std::sqrt(dx * dx + dy * dy + dz * dz * 0.45f);
+        const bool prey_in_front = shark_.facing_right ? (target_prey.wx >= shark_.wx - 4.0f)
+                                                       : (target_prey.wx <= shark_.wx + 4.0f);
+
+        if (shark_.state == SharkState::kStalking && dist3d < 95.0f && prey_in_front) {
             shark_.state = SharkState::kLunge;
             shark_.state_timer = 0.0f;
-        } else if (shark_.state == SharkState::kLunge && (dist3d > 125.0f || !prey_in_front)) {
+        } else if (shark_.state == SharkState::kLunge && (dist3d > 135.0f || !prey_in_front)) {
             shark_.state = SharkState::kStalking;
             shark_.state_timer = 0.0f;
         }
 
         const float base_spd = (shark_.state == SharkState::kLunge)
-                                   ? std::min(210.0f, 165.0f + shark_.hunt_total_sec * 8.0f)
-                                   : std::min(130.0f, 92.0f + shark_.hunt_total_sec * 6.0f);
-        const float inv_d = 1.0f / (dist3d + 0.001f);
+                                   ? std::min(245.0f, 185.0f + shark_.hunt_total_sec * 10.0f)
+                                   : std::min(155.0f, 112.0f + shark_.hunt_total_sec * 8.0f);
+        const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
         const float des_vx = dx * inv_d * base_spd;
-        const float des_vy = dy * inv_d * (base_spd * 0.80f);
-        const float des_vz = dz * inv_d * (base_spd * 0.90f);
+        const float des_vy = dy * inv_d * (base_spd * 0.85f);
+        const float des_vz = dz * inv_d * (base_spd * 0.95f);
 
-        const float steer = std::min(1.0f, dt_sec * (shark_.state == SharkState::kLunge ? 6.8f : 3.8f));
+        const float steer = std::min(1.0f, dt_sec * (shark_.state == SharkState::kLunge ? 8.5f : 5.2f));
         shark_.vx += (des_vx - shark_.vx) * steer;
         shark_.vy += (des_vy - shark_.vy) * steer;
         shark_.vz += (des_vz - shark_.vz) * steer;
 
         shark_.wx += shark_.vx * dt_sec;
-        shark_.wy = std::clamp(shark_.wy + shark_.vy * dt_sec, -48.0f, 66.0f);
-        shark_.wz = std::clamp(shark_.wz + shark_.vz * dt_sec, 195.0f, 475.0f);
+        shark_.wy = std::clamp(shark_.wy + shark_.vy * dt_sec, -52.0f, 68.0f);
+        shark_.wz = std::clamp(shark_.wz + shark_.vz * dt_sec, 195.0f, 465.0f);
 
-        const float body_dx = prey.wx - shark_.wx;
-        if (shark_.facing_right && body_dx < -40.0f && shark_.vx < -16.0f) {
+        const float body_dx = target_prey.wx - shark_.wx;
+        if (shark_.facing_right && body_dx < -30.0f && shark_.vx < -10.0f) {
             shark_.facing_right = false;
-        } else if (!shark_.facing_right && body_dx > 40.0f && shark_.vx > 16.0f) {
+        } else if (!shark_.facing_right && body_dx > 30.0f && shark_.vx > 10.0f) {
             shark_.facing_right = true;
         }
 
@@ -875,15 +1017,16 @@ void RealisticTank::UpdateShark(float dt_sec) {
         const float target_pitch = std::clamp((-shark_.vy) / std::max(38.0f, h_spd) * 0.34f, -0.24f, 0.24f);
         shark_.pitch_slope += (target_pitch - shark_.pitch_slope) * std::min(1.0f, dt_sec * 6.0f);
 
-        // 贴脸瞬间（3D 嘴距 < 30）才猛然张口扑咬！
-        if (dist3d < 30.0f && prey_in_front) {
+        // 贴脸瞬间（嘴距 < 36 且面向猎物）猛然张口咬合 + 触发周围鱼群大惊吓逃散！
+        if (dist3d < 36.0f && prey_in_front) {
             shark_.state = SharkState::kSnapBite;
             shark_.state_timer = 0.0f;
             shark_.jaws_open = true;
             shark_.prey_consumed = false;
             shark_.leave_right = shark_.facing_right;
-            prey.being_eaten = true;
-            shark_.vx = (shark_.facing_right ? 1.0f : -1.0f) * std::max(110.0f, std::fabs(shark_.vx));
+            target_prey.being_eaten = true;
+            shark_.vx = (shark_.facing_right ? 1.0f : -1.0f) * std::max(115.0f, std::fabs(shark_.vx));
+            TriggerBiteShockwave(target_prey.wx, target_prey.wy, target_prey.wz);
             return;
         }
 
@@ -949,24 +1092,95 @@ void RealisticTank::UpdateShark(float dt_sec) {
         }
     } else if (shark_.state == SharkState::kLeaving) {
         shark_.jaws_open = false;
-        const float exit_vx = shark_.leave_right ? 118.0f : -118.0f;
+        const float exit_vx = shark_.leave_right ? 115.0f : -115.0f;
         shark_.vx += (exit_vx - shark_.vx) * std::min(1.0f, dt_sec * 3.0f);
         shark_.vy *= 0.92f;
-        shark_.vz += (32.0f - shark_.vz) * std::min(1.0f, dt_sec * 2.0f);  // 优雅退回深水
+        // 深度柔和微退并限幅在 [210, 430]，绝不因 wz 越界而在屏幕中间凭空消失！
+        shark_.vz += (14.0f - shark_.vz) * std::min(1.0f, dt_sec * 2.0f);
         shark_.facing_right = shark_.leave_right;
         shark_.pitch_slope += (0.0f - shark_.pitch_slope) * std::min(1.0f, dt_sec * 5.0f);
-        shark_.yaw_squash += (0.95f - shark_.yaw_squash) * std::min(1.0f, dt_sec * 4.0f);
+        shark_.yaw_squash += (0.96f - shark_.yaw_squash) * std::min(1.0f, dt_sec * 4.0f);
         shark_.wx += shark_.vx * dt_sec;
         shark_.wy += shark_.vy * dt_sec;
-        shark_.wz = std::min(510.0f, shark_.wz + shark_.vz * dt_sec);
+        shark_.wz = std::clamp(shark_.wz + shark_.vz * dt_sec, 210.0f, 430.0f);
 
-        const float half_vis = (width_ * 0.5f) * (shark_.wz / kFocalLen);
-        if (shark_.wx < -half_vis - 105.0f || shark_.wx > half_vis + 105.0f || shark_.wz >= 505.0f) {
+        // 仅当整个鲨鱼身体彻底游出屏幕左/右边缘之外（sx < -95 或 > width_+95）才隐藏离场！
+        const auto exit_proj = Project3D(shark_.wx, shark_.wy, shark_.wz);
+        if ((shark_.leave_right && exit_proj.sx > width_ + 95) ||
+            (!shark_.leave_right && exit_proj.sx < -95)) {
             shark_.state = SharkState::kHidden;
             shark_.jaws_open = false;
             shark_.cooldown_sec = RandF(kSharkMinCooldownSec, kSharkMaxCooldownSec);
-            ESP_LOGI(kTag, "3D Shark vanished into the deep. Next ambush in %.1fs", shark_.cooldown_sec);
+            ESP_LOGI(kTag, "3D Shark swam cleanly off-screen. Next ambush in %.1fs", shark_.cooldown_sec);
         }
+    }
+}
+
+void RealisticTank::StartWhalePass() {
+    const bool from_left = (esp_random() & 1U) == 0;
+    whale_pair_.active = true;
+    whale_pair_.facing_right = from_left;
+    whale_pair_.mom_wz = RandF(365.0f, 415.0f);
+    whale_pair_.mom_wy = RandF(18.0f, 42.0f);
+    whale_pair_.mom_speed = RandF(24.0f, 32.0f);
+    whale_pair_.mom_wave = 0.0f;
+    whale_pair_.calf_wave = 1.6f;
+    whale_pair_.phase = RandF(0.0f, 6.28f);
+
+    const float half_vis = (width_ * 0.5f) * (whale_pair_.mom_wz / kFocalLen);
+    whale_pair_.mom_wx = from_left ? (-half_vis - 210.0f) : (half_vis + 210.0f);
+
+    const float trail_dx = from_left ? -78.0f : 78.0f;
+    whale_pair_.calf_wx = whale_pair_.mom_wx + trail_dx;
+    whale_pair_.calf_wy = whale_pair_.mom_wy - 22.0f;
+    whale_pair_.calf_wz = whale_pair_.mom_wz - 34.0f;
+
+    ESP_LOGI(kTag, "WHALE SHARK MOTHER & CALF gliding across from %s (wz=%.0f)!",
+             from_left ? "LEFT" : "RIGHT", whale_pair_.mom_wz);
+}
+
+void RealisticTank::UpdateWhalePair(float dt_sec) {
+    if (!kEnableWhalePair) {
+        whale_pair_.active = false;
+        return;
+    }
+    if (!whale_pair_.active) {
+        whale_pair_.cooldown_sec -= dt_sec;
+        if (whale_pair_.cooldown_sec <= 0.0f && shark_.state == SharkState::kHidden) {
+            StartWhalePass();
+        }
+        return;
+    }
+
+    whale_pair_.phase += dt_sec;
+    whale_pair_.mom_wave += dt_sec * 2.5f;
+    whale_pair_.calf_wave += dt_sec * 4.2f;
+
+    const float dir = whale_pair_.facing_right ? 1.0f : -1.0f;
+    whale_pair_.mom_wx += dir * whale_pair_.mom_speed * dt_sec;
+    // 舒缓的上下起伏弧线 + 远近 3D 缓弧（经过中央时略微游近镜头，更有立体巡游感）
+    const float mom_vy = std::sinf(whale_pair_.phase * 0.65f) * 8.5f;
+    whale_pair_.mom_wy = std::clamp(whale_pair_.mom_wy + mom_vy * dt_sec, 6.0f, 56.0f);
+    const float mom_vz = std::cosf(whale_pair_.phase * 0.35f) * 10.0f;
+    whale_pair_.mom_wz = std::clamp(whale_pair_.mom_wz + mom_vz * dt_sec, 310.0f, 435.0f);
+
+    const float target_calf_x = whale_pair_.mom_wx - dir * (74.0f + std::sinf(whale_pair_.phase * 0.85f) * 14.0f);
+    const float target_calf_y = whale_pair_.mom_wy - 20.0f + std::cosf(whale_pair_.phase * 1.05f) * 9.0f;
+    const float target_calf_z = whale_pair_.mom_wz - 32.0f + std::sinf(whale_pair_.phase * 0.65f) * 12.0f;
+    const float follow = std::min(1.0f, dt_sec * 2.1f);
+    whale_pair_.calf_wx += (target_calf_x - whale_pair_.calf_wx) * follow;
+    whale_pair_.calf_wy += (target_calf_y - whale_pair_.calf_wy) * follow;
+    whale_pair_.calf_wz += (target_calf_z - whale_pair_.calf_wz) * follow;
+
+    // 仅当母子双双彻底游出屏幕外才结束本次巡游
+    const auto mp = Project3D(whale_pair_.mom_wx, whale_pair_.mom_wy, whale_pair_.mom_wz);
+    const auto cp = Project3D(whale_pair_.calf_wx, whale_pair_.calf_wy, whale_pair_.calf_wz);
+    if ((whale_pair_.facing_right && mp.sx > width_ + 160 && cp.sx > width_ + 120) ||
+        (!whale_pair_.facing_right && mp.sx < -160 && cp.sx < -120)) {
+        whale_pair_.active = false;
+        whale_pair_.cooldown_sec = RandF(28.0f, 55.0f);
+        ESP_LOGI(kTag, "Whale Shark Mother & Calf departed cleanly. Next pass in %.1fs",
+                 whale_pair_.cooldown_sec);
     }
 }
 
@@ -999,8 +1213,9 @@ void RealisticTank::Update(float dt_sec) {
         }
     }
 
-    // 2. 更新 3D 大白鲨与沙滩底栖生物
+    // 2. 更新 3D 大白鲨、巨型鲸鲨母子与沙滩底栖生物
     UpdateShark(dt_sec);
+    UpdateWhalePair(dt_sec);
     UpdateBenthic(dt_sec);
 
     // 3. 更新 3D 鱼群与水母游动物理
@@ -1015,27 +1230,41 @@ void RealisticTank::Update(float dt_sec) {
             f.wave_phase += dt_sec * 22.0f;
             continue;
         }
-        if (f.panic_timer > 0.0f) f.panic_timer -= dt_sec;
+        // 惊吓逃离阶段：高速滑行逃出一段距离，前 0.9s 保持强爆发冲刺，随后平缓减速过渡回巡航
+        if (f.panic_timer > 0.0f) {
+            f.panic_timer -= dt_sec;
+            const float drag = (f.panic_timer > 0.75f) ? 0.985f : 0.955f;
+            f.vx *= std::powf(drag, dt_sec * 30.0f);
+            f.vy *= std::powf(0.94f, dt_sec * 30.0f);
+            f.vz *= std::powf(0.95f, dt_sec * 30.0f);
+        }
 
-        // 仅鱼类对鲨鱼产生 3D 惊慌逃散；水母淡定漂浮不受惊吓
-        if (shark_present && f.is_edible_fish) {
+        // 大白鲨逼近时：被锁定的猎物仅轻微慌乱（不会跑得比鲨鱼快导致吃不到），旁观鱼轻度避让，
+        // 真正的大规模爆发四散在鲨鱼张口咬合瞬间由 TriggerBiteShockwave 触发！
+        if (shark_present && f.is_edible_fish && f.panic_timer < 0.25f) {
+            const bool is_prey = (i == shark_.prey_idx);
+            const float sense_r = is_prey ? 52.0f : 76.0f;
             const float sdx = f.wx - shark_.wx;
             const float sdy = f.wy - shark_.wy;
             const float sdz = f.wz - shark_.wz;
             const float sd2 = sdx * sdx + sdy * sdy + sdz * sdz;
-            if (sd2 < 105.0f * 105.0f && sd2 > 1.0f) {
+            if (sd2 < sense_r * sense_r && sd2 > 1.0f) {
                 const float sd = std::sqrt(sd2);
-                const float flee_spd = 96.0f;
-                const float k = std::min(1.0f, dt_sec * 5.2f);
+                const float flee_spd = is_prey ? 58.0f : 96.0f;
+                const float k = std::min(1.0f, dt_sec * 4.5f);
                 f.vx += ((sdx / sd) * flee_spd - f.vx) * k;
-                f.vy += ((sdy / sd) * (flee_spd * 0.65f) - f.vy) * k;
-                f.vz += ((sdz / sd) * (flee_spd * 0.8f) - f.vz) * k;
-                f.panic_timer = 0.65f;
+                f.vy += ((sdy / sd) * (flee_spd * 0.6f) - f.vy) * k;
+                f.vz += ((sdz / sd) * (flee_spd * 0.65f) - f.vz) * k;
+                f.panic_timer = is_prey ? 0.30f : 0.65f;
             }
         }
 
+        // 细腻的“摆尾推进 -> 滑行舒展”自然游动节律（惊吓逃窜时尾鳍高频狂摆！）
         const float speed_mag = std::sqrt(f.vx * f.vx + f.vy * f.vy + f.vz * f.vz);
-        f.wave_phase += dt_sec * (f.is_jelly ? 2.5f : (5.0f + speed_mag * 0.11f));
+        const float cadence = (f.panic_timer > 0.0f)
+                                  ? 1.75f
+                                  : (0.72f + 0.28f * std::sinf(elapsed_sec_ * 1.45f + i * 2.1f));
+        f.wave_phase += dt_sec * (f.is_jelly ? 2.5f : ((5.4f + speed_mag * 0.14f) * cadence));
 
         if (f.is_jelly) {
             // 水母 3D 脉冲缓慢浮沉与深浅漂移
@@ -1061,11 +1290,34 @@ void RealisticTank::Update(float dt_sec) {
             }
 
             if (f.panic_timer <= 0.0f) {
+                // 每条鱼独立的随机变速心情：偶尔原地悬停观察、慢悠悠滑行、或轻快小窜一段
+                f.mood_timer -= dt_sec;
+                if (f.mood_timer <= 0.0f) {
+                    float smin = 0.0f, smax = 0.0f;
+                    bool hover_prone = false;
+                    GetSpeciesSpeedRange(f.asset_id, smin, smax, hover_prone);
+                    const uint32_t roll = esp_random() % 100;
+                    if (roll < (hover_prone ? 36U : 16U)) {
+                        // 原地悬停/极慢观察
+                        f.cur_speed_mult = RandF(0.18f, 0.38f);
+                        f.mood_timer = RandF(1.4f, 3.2f);
+                    } else if (roll < 78U) {
+                        // 各自不同的正常巡航节奏
+                        f.cur_speed_mult = RandF(0.80f, 1.18f);
+                        f.mood_timer = RandF(2.5f, 5.5f);
+                    } else {
+                        // 突然轻快小窜一段
+                        f.cur_speed_mult = RandF(1.32f, 1.68f);
+                        f.mood_timer = RandF(0.8f, 1.6f);
+                    }
+                }
+
+                const float eff_speed = f.cruise_speed * f.cur_speed_mult;
                 const float inv_d = 1.0f / (dist + 0.001f);
-                float des_vx = dx * inv_d * f.cruise_speed;
-                float des_vy = dy * inv_d * (f.cruise_speed * 0.50f) +
-                               std::sinf(elapsed_sec_ * 2.0f + i * 1.7f) * 4.0f;
-                float des_vz = dz * inv_d * (f.cruise_speed * 0.85f);
+                float des_vx = dx * inv_d * eff_speed;
+                float des_vy = dy * inv_d * (eff_speed * 0.50f) +
+                               std::sinf(elapsed_sec_ * 2.0f + i * 1.7f) * 3.5f;
+                float des_vz = dz * inv_d * (eff_speed * 0.85f);
 
                 // 3D 防重叠与同种鱼轻度群游
                 for (int j = 0; j < kMaxSwimmers; ++j) {
@@ -1087,6 +1339,18 @@ void RealisticTank::Update(float dt_sec) {
                 }
 
                 const float steer = std::min(1.0f, dt_sec * 2.4f);
+                // 巨型鲸鲨母子温顺路过时，附近小鱼会轻轻伴游一小段（绝不被吃）
+                if (whale_pair_.active && f.is_edible_fish) {
+                    const float wdx = whale_pair_.mom_wx - f.wx;
+                    const float wdy = whale_pair_.mom_wy - f.wy;
+                    const float wdz = whale_pair_.mom_wz - f.wz;
+                    const float wd2 = wdx * wdx + wdy * wdy + wdz * wdz;
+                    if (wd2 > 36.0f * 36.0f && wd2 < 140.0f * 140.0f) {
+                        const float wdir = whale_pair_.facing_right ? 1.0f : -1.0f;
+                        des_vx = des_vx * 0.65f + (wdir * whale_pair_.mom_speed * 1.15f) * 0.35f;
+                        des_vy = des_vy * 0.75f + (wdy * 0.15f);
+                    }
+                }
                 f.vx += (des_vx - f.vx) * steer;
                 f.vy += (des_vy - f.vy) * steer;
                 f.vz += (des_vz - f.vz) * steer;
@@ -1163,6 +1427,16 @@ void RealisticTank::Update(float dt_sec) {
         p.vy = p.vy * 0.92f - 6.0f * dt_sec;
     }
 
+    for (auto& d : dust_) {
+        d.wx += (d.vx + std::sinf(elapsed_sec_ * 0.7f + d.phase) * 3.0f) * dt_sec;
+        d.wy += d.vy * dt_sec;
+        const float hv = (width_ * 0.5f) * (d.wz / kFocalLen) + 12.0f;
+        if (d.wx < -hv) d.wx = hv;
+        if (d.wx > hv) d.wx = -hv;
+        if (d.wy > 84.0f) d.wy = -62.0f;
+        if (d.wy < -64.0f) d.wy = 82.0f;
+    }
+
     if (ripple_.active) {
         ripple_.radius += 88.0f * dt_sec;
         if (ripple_.radius > 40.0f) ripple_.active = false;
@@ -1175,7 +1449,31 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
     // 1. 拷贝预烘焙实景底图 + 静态水下石景
     canvas.CopyFrom(baked_bg_);
 
-    // 2. 顶部柔和水面动态微光
+    // 2. 动态水下阳光体积光束（3 道柔和摇曳斜射水束）+ 顶部水面微光 + 白沙焦散微纹
+    const uint16_t ray_col = (biome_ == BiomeMode::kFreshwaterPlanted)
+                                 ? gfx::Rgb565(180, 245, 225)
+                                 : gfx::Rgb565(145, 225, 255);
+    uint16_t* fb = canvas.data();
+    for (int r = 0; r < 3; ++r) {
+        const float base_x = 64.0f + r * 96.0f + std::sinf(elapsed_sec_ * 0.42f + r * 2.1f) * 16.0f;
+        const float breath = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 0.75f + r * 1.7f);
+        for (int y = 14; y < 142; y += 2) {
+            const float prog = static_cast<float>(y - 14) / 128.0f;
+            const int cx = static_cast<int>(base_x + prog * 24.0f);
+            const int hw = static_cast<int>(10.0f + prog * 18.0f);
+            const uint8_t alpha = static_cast<uint8_t>(22.0f * breath * (1.0f - prog));
+            if (alpha < 4) break;
+            const int x0 = std::max(0, cx - hw);
+            const int x1 = std::min(width_ - 1, cx + hw);
+            uint16_t* row0 = fb + y * width_;
+            uint16_t* row1 = fb + (y + 1) * width_;
+            for (int x = x0; x <= x1; x += 2) {
+                row0[x] = gfx::AddRgb565(row0[x], ray_col, alpha);
+                row1[x + 1 < width_ ? x + 1 : x] = gfx::AddRgb565(row1[x + 1 < width_ ? x + 1 : x], ray_col, alpha);
+            }
+        }
+    }
+
     const uint16_t glint_col = gfx::Rgb565(180, 240, 255);
     for (int x = 0; x < width_; x += 2) {
         const float wv = std::sinf(x * 0.045f + elapsed_sec_ * 2.4f) +
@@ -1184,6 +1482,18 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
             const int wy = 8 + static_cast<int>(wv * 4.0f);
             canvas.AddPixel(x, wy, glint_col, 70);
             canvas.AddPixel(x + 1, wy, glint_col, 45);
+        }
+    }
+
+    // 沙滩表面柔和水波焦散微光（让白沙随水波呼吸闪耀）
+    for (int c = 0; c < 8; ++c) {
+        const int cy = 190 + (c * 5) % 34;
+        const int cx = static_cast<int>(48.0f + c * 31.0f +
+                                        std::sinf(elapsed_sec_ * 1.15f + c * 1.3f) * 14.0f);
+        const float pulse = 0.5f + 0.5f * std::sinf(elapsed_sec_ * 2.1f + c * 1.9f);
+        const uint8_t ca = static_cast<uint8_t>(28.0f * pulse);
+        if (ca > 4) {
+            canvas.DrawHLine(cx - 8, cy, 16, ray_col, ca);
         }
     }
 
@@ -1213,8 +1523,23 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
         canvas.DrawSoftEllipseShadow(sp.sx, sy, rx, ry, floor_shadow_color_, alpha);
     }
 
-    // 4. 收集全部 3D 实体（水草 + 沙滩底栖生物 + 鱼群 + 大白鲨）按深度 wz 由远到近精确排序 (Painter 算法)
-    RenderItem items[kMaxSwimmers + kMaxBenthic + kMaxPlants + 1];
+    // 巨型鲸鲨母子在白沙滩上投射出极具压迫感与温柔感的巨大深海投影
+    if (whale_pair_.active) {
+        const auto mp = Project3D(whale_pair_.mom_wx, whale_pair_.mom_wy, whale_pair_.mom_wz);
+        const int msy = SandFloorScreenY(whale_pair_.mom_wz);
+        const int mrx = std::max(24, static_cast<int>(92.0f * mp.scale));
+        const int mry = std::max(6, static_cast<int>(13.0f * mp.scale));
+        canvas.DrawSoftEllipseShadow(mp.sx, msy, mrx, mry, floor_shadow_color_, 68);
+
+        const auto cp = Project3D(whale_pair_.calf_wx, whale_pair_.calf_wy, whale_pair_.calf_wz);
+        const int csy = SandFloorScreenY(whale_pair_.calf_wz);
+        const int crx = std::max(12, static_cast<int>(38.0f * cp.scale));
+        const int cry = std::max(3, static_cast<int>(6.0f * cp.scale));
+        canvas.DrawSoftEllipseShadow(cp.sx, csy, crx, cry, floor_shadow_color_, 56);
+    }
+
+    // 4. 收集全部 3D 实体（水草 + 沙滩底栖生物 + 鱼群 + 大白鲨 + 鲸鲨母子）按深度 wz 由远到近排序
+    RenderItem items[kMaxSwimmers + kMaxBenthic + kMaxPlants + 3];
     int item_cnt = 0;
 
     for (int i = 0; i < plant_count_; ++i) {
@@ -1232,6 +1557,10 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
     }
     if (shark_.state != SharkState::kHidden) {
         items[item_cnt++] = {RenderKind::kShark, 0, shark_.wz};
+    }
+    if (whale_pair_.active) {
+        items[item_cnt++] = {RenderKind::kWhaleMom, 0, whale_pair_.mom_wz};
+        items[item_cnt++] = {RenderKind::kWhaleCalf, 0, whale_pair_.calf_wz};
     }
 
     std::sort(items, items + item_cnt,
@@ -1296,7 +1625,9 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                 canvas.BlitAdditiveWave(a->rgb565, a->width, a->height,
                                         proj.sx, proj.sy, f.wave_phase, 3.2f, inten, sc);
             } else if (a->alpha) {
-                const float wave_amp = (f.panic_timer > 0.0f ? 3.4f : 2.1f) * sc;
+                // 细腻柔和的尾摆幅度（配合亚像素插值 + 尾鳍水平透视收放，自然丝滑）
+                const float glide_mod = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 1.45f + it.index * 2.1f);
+                const float wave_amp = (f.panic_timer > 0.0f ? 2.6f : (1.55f * glide_mod)) * sc;
                 canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,
                                     proj.sx, proj.sy, !f.facing_right, f.wave_phase, wave_amp,
                                     sc * f.yaw_squash, sc, water_haze_color_, proj.haze,
@@ -1317,7 +1648,42 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                                     amp * sc, sc * shark_.yaw_squash, sc,
                                     water_haze_color_, proj.haze, shark_.pitch_slope);
             }
+        } else if (it.kind == RenderKind::kWhaleMom) {
+            const auto* wa = store.Get(assets::AssetId::kWhaleShark);
+            if (wa && wa->rgb565 && wa->alpha) {
+                const auto proj = Project3D(whale_pair_.mom_wx, whale_pair_.mom_wy, whale_pair_.mom_wz);
+                const float sc = std::clamp(proj.scale * 1.65f, 0.95f, 1.58f);
+                const uint8_t haze = static_cast<uint8_t>(std::min(115, proj.haze + 12));
+                // 随起伏弧线自然微倾 + 全身波浪模式 (full_body_wave = true)
+                const float mom_pitch = -std::sinf(whale_pair_.phase * 0.65f) * 0.08f;
+                canvas.BlitSwimWave(wa->rgb565, wa->alpha, wa->width, wa->height,
+                                    proj.sx, proj.sy, !whale_pair_.facing_right,
+                                    whale_pair_.mom_wave, 4.4f * sc,
+                                    sc, sc, water_haze_color_, haze, mom_pitch, true);
+            }
+        } else if (it.kind == RenderKind::kWhaleCalf) {
+            const auto* wa = store.Get(assets::AssetId::kWhaleShark);
+            if (wa && wa->rgb565 && wa->alpha) {
+                const auto proj = Project3D(whale_pair_.calf_wx, whale_pair_.calf_wy, whale_pair_.calf_wz);
+                const float sc = std::clamp(proj.scale * 0.68f, 0.36f, 0.68f);
+                const uint8_t haze = static_cast<uint8_t>(std::min(100, proj.haze + 8));
+                const float calf_pitch = std::sinf(whale_pair_.phase * 1.05f) * 0.11f;
+                canvas.BlitSwimWave(wa->rgb565, wa->alpha, wa->width, wa->height,
+                                    proj.sx, proj.sy, !whale_pair_.facing_right,
+                                    whale_pair_.calf_wave, 3.2f * sc,
+                                    sc, sc, water_haze_color_, haze, calf_pitch, true);
+            }
         }
+    }
+
+    // 5.5 3D 浮游阳光微尘（增强立体水体通透感）
+    const uint16_t dust_col = gfx::Rgb565(215, 245, 255);
+    for (const auto& d : dust_) {
+        const auto dp = Project3D(d.wx, d.wy, d.wz);
+        if (dp.sx < 0 || dp.sx >= width_ || dp.sy < 14 || dp.sy >= height_ - 14) continue;
+        const float tw = 0.45f + 0.55f * std::sinf(elapsed_sec_ * 1.9f + d.phase);
+        const uint8_t a = static_cast<uint8_t>((130 - std::min<int>(90, dp.haze)) * tw);
+        if (a > 12) canvas.AddPixel(dp.sx, dp.sy, dust_col, a);
     }
 
     // 6. 咬合闪光鳞片粒子

@@ -25,8 +25,12 @@ struct SinLut {
 inline float FastSin(float rad) {
     static const SinLut kLut;
     constexpr float kScale = 256.0f / 6.2831853f;
-    const int idx = static_cast<int>(rad * kScale) & 255;
-    return kLut.table[idx];
+    const float pos = rad * kScale;
+    const int i0 = static_cast<int>(std::floorf(pos));
+    const float frac = pos - static_cast<float>(i0);
+    const int idx0 = i0 & 255;
+    const int idx1 = (idx0 + 1) & 255;
+    return kLut.table[idx0] + (kLut.table[idx1] - kLut.table[idx0]) * frac;
 }
 }
 
@@ -302,10 +306,11 @@ void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int
                           float wave_phase, float wave_amp,
                           float scale_x, float scale_y,
                           uint16_t haze_color, uint8_t haze_amount,
-                          float pitch_slope) {
+                          float pitch_slope,
+                          bool full_body_wave) {
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
 
-    const int dw = std::clamp(static_cast<int>(sw * scale_x + 0.5f), 2, 220);
+    const int dw = std::clamp(static_cast<int>(sw * scale_x + 0.5f), 2, 300);
     const int dh = std::max(2, static_cast<int>(sh * scale_y + 0.5f));
     const int x_start = center_x - dw / 2;
     const int y_start = center_y - dh / 2;
@@ -316,68 +321,104 @@ void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int
 
     const float half_dw = dw * 0.5f;
     const float inv_sw = 1.0f / static_cast<float>(sw);
-    const uint32_t step_x_fp = static_cast<uint32_t>((static_cast<uint64_t>(sw) << 16) / dw);
+    const float inv_dw = 1.0f / static_cast<float>(dw);
     const uint32_t step_y_fp = static_cast<uint32_t>((static_cast<uint64_t>(sh) << 16) / dh);
 
-    // 预计算每列的源索引与垂直波浪/俯仰偏移（仅一次循环，后续按行顺序读 PSRAM，Cache 命中率翻倍！）
-    uint16_t col_sx[220];
-    int16_t col_y_base[220];
+    // 预计算每列的：
+    // 1) 带侧面“左右摆尾透视伸缩”的源列索引 col_sx（真鱼侧面看摆尾时，尾鳍随左右摆动呈现柔和水平收放！）
+    // 2) 精确亚像素垂直偏移：整像素 col_y_base + 亚像素权重 col_y_frac (0..255)，彻底消除鱼鳍 1px 上下割裂！
+    uint16_t col_sx[300];
+    int16_t col_y_base[300];
+    uint8_t col_y_frac[300];
     const bool has_wave = (wave_amp > 0.05f);
     const bool has_pitch = (std::fabs(pitch_slope) > 0.005f);
 
+    // 尾鳍水平呼吸微伸缩（模拟真鱼尾鳍向镜头内外左右划水的侧面透视感，幅度柔和 ~7%）
+    const float tail_swish = has_wave ? (0.5f - 0.5f * FastSin(wave_phase * 2.0f)) * 0.085f : 0.0f;
+
     for (int ox = cx0; ox < cx1; ++ox) {
-        const int sx_raw = static_cast<int>((static_cast<uint32_t>(ox) * step_x_fp) >> 16);
-        const int sx = flip_x ? (sw - 1 - sx_raw) : sx_raw;
+        // 归一化屏幕列 u_norm (0=左 .. 1=右)，转换到鱼身局部坐标 u_head (0=鱼头 .. 1=鱼尾)
+        const float u_screen = (static_cast<float>(ox) + 0.5f) * inv_dw;
+        float u_tail = flip_x ? u_screen : (1.0f - u_screen);  // 0=鱼头 .. 1=鱼尾
+
+        // 仅对后半段尾柄/尾鳍施加细腻的侧面透视压缩，头部保持 100% 稳定清晰
+        if (has_wave && u_tail > 0.45f) {
+            const float wt = (u_tail - 0.45f) / 0.55f;
+            u_tail = std::min(0.999f, u_tail + tail_swish * wt * wt);
+        }
+
+        // 原始贴图全部面向右侧（sx=sw-1 为鱼头，sx=0 为鱼尾）
+        const int sx = std::clamp(static_cast<int>((1.0f - u_tail) * sw), 0, sw - 1);
         col_sx[ox] = static_cast<uint16_t>(sx);
 
-        int dy_off = 0;
+        float dy_f = 0.0f;
         if (has_wave) {
-            const float tail_t = 1.0f - static_cast<float>(sx) * inv_sw;
-            dy_off += static_cast<int>(FastSin(wave_phase - tail_t * 4.2f) * wave_amp * (tail_t * tail_t));
+            if (full_body_wave) {
+                const float env = 0.22f + 0.78f * u_tail;
+                dy_f += FastSin(wave_phase - u_tail * 3.1f) * wave_amp * env;
+            } else {
+                // 细腻柔和的鱼尾 S 型波浪（从躯干中后部平滑起波，幅度细腻不僵硬）
+                const float env = u_tail * u_tail * u_tail;
+                dy_f += FastSin(wave_phase - u_tail * 4.8f) * wave_amp * env;
+            }
         }
         if (has_pitch) {
             const float rel_x = static_cast<float>(ox) - half_dw;
-            dy_off += static_cast<int>((flip_x ? -rel_x : rel_x) * pitch_slope);
+            dy_f += (flip_x ? -rel_x : rel_x) * pitch_slope;
         }
-        col_y_base[ox] = static_cast<int16_t>(y_start + dy_off);
+
+        const int dy_floor = static_cast<int>(std::floorf(dy_f));
+        col_y_base[ox] = static_cast<int16_t>(y_start + dy_floor);
+        col_y_frac[ox] = static_cast<uint8_t>((dy_f - static_cast<float>(dy_floor)) * 255.0f);
     }
 
-    // 行优先遍历：保证对 PSRAM 中 src_rgb/src_a 的读取 100% 落在同一 Cache 行内！
+    // 行优先遍历 + 垂直亚像素抗锯齿插值（仅当该列存在亚像素偏移时混合相邻行，兼顾极致细腻与 50 鱼高帧率！）
     uint32_t sy_fp = 0;
-    if (haze_amount == 0) {
-        for (int oy = 0; oy < dh; ++oy, sy_fp += step_y_fp) {
-            const int sy = static_cast<int>(sy_fp >> 16);
-            const uint16_t* src_rgb_row = rgb + sy * sw;
-            const uint8_t* src_a_row = alpha + sy * sw;
-            for (int ox = cx0; ox < cx1; ++ox) {
-                const int py = col_y_base[ox] + oy;
-                if (static_cast<unsigned>(py) >= static_cast<unsigned>(height_)) continue;
-                const uint16_t sx = col_sx[ox];
-                const uint8_t a = src_a_row[sx];
+    const int sh_max = sh - 1;
+    for (int oy = 0; oy < dh; ++oy, sy_fp += step_y_fp) {
+        const int sy1 = std::min(sh_max, static_cast<int>(sy_fp >> 16));
+        const int sy0 = (sy1 > 0) ? (sy1 - 1) : 0;
+        const uint16_t* rgb1 = rgb + sy1 * sw;
+        const uint8_t* a1_row = alpha + sy1 * sw;
+        const uint16_t* rgb0 = rgb + sy0 * sw;
+        const uint8_t* a0_row = alpha + sy0 * sw;
+
+        for (int ox = cx0; ox < cx1; ++ox) {
+            const int py = col_y_base[ox] + oy;
+            if (static_cast<unsigned>(py) >= static_cast<unsigned>(height_)) continue;
+
+            const uint16_t sx = col_sx[ox];
+            const uint8_t fy = col_y_frac[ox];
+            uint8_t a;
+            uint16_t src;
+
+            if (fy <= 14 || sy0 == sy1) {
+                a = a1_row[sx];
                 if (a < 10) continue;
-                uint16_t& dst = pixels_[py * width_ + x_start + ox];
-                if (a >= 246) dst = src_rgb_row[sx];
-                else dst = BlendRgb565(dst, src_rgb_row[sx], a);
-            }
-        }
-    } else {
-        for (int oy = 0; oy < dh; ++oy, sy_fp += step_y_fp) {
-            const int sy = static_cast<int>(sy_fp >> 16);
-            const uint16_t* src_rgb_row = rgb + sy * sw;
-            const uint8_t* src_a_row = alpha + sy * sw;
-            for (int ox = cx0; ox < cx1; ++ox) {
-                const int py = col_y_base[ox] + oy;
-                if (static_cast<unsigned>(py) >= static_cast<unsigned>(height_)) continue;
-                const uint16_t sx = col_sx[ox];
-                const uint8_t a = src_a_row[sx];
+                src = rgb1[sx];
+            } else if (fy >= 241) {
+                a = a0_row[sx];
                 if (a < 10) continue;
-                const uint16_t src = BlendRgb565(src_rgb_row[sx], haze_color, haze_amount);
-                uint16_t& dst = pixels_[py * width_ + x_start + ox];
-                if (a >= 246) dst = src;
-                else dst = BlendRgb565(dst, src, a);
+                src = rgb0[sx];
+            } else {
+                const uint8_t a_cur = a1_row[sx];
+                const uint8_t a_prev = a0_row[sx];
+                a = static_cast<uint8_t>((a_prev * fy + a_cur * (255U - fy)) >> 8);
+                if (a < 10) continue;
+                if (a_prev < 10) src = rgb1[sx];
+                else if (a_cur < 10) src = rgb0[sx];
+                else src = BlendRgb565(rgb1[sx], rgb0[sx], fy);
             }
+
+            if (haze_amount > 0) {
+                src = BlendRgb565(src, haze_color, haze_amount);
+            }
+            uint16_t& dst = pixels_[py * width_ + x_start + ox];
+            if (a >= 246) dst = src;
+            else dst = BlendRgb565(dst, src, a);
         }
     }
+    (void)inv_sw;
 }
 
 void Canvas::BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
@@ -390,16 +431,19 @@ void Canvas::BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, in
 
     const float inv_sh = 1.0f / static_cast<float>(sh);
     for (int sy = y0; sy < y1; ++sy) {
-        // 底部固定 (frac=0)，顶部随水流柔顺摆动 (frac=1)
+        // 底部固定 (frac=0)，顶部以柔和单弧曲线随水流亚像素平滑摆动 (frac=1)
         const float frac = 1.0f - static_cast<float>(sy) * inv_sh;
-        const int shift_x = static_cast<int>(
-            FastSin(sway_phase + frac * 1.8f) * sway_amp * frac * frac);
-        const int row_x = dx + shift_x;
+        const float shift_f = FastSin(sway_phase - frac * 0.95f) * sway_amp * (frac * frac);
+        const int ix = static_cast<int>(std::floorf(shift_f));
+        const uint32_t w_prev = static_cast<uint32_t>((shift_f - static_cast<float>(ix)) * 256.0f);
+        const uint32_t w_cur = 256U - w_prev;
+
+        const int row_x = dx + ix;
+        // 多延展 1 列以容纳右边缘亚像素羽化
         const int x0 = std::max(0, -row_x);
-        const int x1 = std::min(sw, width_ - row_x);
+        const int x1 = std::min(sw + 1, width_ - row_x);
         if (x0 >= x1) continue;
 
-        // 根部最底 5px 轻微暗部 AO 与柔化，消除硬生生贴在沙面上的违和感
         const int dist_from_bottom = sh - 1 - sy;
         const uint8_t base_shade = (dist_from_bottom < 8)
                                        ? static_cast<uint8_t>((8 - dist_from_bottom) * 14)
@@ -408,13 +452,30 @@ void Canvas::BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, in
         uint16_t* dst_row = pixels_ + (dy + sy) * width_;
         const uint16_t* src_rgb = rgb + sy * sw;
         const uint8_t* src_a = alpha + sy * sw;
+
         for (int sx = x0; sx < x1; ++sx) {
-            uint8_t a = src_a[sx];
-            if (a < 10) continue;
+            const uint8_t a_prev = (sx > 0) ? src_a[sx - 1] : 0;
+            const uint8_t a_cur = (sx < sw) ? src_a[sx] : 0;
+            uint8_t a = static_cast<uint8_t>((a_prev * w_prev + a_cur * w_cur) >> 8);
+            if (a < 8) continue;
+
+            // 亚像素水平颜色插值（跳过透明侧，绝不向叶缘渗黑）
+            uint16_t c;
+            if (a_prev < 8) {
+                c = src_rgb[sx];
+            } else if (a_cur < 8) {
+                c = src_rgb[sx - 1];
+            } else if (w_prev <= 4) {
+                c = src_rgb[sx];
+            } else if (w_prev >= 252) {
+                c = src_rgb[sx - 1];
+            } else {
+                c = BlendRgb565(src_rgb[sx], src_rgb[sx - 1], static_cast<uint8_t>(w_prev));
+            }
+
             if (dist_from_bottom < 4) {
                 a = static_cast<uint8_t>((a * (dist_from_bottom + 2)) / 6);
             }
-            uint16_t c = src_rgb[sx];
             if (tint_amount > 0) {
                 c = BlendRgb565(c, tint_color, tint_amount);
             }
@@ -433,8 +494,14 @@ void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
                               float wave_phase, float wave_amp,
                               uint8_t intensity, float scale) {
     if (!rgb || sw <= 0 || sh <= 0 || intensity == 0 || scale <= 0.1f) return;
-    const int dw = std::max(2, static_cast<int>(sw * scale + 0.5f));
-    const int dh = std::max(2, static_cast<int>(sh * scale + 0.5f));
+
+    // 水母伞盖自然呼吸舒张（收缩推进时略窄高、舒展漂浮时略宽扁）
+    const float pulse = FastSin(wave_phase);
+    const float sx_scale = scale * (1.0f - pulse * 0.075f);
+    const float sy_scale = scale * (1.0f + pulse * 0.045f);
+
+    const int dw = std::max(2, static_cast<int>(sw * sx_scale + 0.5f));
+    const int dh = std::max(2, static_cast<int>(sh * sy_scale + 0.5f));
     const int dx = center_x - dw / 2;
     const int dy = center_y - dh / 2;
     const int y0 = std::max(0, -dy);
@@ -442,25 +509,39 @@ void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
     if (y0 >= y1) return;
 
     const float inv_dh = 1.0f / static_cast<float>(dh);
-    const uint32_t step_x_fp = static_cast<uint32_t>((static_cast<uint64_t>(sw) << 16) / dw);
+    const float step_x = static_cast<float>(sw - 1) / static_cast<float>(std::max(1, dw - 1));
     const uint32_t step_y_fp = static_cast<uint32_t>((static_cast<uint64_t>(sh) << 16) / dh);
 
     for (int oy = y0; oy < y1; ++oy) {
         const float frac = static_cast<float>(oy) * inv_dh;
-        const int shift_x = (frac > 0.35f)
-            ? static_cast<int>(FastSin(wave_phase - frac * 4.5f) * wave_amp * (frac - 0.35f))
-            : 0;
-        const int row_x = dx + shift_x;
+        // 上部伞盖平稳，下部触手以平滑连续亚像素波浪飘逸摆动
+        float shift_f = 0.0f;
+        if (frac > 0.28f) {
+            const float tf = (frac - 0.28f) / 0.72f;
+            shift_f = FastSin(wave_phase - tf * 2.4f) * wave_amp * (tf * tf);
+        }
+
+        const int ix = static_cast<int>(std::floorf(shift_f));
+        const float sub_x = shift_f - static_cast<float>(ix);
+        const int row_x = dx + ix;
         const int x0 = std::max(0, -row_x);
         const int x1 = std::min(dw, width_ - row_x);
         if (x0 >= x1) continue;
 
-        const int sy = static_cast<int>((static_cast<uint32_t>(oy) * step_y_fp) >> 16);
+        const int sy = std::min(sh - 1, static_cast<int>((static_cast<uint32_t>(oy) * step_y_fp) >> 16));
         uint16_t* dst_row = pixels_ + (dy + oy) * width_;
         const uint16_t* src_rgb = rgb + sy * sw;
-        uint32_t sx_fp = static_cast<uint32_t>(x0) * step_x_fp;
-        for (int ox = x0; ox < x1; ++ox, sx_fp += step_x_fp) {
-            const uint16_t c = src_rgb[sx_fp >> 16];
+
+        // 亚像素线性采样，彻底消除水母触手水平错位割裂感
+        float src_x = (static_cast<float>(x0) - sub_x) * step_x;
+        for (int ox = x0; ox < x1; ++ox, src_x += step_x) {
+            if (src_x < 0.0f || src_x >= static_cast<float>(sw - 1)) continue;
+            const int s0 = static_cast<int>(src_x);
+            const uint8_t fx = static_cast<uint8_t>((src_x - static_cast<float>(s0)) * 255.0f);
+            const uint16_t c0 = src_rgb[s0];
+            const uint16_t c1 = src_rgb[s0 + 1];
+            if (c0 == 0 && c1 == 0) continue;
+            const uint16_t c = (fx <= 4) ? c0 : ((fx >= 251) ? c1 : BlendRgb565(c0, c1, fx));
             if (c == 0) continue;
             uint16_t& dst = dst_row[row_x + ox];
             dst = AddRgb565(dst, c, intensity);

@@ -76,13 +76,14 @@ public:
     void BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                      int dx, int dy, bool flip_x = false, uint8_t global_alpha = 255);
 
-    // 写实鱼类真 3D 透视 + 脊椎 S 型摆尾渲染（支持独立 scale_x/scale_y 实现 3D 转向缩扁、俯仰与景深雾化）
+    // 写实鱼类真 3D 透视 + 脊椎 S 型摆尾渲染（full_body_wave=true 时用于鲸鲨全身优雅波浪游动）
     void BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                       int center_x, int center_y, bool flip_x,
                       float wave_phase, float wave_amp,
                       float scale_x = 1.0f, float scale_y = 1.0f,
                       uint16_t haze_color = 0, uint8_t haze_amount = 0,
-                      float pitch_slope = 0.0f);
+                      float pitch_slope = 0.0f,
+                      bool full_body_wave = false);
 
     // 写实水草底部固定、上部随水流摇曳渲染（支持水体环境色融入与根部阴影衰减）
     void BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,

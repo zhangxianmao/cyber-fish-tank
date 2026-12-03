@@ -372,6 +372,10 @@ def main():
         add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22,
                          remove_interior_white=rm_in)
 
+    # 37: 巨型鲸鲨（母鲸鲨 1.15x 超大震撼比例，小鲸鲨 0.44x 跟随伴游）
+    ws_img = load_rgb(os.path.join(RAW_DIR, "whale_shark.jpg"))
+    add_sprite_white(37, "WHALE_SHARK", ws_img, 172, 64, white_thresh=238, sat_thresh=16)
+
     # 写入二进制包 aquarium.pak
     header_size = 8 + len(records) * 16
     offset = header_size

@@ -58,7 +58,10 @@ enum class AssetId : uint16_t {
     kBenthicClamOpen = 35,
     kBenthicStarfish = 36,
 
-    kCount = 37
+    // Gentle Giant Whale Shark (37)
+    kWhaleShark = 37,
+
+    kCount = 38
 };
 
 enum class PixelFormat : uint8_t {

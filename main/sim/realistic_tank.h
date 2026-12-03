@@ -36,6 +36,7 @@ public:
     int BenthicCount() const;
     bool IsReplenishing() const { return replenishing_; }
     bool IsSharkActive() const { return shark_.state != SharkState::kHidden; }
+    bool IsWhalePairActive() const { return whale_pair_.active; }
     const char* CurrentBiomeName() const;
 
 private:
@@ -81,9 +82,11 @@ private:
         float tz = 300.0f;
 
         float cruise_speed = 36.0f;
+        float cur_speed_mult = 1.0f;  // 实时变速倍率（0.22 悬停 / 1.0 巡航 / 1.45 轻窜）
+        float mood_timer = 2.0f;      // 变速状态切换倒计时
         float base_scale = 1.0f;
         float pitch_slope = 0.0f;
-        float yaw_squash = 1.0f;     // 3D 转向透视水平缩扁系数 (0.50..1.0)
+        float yaw_squash = 1.0f;      // 3D 转向透视水平缩扁系数 (0.50..1.0)
         bool facing_right = true;
         bool being_eaten = false;
 
@@ -112,6 +115,35 @@ private:
         float hunt_total_sec = 0.0f;
         float wave_phase = 0.0f;
         bool leave_right = true;
+    };
+
+    // 巨型鲸鲨母子深海巡游（温顺滤食巨兽，定时悠然横穿 3D 远景，绝不吃鱼）
+    struct WhalePair {
+        bool active = false;
+        float cooldown_sec = 14.0f;
+        bool facing_right = true;
+        // 鲸鲨妈妈
+        float mom_wx = -460.0f;
+        float mom_wy = 34.0f;
+        float mom_wz = 385.0f;
+        float mom_speed = 28.0f;
+        float mom_wave = 0.0f;
+        // 小鲸鲨宝宝（温柔依偎在妈妈身侧后方伴游）
+        float calf_wx = -520.0f;
+        float calf_wy = 18.0f;
+        float calf_wz = 355.0f;
+        float calf_wave = 0.0f;
+        float phase = 0.0f;
+    };
+
+    // 3D 水体浮游阳光微尘（增强立体水体通透感）
+    struct MarineDust {
+        float wx;
+        float wy;
+        float wz;
+        float vx;
+        float vy;
+        float phase;
     };
 
     // 沙滩 3D 底栖生物（螃蟹、海螺、开合贝壳、海星，均不被鲨鱼捕食）
@@ -190,22 +222,28 @@ private:
     void UpdateShark(float dt_sec);
     void StartSharkRaid();
     int PickEdiblePrey(float swx, float swy, float swz) const;
+    void TriggerBiteShockwave(float bx, float by, float bz);
+
+    void UpdateWhalePair(float dt_sec);
+    void StartWhalePass();
 
     void EmitBubble(float x, float y, int radius);
     void EmitBiteBurst(float x, float y);
 
-    // 最多 30 条可捕食鱼 + 预留 4 个槽位给水母/水晶虾（不挤占 30 条鱼上限）
-    static constexpr int kMaxEdibleFish = 30;
-    static constexpr int kMaxSwimmers = 34;
-    static constexpr int kReplenishTriggerCount = 2;
+    // 最多 50 条可捕食鱼（<=15 条触发每 2 秒自动补鱼至 50）+ 预留 4 个槽位给水母/水晶虾
+    static constexpr int kMaxEdibleFish = 50;
+    static constexpr int kMaxSwimmers = 54;
+    static constexpr int kReplenishTriggerCount = 15;
     static constexpr float kReplenishIntervalSec = 2.0f;
     static constexpr float kSharkMinCooldownSec = 5.0f;
     static constexpr float kSharkMaxCooldownSec = 30.0f;
+    static constexpr bool kEnableWhalePair = false;  // 鲸鲨资产与代码保留，当前暂停出场
 
     static constexpr int kMaxBenthic = 8;
     static constexpr int kMaxPlants = 8;
     static constexpr int kMaxBubbles = 36;
     static constexpr int kMaxFlashes = 28;
+    static constexpr int kMaxDust = 24;
 
     // 3D 透视相机常数
     static constexpr float kFocalLen = 260.0f;
@@ -226,6 +264,7 @@ private:
 
     Swimmer swimmers_[kMaxSwimmers] = {};
     Shark shark_ = {};
+    WhalePair whale_pair_ = {};
     Benthic benthic_[kMaxBenthic] = {};
     float benthic_refresh_timer_ = 16.0f;
 
@@ -234,6 +273,7 @@ private:
 
     Bubble bubbles_[kMaxBubbles] = {};
     FlashParticle flashes_[kMaxFlashes] = {};
+    MarineDust dust_[kMaxDust] = {};
     Ripple ripple_ = {};
 };
 

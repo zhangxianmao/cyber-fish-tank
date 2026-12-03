@@ -103,10 +103,11 @@ void TankApp::RunLoop() {
                               static_cast<float>(now_us - fps_window_start_us);
             const float avg_render_ms = static_cast<float>(render_accum_us) / (frame_count * 1000.0f);
             const float avg_submit_ms = static_cast<float>(submit_accum_us) / (frame_count * 1000.0f);
-            ESP_LOGI(kTag, "FPS: %.1f (render=%.1fms submit=%.1fms) | Fish:%d/30 Benthic:%d Shark:%s",
+            ESP_LOGI(kTag, "FPS: %.1f (render=%.1fms submit=%.1fms) | Fish:%d/50 Benthic:%d Shark:%s Replenish:%s",
                      fps, avg_render_ms, avg_submit_ms,
                      tank_.EdibleFishCount(), tank_.BenthicCount(),
-                     tank_.IsSharkActive() ? "HUNT" : "idle");
+                     tank_.IsSharkActive() ? "HUNT" : "idle",
+                     tank_.IsReplenishing() ? "ON" : "off");
             frame_count = 0;
             render_accum_us = 0;
             submit_accum_us = 0;

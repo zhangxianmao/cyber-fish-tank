@@ -1,0 +1,25 @@
+idf_component_register(
+    SRCS
+        "main.cc"
+        "bsp/board.cc"
+        "gfx/canvas.cc"
+        "sim/fish_species.cc"
+        "sim/tank_scene.cc"
+        "sim/fish_manager.cc"
+        "app/tank_app.cc"
+    INCLUDE_DIRS
+        "."
+        "bsp"
+        "gfx"
+        "sim"
+        "app"
+    PRIV_REQUIRES
+        driver
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_ledc
+        esp_driver_spi
+        esp_lcd
+        esp_timer
+        nvs_flash
+)

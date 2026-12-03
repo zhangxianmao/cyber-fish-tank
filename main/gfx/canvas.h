@@ -4,15 +4,12 @@
 
 namespace gfx {
 
-// 将 8-bit RGB 转为本地小端 RGB565
 constexpr uint16_t Rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-// HSV (h: 0..359, s: 0..255, v: 0..255) 转 RGB565，用于全息流光变色
 uint16_t HsvToRgb565(uint16_t h, uint8_t s, uint8_t v);
 
-// RGB565 Alpha 混合 (alpha: 0=全透明, 255=不透明)
 inline uint16_t BlendRgb565(uint16_t dst, uint16_t src, uint8_t alpha) {
     if (alpha == 0) return dst;
     if (alpha == 255) return src;
@@ -24,7 +21,6 @@ inline uint16_t BlendRgb565(uint16_t dst, uint16_t src, uint8_t alpha) {
     return static_cast<uint16_t>(res | (res >> 16));
 }
 
-// RGB565 线性加色（霓虹辉光效果，自动饱和截断）
 inline uint16_t AddRgb565(uint16_t dst, uint16_t src, uint8_t alpha) {
     if (alpha == 0) return dst;
     const uint32_t a = (alpha + 4) >> 3;  // 0..32
@@ -53,6 +49,7 @@ public:
     const uint16_t* data() const { return pixels_; }
 
     void Clear(uint16_t color);
+    void CopyFrom(const uint16_t* src_rgb565);
     void FillVerticalGradient(uint16_t top_color, uint16_t bottom_color);
 
     void PutPixel(int x, int y, uint16_t color);
@@ -65,11 +62,8 @@ public:
     void FillRect(int x, int y, int w, int h, uint16_t color, uint8_t alpha = 255);
     void DrawCircle(int cx, int cy, int r, uint16_t color, uint8_t alpha = 255);
     void FillCircle(int cx, int cy, int r, uint16_t color, uint8_t alpha = 255);
-
-    // 柔和径向霓虹光晕（加色混合，适合灯笼鱼诱饵、发光水母、传送光束）
     void DrawGlow(int cx, int cy, int radius, uint16_t color, uint8_t peak_alpha);
 
-    // 调色板索引精灵贴图（0 = 透明，支持水平镜像、整数缩放、整体透明度与赛博故障错位行）
     void BlitIndexedSprite(const uint8_t* sprite, int sw, int sh,
                            const uint16_t* palette,
                            int dx, int dy,
@@ -77,6 +71,33 @@ public:
                            int scale = 1,
                            uint8_t alpha = 255,
                            int glitch_offset = 0);
+
+    // 真彩 RGB565 + 8-bit Alpha 贴图（支持水平翻转与整体透明度）
+    void BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                     int dx, int dy, bool flip_x = false, uint8_t global_alpha = 255);
+
+    // 写实鱼类真 3D 透视 + 脊椎 S 型摆尾渲染（支持独立 scale_x/scale_y 实现 3D 转向缩扁、俯仰与景深雾化）
+    void BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                      int center_x, int center_y, bool flip_x,
+                      float wave_phase, float wave_amp,
+                      float scale_x = 1.0f, float scale_y = 1.0f,
+                      uint16_t haze_color = 0, uint8_t haze_amount = 0,
+                      float pitch_slope = 0.0f);
+
+    // 写实水草底部固定、上部随水流摇曳渲染（支持水体环境色融入与根部阴影衰减）
+    void BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                       int dx, int dy, float sway_phase, float sway_amp,
+                       uint16_t tint_color = 0, uint8_t tint_amount = 0);
+
+    // 半透明发光水母加色透光渲染（支持 3D 景深缩放 + 触手柔顺摇摆）
+    void BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
+                          int center_x, int center_y,
+                          float wave_phase, float wave_amp,
+                          uint8_t intensity = 235, float scale = 1.0f);
+
+    // 3D 沙滩实时柔和投影椭圆（用于游动鱼群、鲨鱼与沙滩底栖生物的实时立体深度感）
+    void DrawSoftEllipseShadow(int cx, int cy, int rx, int ry,
+                               uint16_t shadow_color, uint8_t peak_alpha);
 
 private:
     uint16_t* pixels_ = nullptr;

@@ -1,4 +1,5 @@
 #include "tank_app.h"
+#include "assets/asset_store.h"
 #include "board_config.h"
 #include "bsp/board.h"
 
@@ -11,25 +12,30 @@ namespace app {
 
 namespace {
 constexpr const char* kTag = "TankApp";
-constexpr uint32_t kTargetFrameUs = 33333;  // 目标 30 FPS
 }  // namespace
 
 bool TankApp::Init() {
+    if (assets::AssetStore::GetInstance().Init() != ESP_OK) {
+        ESP_LOGE(kTag, "AssetStore init failed! Did SPIFFS assets partition flash?");
+        return false;
+    }
+
     if (!canvas_.Allocate(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT)) {
         ESP_LOGE(kTag, "Canvas allocation failed");
         return false;
     }
 
-    scene_.Init(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT);
-    fish_mgr_.Init(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT);
+    if (!tank_.Init(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT)) {
+        ESP_LOGE(kTag, "RealisticTank init failed");
+        return false;
+    }
 
-    // 首帧渲染完成后开启背光，避免上电花屏
     Render();
     bsp::Board::GetInstance().FlushFrame(canvas_.data(), canvas_.width(), canvas_.height());
     bsp::Board::GetInstance().SetBacklight(95);
 
-    ESP_LOGI(kTag, "Cyber Fish Tank running (Theme=%s, Fish=%d)",
-             scene_.CurrentThemeName(), fish_mgr_.ActiveCount());
+    ESP_LOGI(kTag, "3D Realistic Aquarium running (Biome=%s, Fish=%d, Benthic=%d)",
+             tank_.CurrentBiomeName(), tank_.EdibleFishCount(), tank_.BenthicCount());
     return true;
 }
 
@@ -37,16 +43,15 @@ void TankApp::HandleButtons(float dt_sec) {
     const bool pressed = bsp::Board::GetInstance().IsBootButtonPressed();
     if (pressed) {
         boot_hold_sec_ += dt_sec;
-        // 长按 BOOT (>= 0.8s)：切换赛博鱼缸氛围光主题色盘
+        // 长按 BOOT (>= 0.8s)：切换 海水礁缸 / 淡水草缸 / 全物种混养缸
         if (!boot_long_handled_ && boot_hold_sec_ >= 0.8f) {
             boot_long_handled_ = true;
-            scene_.NextTheme();
-            ESP_LOGI(kTag, "Switched cyber theme -> %s", scene_.CurrentThemeName());
+            tank_.NextBiome();
         }
     } else if (prev_boot_pressed_) {
-        // 短按松开 BOOT：赛博传送光束随机刷出一条新鱼
+        // 短按 BOOT：立刻召唤一次鲨鱼突袭（若已在场则补一条鱼）
         if (!boot_long_handled_ && boot_hold_sec_ >= 0.04f) {
-            fish_mgr_.SummonRandomFish(true);
+            tank_.TriggerSharkOrSpawn();
         }
         boot_hold_sec_ = 0.0f;
         boot_long_handled_ = false;
@@ -59,46 +64,22 @@ void TankApp::Update(float dt_sec) {
 
     const auto touch = bsp::Board::GetInstance().ReadTouch();
     if (touch.pressed && !prev_touch_pressed_) {
-        ripple_ = {true, static_cast<int>(touch.x), static_cast<int>(touch.y), 4.0f};
-        fish_mgr_.OnTouch(ripple_.x, ripple_.y);
+        tank_.OnTouch(static_cast<int>(touch.x), static_cast<int>(touch.y));
     }
     prev_touch_pressed_ = touch.pressed;
 
-    if (ripple_.active) {
-        ripple_.radius += 96.0f * dt_sec;
-        if (ripple_.radius > 42.0f) {
-            ripple_.active = false;
-        }
-    }
-
-    scene_.Update(dt_sec);
-    fish_mgr_.Update(dt_sec, scene_);
+    tank_.Update(dt_sec);
 }
 
 void TankApp::Render() {
-    // 1. 远景与中景（深海渐变、丁达尔光束、赛博网格、底部晶簇与电路砂床、后景光纤水草、水面波光）
-    scene_.RenderBackground(canvas_);
-
-    // 2. 鱼群、尾迹粒子、赛博传送光束与专属光晕
-    fish_mgr_.Render(canvas_);
-
-    // 3. 前景光纤水草与上升气泡（自然遮挡游过的鱼，营造纵深感）
-    scene_.RenderForeground(canvas_);
-
-    // 4. 触摸水波纹反馈
-    if (ripple_.active) {
-        const int r = static_cast<int>(ripple_.radius);
-        const uint8_t alpha = static_cast<uint8_t>(210.0f * (1.0f - ripple_.radius / 42.0f));
-        canvas_.DrawCircle(ripple_.x, ripple_.y, r, gfx::Rgb565(255, 65, 210), alpha);
-        if (r > 7) {
-            canvas_.DrawCircle(ripple_.x, ripple_.y, r - 7, gfx::Rgb565(0, 245, 255), alpha / 2);
-        }
-    }
+    tank_.Render(canvas_);
 }
 
 void TankApp::RunLoop() {
     int64_t last_us = esp_timer_get_time();
     int64_t fps_window_start_us = last_us;
+    int64_t render_accum_us = 0;
+    int64_t submit_accum_us = 0;
     uint32_t frame_count = 0;
 
     while (true) {
@@ -109,26 +90,27 @@ void TankApp::RunLoop() {
 
         Update(dt_sec);
         Render();
-        bsp::Board::GetInstance().FlushFrame(canvas_.data(), canvas_.width(), canvas_.height());
+        const int64_t after_render_us = esp_timer_get_time();
+        render_accum_us += (after_render_us - now_us);
+
+        // 解除 30 FPS 人为封顶：由 CPU1 的 SPI DMA 完成信号自然节拍，榨干硬件最高帧率！
+        bsp::Board::GetInstance().SubmitFrameAsync(canvas_.data(), canvas_.width(), canvas_.height());
+        submit_accum_us += (esp_timer_get_time() - after_render_us);
 
         ++frame_count;
-        if (now_us - fps_window_start_us >= 10000000LL) {
+        if (now_us - fps_window_start_us >= 8000000LL) {
             const float fps = static_cast<float>(frame_count) * 1e6f /
                               static_cast<float>(now_us - fps_window_start_us);
-            ESP_LOGI(kTag, "FPS: %.1f | Fish: %d | Theme: %s | Free SRAM: %u B",
-                     fps, fish_mgr_.ActiveCount(), scene_.CurrentThemeName(),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+            const float avg_render_ms = static_cast<float>(render_accum_us) / (frame_count * 1000.0f);
+            const float avg_submit_ms = static_cast<float>(submit_accum_us) / (frame_count * 1000.0f);
+            ESP_LOGI(kTag, "FPS: %.1f (render=%.1fms submit=%.1fms) | Fish:%d/30 Benthic:%d Shark:%s",
+                     fps, avg_render_ms, avg_submit_ms,
+                     tank_.EdibleFishCount(), tank_.BenthicCount(),
+                     tank_.IsSharkActive() ? "HUNT" : "idle");
             frame_count = 0;
+            render_accum_us = 0;
+            submit_accum_us = 0;
             fps_window_start_us = now_us;
-        }
-
-        const int64_t frame_cost_us = esp_timer_get_time() - now_us;
-        if (frame_cost_us < static_cast<int64_t>(kTargetFrameUs)) {
-            const uint32_t sleep_ms = static_cast<uint32_t>(
-                (kTargetFrameUs - frame_cost_us) / 1000);
-            if (sleep_ms > 0) {
-                vTaskDelay(pdMS_TO_TICKS(sleep_ms));
-            }
         }
     }
 }

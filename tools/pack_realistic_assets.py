@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""
+自动切图、边缘泛白消除、Lanczos 缩放并打包为 ESP32-S3 高速二进制资源包 (aquarium.pak)。
+同时输出抠图质检预览图，确保在深色水底上无白边、无穿帮。
+"""
+
+import os
+import struct
+import subprocess
+import tempfile
+from collections import deque
+import numpy as np
+
+ROOT = "/Users/xianmao/Desktop/项目/esp32 烧录器/cyber_fish_tank"
+RAW_DIR = os.path.join(ROOT, "assets_realistic", "raw")
+OUT_SPIFFS_DIR = os.path.join(ROOT, "spiffs_assets")
+OUT_PAK = os.path.join(OUT_SPIFFS_DIR, "aquarium.pak")
+PREVIEW_DIR = os.path.join(ROOT, "assets_realistic", "preview")
+
+FMT_RGB565 = 0
+FMT_RGB565_A8 = 1
+FMT_RGB565_ADD = 2
+
+
+def load_rgb(path: str) -> np.ndarray:
+    """用 ImageMagick 读取任意图片为 (H, W, 3) uint8 RGB 数组。"""
+    dims = subprocess.check_output(
+        ["magick", "identify", "-format", "%w %h", path], text=True
+    ).strip().split()
+    w, h = int(dims[0]), int(dims[1])
+    raw = subprocess.check_output(
+        ["magick", path, "-colorspace", "sRGB", "-depth", "8", "rgb:-"]
+    )
+    return np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
+
+
+def save_rgb(arr: np.ndarray, path: str) -> None:
+    h, w, _ = arr.shape
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    proc = subprocess.Popen(
+        ["magick", "-size", f"{w}x{h}", "-depth", "8", "rgb:-", path],
+        stdin=subprocess.PIPE,
+    )
+    proc.communicate(arr.astype(np.uint8).tobytes())
+
+
+def resize_rgba_lanczos(rgba: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+    """用 ImageMagick Lanczos 高质量缩放 RGBA，使用预乘 alpha 避免边缘泛白/黑晕。"""
+    h, w, _ = rgba.shape
+    # 手动预乘 alpha 后用 Lanczos 缩放再反预乘，边缘极其干净
+    rgb = rgba[:, :, :3].astype(np.float32)
+    a = rgba[:, :, 3:4].astype(np.float32) / 255.0
+    premul = np.concatenate([np.clip(rgb * a, 0, 255), rgba[:, :, 3:4]], axis=2).astype(np.uint8)
+
+    proc = subprocess.Popen(
+        [
+            "magick",
+            "-size", f"{w}x{h}", "-depth", "8", "rgba:-",
+            "-filter", "Lanczos",
+            "-resize", f"{target_w}x{target_h}!",
+            "-depth", "8", "rgba:-",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    out, _ = proc.communicate(premul.tobytes())
+    res = np.frombuffer(out, dtype=np.uint8).reshape((target_h, target_w, 4)).copy()
+
+    ra = res[:, :, 3:4].astype(np.float32) / 255.0
+    rrgb = res[:, :, :3].astype(np.float32)
+    mask = ra > (4.0 / 255.0)
+    unpremul = np.zeros_like(rrgb)
+    unpremul[mask[:, :, 0]] = np.clip(rrgb[mask[:, :, 0]] / ra[mask[:, :, 0]], 0, 255)
+    res[:, :, :3] = unpremul.astype(np.uint8)
+    # 清除极低噪声 alpha
+    res[res[:, :, 3] < 8, 3] = 0
+    return res
+
+
+def resize_rgb_cover(rgb: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+    h, w, _ = rgb.shape
+    proc = subprocess.Popen(
+        [
+            "magick",
+            "-size", f"{w}x{h}", "-depth", "8", "rgb:-",
+            "-filter", "Lanczos",
+            "-resize", f"{target_w}x{target_h}^",
+            "-gravity", "center",
+            "-extent", f"{target_w}x{target_h}",
+            "-depth", "8", "rgb:-",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    out, _ = proc.communicate(rgb.tobytes())
+    return np.frombuffer(out, dtype=np.uint8).reshape((target_h, target_w, 3))
+
+
+def cutout_white_bg(cell_rgb: np.ndarray, white_thresh: int = 232, sat_thresh: int = 24,
+                    remove_interior_white: bool = False) -> np.ndarray:
+    """
+    从四周边缘向内 BFS 泛洪消除纯白背景，保护鱼体内部的白色花纹/腹部（如鲨鱼白腹、小丑鱼白条纹）。
+    对枝叶/沉木等镂空物体可开启 remove_interior_white 同步抠除内部封闭纯白洞口。
+    并对交界处 2px 做柔化去白边（color decontamination）。
+    """
+    h, w, _ = cell_rgb.shape
+    r = cell_rgb[:, :, 0].astype(np.int16)
+    g = cell_rgb[:, :, 1].astype(np.int16)
+    b = cell_rgb[:, :, 2].astype(np.int16)
+    lum = (r + g + b) // 3
+    sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+
+    is_bg_candidate = (lum >= white_thresh) & (sat <= sat_thresh)
+    visited = np.zeros((h, w), dtype=bool)
+    q = deque()
+
+    # 四条边框作为泛洪种子
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_bg_candidate[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                q.append((y, x))
+    for y in range(h):
+        for x in (0, w - 1):
+            if is_bg_candidate[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                q.append((y, x))
+
+    while q:
+        cy, cx = q.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_bg_candidate[ny, nx]:
+                visited[ny, nx] = True
+                q.append((ny, nx))
+
+    if remove_interior_white:
+        visited = visited | ((lum >= 240) & (sat <= 14))
+
+    alpha = np.where(visited, 0, 255).astype(np.uint8)
+
+    # 寻找紧贴背景的 1~2px 过渡边缘，抑制残留白边
+    bg_dilated = visited.copy()
+    for _ in range(2):
+        up = np.pad(bg_dilated[:-1, :], ((1, 0), (0, 0)), constant_values=True)
+        dn = np.pad(bg_dilated[1:, :], ((0, 1), (0, 0)), constant_values=True)
+        lt = np.pad(bg_dilated[:, :-1], ((0, 0), (1, 0)), constant_values=True)
+        rt = np.pad(bg_dilated[:, 1:], ((0, 0), (0, 1)), constant_values=True)
+        bg_dilated = bg_dilated | up | dn | lt | rt
+
+    fringe = bg_dilated & (~visited)
+    out_rgb = cell_rgb.copy().astype(np.float32)
+
+    # 对边缘高亮度低饱和度像素，按与白色距离做柔和半透明 + 色彩反混
+    dist_white = np.sqrt(((255.0 - out_rgb) ** 2).sum(axis=2))  # 0..441
+    edge_soft = fringe & (dist_white < 95.0)
+    if np.any(edge_soft):
+        a_f = np.clip((dist_white[edge_soft] - 12.0) / 83.0, 0.0, 1.0)
+        alpha[edge_soft] = (a_f * 255.0).astype(np.uint8)
+        # 反解纯白混合：C_fg = (C_obs - (1 - a)*255) / max(a, 0.25)
+        a_safe = np.maximum(a_f, 0.25)[:, None]
+        out_rgb[edge_soft] = np.clip(
+            (out_rgb[edge_soft] - (1.0 - a_f[:, None]) * 255.0) / a_safe, 0.0, 255.0
+        )
+
+    rgba = np.dstack([out_rgb.astype(np.uint8), alpha])
+    return trim_rgba(rgba)
+
+
+def cutout_black_bg(cell_rgb: np.ndarray, black_thresh: int = 20) -> np.ndarray:
+    """从四周泛洪消除纯黑背景（用于黑底水晶虾等不透明生物）。"""
+    h, w, _ = cell_rgb.shape
+    max_c = cell_rgb.max(axis=2)
+    is_bg_candidate = max_c <= black_thresh
+    visited = np.zeros((h, w), dtype=bool)
+    q = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_bg_candidate[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                q.append((y, x))
+    for y in range(h):
+        for x in (0, w - 1):
+            if is_bg_candidate[y, x] and not visited[y, x]:
+                visited[y, x] = True
+                q.append((y, x))
+    while q:
+        cy, cx = q.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and is_bg_candidate[ny, nx]:
+                visited[ny, nx] = True
+                q.append((ny, nx))
+    alpha = np.where(visited, 0, 255).astype(np.uint8)
+    # 边缘平滑
+    soft = (~visited) & (max_c < 45)
+    alpha[soft] = np.clip((max_c[soft].astype(np.float32) / 45.0) * 255.0, 0, 255).astype(np.uint8)
+    rgba = np.dstack([cell_rgb, alpha])
+    return trim_rgba(rgba)
+
+
+def trim_rgba(rgba: np.ndarray, pad: int = 2) -> np.ndarray:
+    ys, xs = np.where(rgba[:, :, 3] > 16)
+    if len(xs) == 0:
+        return rgba
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(rgba.shape[0], int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(rgba.shape[1], int(xs.max()) + 1 + pad)
+    return rgba[y0:y1, x0:x1]
+
+
+def trim_black_additive(rgb: np.ndarray, thresh: int = 12, pad: int = 2) -> np.ndarray:
+    mask = rgb.max(axis=2) > thresh
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        return rgb
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(rgb.shape[0], int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(rgb.shape[1], int(xs.max()) + 1 + pad)
+    out = rgb[y0:y1, x0:x1].copy()
+    # 压黑底噪，保证加色叠加背景干净
+    out[out.max(axis=2) <= thresh] = 0
+    return out
+
+
+def fit_size(w: int, h: int, max_w: int, max_h: int) -> tuple[int, int]:
+    scale = min(max_w / w, max_h / h)
+    return max(4, int(round(w * scale))), max(4, int(round(h * scale)))
+
+
+def to_rgb565_bytes(rgb: np.ndarray) -> bytes:
+    r = (rgb[:, :, 0].astype(np.uint16) & 0xF8) << 8
+    g = (rgb[:, :, 1].astype(np.uint16) & 0xFC) << 3
+    b = (rgb[:, :, 2].astype(np.uint16)) >> 3
+    c = (r | g | b).astype("<u2")
+    return c.tobytes()
+
+
+def split_grid(img: np.ndarray, rows: int, cols: int) -> list[np.ndarray]:
+    h, w, _ = img.shape
+    cells = []
+    for r in range(rows):
+        y0 = (r * h) // rows
+        y1 = ((r + 1) * h) // rows
+        for c in range(cols):
+            x0 = (c * w) // cols
+            x1 = ((c + 1) * w) // cols
+            cells.append(img[y0:y1, x0:x1])
+    return cells
+
+
+def main():
+    os.makedirs(OUT_SPIFFS_DIR, exist_ok=True)
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
+
+    # (id, name, width, height, fmt, payload_bytes, preview_rgba_or_rgb)
+    records = []
+
+    def add_bg(aid: int, name: str, filename: str):
+        rgb = load_rgb(os.path.join(RAW_DIR, filename))
+        resized = resize_rgb_cover(rgb, 320, 240)
+        records.append((aid, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized), resized))
+
+    def add_sprite_white(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int,
+                         white_thresh: int = 232, sat_thresh: int = 24,
+                         remove_interior_white: bool = False):
+        rgba = cutout_white_bg(cell, white_thresh=white_thresh, sat_thresh=sat_thresh,
+                               remove_interior_white=remove_interior_white)
+        tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
+        scaled = resize_rgba_lanczos(rgba, tw, th)
+        payload = to_rgb565_bytes(scaled[:, :, :3]) + scaled[:, :, 3].tobytes()
+        records.append((aid, name, tw, th, FMT_RGB565_A8, payload, scaled))
+
+    def add_sprite_black(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int):
+        rgba = cutout_black_bg(cell)
+        tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
+        scaled = resize_rgba_lanczos(rgba, tw, th)
+        payload = to_rgb565_bytes(scaled[:, :, :3]) + scaled[:, :, 3].tobytes()
+        records.append((aid, name, tw, th, FMT_RGB565_A8, payload, scaled))
+
+    def add_sprite_additive(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int):
+        trimmed = trim_black_additive(cell, thresh=14)
+        tw, th = fit_size(trimmed.shape[1], trimmed.shape[0], max_w, max_h)
+        # 用 rgba Lanczos 缩放再取 RGB
+        rgba_tmp = np.dstack([trimmed, np.full((trimmed.shape[0], trimmed.shape[1], 1), 255, dtype=np.uint8)])
+        scaled_rgb = resize_rgba_lanczos(rgba_tmp, tw, th)[:, :, :3]
+        scaled_rgb[scaled_rgb.max(axis=2) <= 10] = 0
+        payload = to_rgb565_bytes(scaled_rgb)
+        records.append((aid, name, tw, th, FMT_RGB565_ADD, payload, scaled_rgb))
+
+    # 0-1: 背景
+    add_bg(0, "BG_PLANTED_TANK", "bg_planted_tank.jpg")
+    add_bg(1, "BG_CORAL_REEF", "bg_coral_reef.jpg")
+
+    # 2-7: 淡水写实鱼 (6)
+    fw_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "fish_freshwater_sheet.jpg")), 2, 3)
+    fw_specs = [
+        (2, "FISH_NEON_TETRA", 26, 15),
+        (3, "FISH_ANGELFISH", 34, 38),
+        (4, "FISH_DISCUS", 36, 34),
+        (5, "FISH_GOLDFISH", 38, 28),
+        (6, "FISH_GUPPY", 30, 18),
+        (7, "FISH_CORYDORAS", 28, 16),
+    ]
+    for (aid, name, mw, mh), cell in zip(fw_specs, fw_cells):
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22)
+
+    # 8-13: 海水写实鱼 (6)
+    sw_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "fish_marine_sheet.jpg")), 2, 3)
+    sw_specs = [
+        (8, "FISH_CLOWNFISH", 30, 18),
+        (9, "FISH_BLUE_TANG", 38, 22),
+        (10, "FISH_YELLOW_TANG", 34, 26),
+        (11, "FISH_BUTTERFLYFISH", 34, 28),
+        (12, "FISH_BOXFISH", 28, 18),
+        (13, "FISH_CARDINALFISH", 32, 26),
+    ]
+    for (aid, name, mw, mh), cell in zip(sw_specs, sw_cells):
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22)
+
+    # 14-16: 半透明发光水母 (加色) + 水晶虾 (黑底抠图)
+    glow_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "creatures_glow_sheet.jpg")), 1, 3)
+    add_sprite_additive(14, "CREATURE_MOON_JELLY", glow_cells[0], 30, 40)
+    add_sprite_additive(15, "CREATURE_SEA_NETTLE", glow_cells[1], 28, 48)
+    add_sprite_black(16, "CREATURE_RED_SHRIMP", glow_cells[2], 24, 16)
+
+    # 17-18: 掠食鲨鱼双姿态 (巡航 + 扑咬)
+    shark_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "shark_sheet.jpg")), 2, 1)
+    add_sprite_white(17, "SHARK_CRUISE", shark_cells[0], 112, 46, white_thresh=235, sat_thresh=18)
+    add_sprite_white(18, "SHARK_BITE", shark_cells[1], 112, 48, white_thresh=235, sat_thresh=18)
+
+    # 19-24: 水草与海葵 (6)
+    plant_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "plants_sheet.jpg")), 2, 3)
+    plant_specs = [
+        (19, "PLANT_AMAZON_SWORD", 60, 52),
+        (20, "PLANT_VALLISNERIA", 46, 94),
+        (21, "PLANT_RED_ROTALA", 52, 64),
+        (22, "PLANT_ANUBIAS", 48, 40),
+        (23, "PLANT_JAVA_FERN", 58, 50),
+        (24, "PLANT_ANEMONE", 52, 46),
+    ]
+    for (aid, name, mw, mh), cell in zip(plant_specs, plant_cells):
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22,
+                         remove_interior_white=True)
+
+    # 25-30: 石景与沉木 (6)
+    rock_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "hardscape_sheet.jpg")), 2, 3)
+    rock_specs = [
+        (25, "ROCK_SEIRYU", 66, 62, False),
+        (26, "ROCK_DRAGON", 56, 62, True),
+        (27, "ROCK_DRIFTWOOD", 88, 66, True),
+        (28, "ROCK_PEBBLES", 64, 34, False),
+        (29, "ROCK_ARCH", 76, 44, True),
+        (30, "ROCK_REEF", 72, 50, True),
+    ]
+    for (aid, name, mw, mh, rm_in), cell in zip(rock_specs, rock_cells):
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=234, sat_thresh=20,
+                         remove_interior_white=rm_in)
+
+    # 31-36: 沙滩底栖生物 (螃蟹双步态、海螺、闭合贝壳、张口贝壳、透视海星)
+    benthic_v1 = split_grid(load_rgb(os.path.join(RAW_DIR, "benthic_sheet.jpg")), 2, 3)
+    benthic_v2 = split_grid(load_rgb(os.path.join(RAW_DIR, "benthic_sheet_v2.jpg")), 2, 3)
+    benthic_specs = [
+        (31, "BENTHIC_CRAB_0", 28, 20, benthic_v1[0], True),
+        (32, "BENTHIC_CRAB_1", 28, 20, benthic_v1[1], True),
+        (33, "BENTHIC_CONCH", 24, 18, benthic_v1[2], False),
+        (34, "BENTHIC_CLAM_CLOSED", 22, 18, benthic_v1[3], False),
+        (35, "BENTHIC_CLAM_OPEN", 24, 18, benthic_v1[4], False),
+        (36, "BENTHIC_STARFISH", 26, 16, benthic_v2[5], False),
+    ]
+    for aid, name, mw, mh, cell, rm_in in benthic_specs:
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22,
+                         remove_interior_white=rm_in)
+
+    # 写入二进制包 aquarium.pak
+    header_size = 8 + len(records) * 16
+    offset = header_size
+    table_bytes = bytearray()
+    data_bytes = bytearray()
+
+    for aid, name, w, h, fmt, payload, _ in records:
+        table_bytes += struct.pack("<HHHBBII", aid, w, h, fmt, 0, offset, len(payload))
+        data_bytes += payload
+        offset += len(payload)
+        print(f"  [{aid:2d}] {name:20s} {w:3d}x{h:3d} fmt={fmt} size={len(payload):6d} B")
+
+    with open(OUT_PAK, "wb") as f:
+        f.write(b"AQPK")
+        f.write(struct.pack("<HH", 1, len(records)))
+        f.write(table_bytes)
+        f.write(data_bytes)
+
+    total_kb = os.path.getsize(OUT_PAK) / 1024.0
+    print(f"\nPacked {len(records)} assets -> {OUT_PAK} ({total_kb:.1f} KB)")
+
+    # 生成一张模拟 320x240 实机效果的质检预览图（把所有抠好的精灵贴到深水背景上，放大 2x 查看无白边）
+    bg = records[1][6].copy().astype(np.float32)  # 用蓝色海水缸作质检底图
+    canvas = np.zeros((240 * 2, 320 * 2, 3), dtype=np.float32)
+    # 铺满深海蓝做 640x480 质检板
+    canvas[:, :, 0] = 14
+    canvas[:, :, 1] = 48
+    canvas[:, :, 2] = 92
+
+    def blit_preview(dst: np.ndarray, img: np.ndarray, fmt: int, x: int, y: int):
+        h, w = img.shape[:2]
+        if y + h > dst.shape[0] or x + w > dst.shape[1]:
+            return
+        roi = dst[y:y + h, x:x + w]
+        if fmt == FMT_RGB565_A8:
+            a = img[:, :, 3:4].astype(np.float32) / 255.0
+            dst[y:y + h, x:x + w] = img[:, :, :3].astype(np.float32) * a + roi * (1.0 - a)
+        elif fmt == FMT_RGB565_ADD:
+            dst[y:y + h, x:x + w] = np.clip(roi + img.astype(np.float32), 0, 255)
+
+    cx, cy, row_h = 12, 12, 0
+    for aid, name, w, h, fmt, _, prev in records:
+        if fmt == FMT_RGB565:
+            continue
+        if cx + w + 10 > canvas.shape[1]:
+            cx = 12
+            cy += row_h + 12
+            row_h = 0
+        blit_preview(canvas, prev, fmt, cx, cy)
+        cx += w + 10
+        row_h = max(row_h, h)
+
+    preview_path = os.path.join(PREVIEW_DIR, "cutout_qc_board.png")
+    save_rgb(np.clip(canvas, 0, 255), preview_path)
+    print(f"Saved cutout QC preview -> {preview_path}")
+
+
+if __name__ == "__main__":
+    main()

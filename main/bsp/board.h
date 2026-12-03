@@ -26,8 +26,11 @@ public:
     // 背光亮度控制 (0 ~ 100)
     void SetBacklight(uint8_t percent);
 
-    // 将一整帧本地字节序 RGB565 缓冲异步分条 DMA 刷屏（自动处理 SPI 大端字节序）
+    // 将一整帧本地字节序 RGB565 缓冲异步分条 DMA 刷屏（同步等待完成）
     esp_err_t FlushFrame(const uint16_t* rgb565_buf, int width, int height);
+
+    // 双核异步提交整帧：拷贝至 PSRAM 发送缓冲并唤醒 CPU1 并行刷屏，CPU0 立刻渲染下一帧
+    esp_err_t SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int height);
 
     // 读取当前触摸状态（无触摸芯片时安全返回 pressed=false）
     TouchPoint ReadTouch();
@@ -50,8 +53,9 @@ private:
     static bool IRAM_ATTR OnColorTransDone(esp_lcd_panel_io_handle_t panel_io,
                                            esp_lcd_panel_io_event_data_t* edata,
                                            void* user_ctx);
+    static void FlushWorkerTask(void* arg);
 
-    static constexpr int kStripLines = 24;  // 240 / 24 = 10 strips
+    static constexpr int kStripLines = 15;  // 240 / 15 = 16 条细粒度脏区条带
 
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
@@ -60,6 +64,14 @@ private:
 
     SemaphoreHandle_t dma_done_sem_ = nullptr;
     uint16_t* dma_strip_buf_[2] = {nullptr, nullptr};
+    int dma_buf_idx_ = 0;
+
+    // CPU1 后台智能脏区刷屏双核流水线资源（位于 PSRAM）
+    uint16_t* async_tx_buf_ = nullptr;
+    uint16_t* prev_tx_buf_ = nullptr;
+    bool force_full_refresh_ = true;
+    SemaphoreHandle_t tx_idle_sem_ = nullptr;
+    SemaphoreHandle_t tx_ready_sem_ = nullptr;
     bool initialized_ = false;
 };
 

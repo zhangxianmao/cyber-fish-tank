@@ -2,14 +2,14 @@ idf_component_register(
     SRCS
         "main.cc"
         "bsp/board.cc"
+        "assets/asset_store.cc"
         "gfx/canvas.cc"
-        "sim/fish_species.cc"
-        "sim/tank_scene.cc"
-        "sim/fish_manager.cc"
+        "sim/realistic_tank.cc"
         "app/tank_app.cc"
     INCLUDE_DIRS
         "."
         "bsp"
+        "assets"
         "gfx"
         "sim"
         "app"
@@ -22,4 +22,7 @@ idf_component_register(
         esp_lcd
         esp_timer
         nvs_flash
+        spiffs
 )
+
+spiffs_create_partition_image(assets ../spiffs_assets FLASH_IN_PROJECT)

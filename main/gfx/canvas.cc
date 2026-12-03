@@ -1,6 +1,7 @@
 #include "canvas.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <esp_heap_caps.h>
@@ -10,20 +11,33 @@ namespace gfx {
 
 namespace {
 constexpr const char* kTag = "Canvas";
+
+// 256 项快速正弦查表（避免 3D 精灵与水草每帧数百次浮点 sinf 调用）
+struct SinLut {
+    float table[256];
+    SinLut() {
+        for (int i = 0; i < 256; ++i) {
+            table[i] = std::sinf(static_cast<float>(i) * (6.2831853f / 256.0f));
+        }
+    }
+};
+
+inline float FastSin(float rad) {
+    static const SinLut kLut;
+    constexpr float kScale = 256.0f / 6.2831853f;
+    const int idx = static_cast<int>(rad * kScale) & 255;
+    return kLut.table[idx];
+}
 }
 
 uint16_t HsvToRgb565(uint16_t h, uint8_t s, uint8_t v) {
     h %= 360;
-    if (s == 0) {
-        return Rgb565(v, v, v);
-    }
+    if (s == 0) return Rgb565(v, v, v);
     const uint8_t region = static_cast<uint8_t>(h / 60);
     const uint16_t rem = (h % 60) * 255 / 60;
-
     const uint8_t p = static_cast<uint8_t>((v * (255 - s)) >> 8);
     const uint8_t q = static_cast<uint8_t>((v * (255 - ((s * rem) >> 8))) >> 8);
     const uint8_t t = static_cast<uint8_t>((v * (255 - ((s * (255 - rem)) >> 8))) >> 8);
-
     switch (region) {
         case 0: return Rgb565(v, t, p);
         case 1: return Rgb565(q, v, p);
@@ -72,9 +86,12 @@ bool Canvas::Allocate(int width, int height) {
 
 void Canvas::Clear(uint16_t color) {
     const int n = width_ * height_;
-    for (int i = 0; i < n; ++i) {
-        pixels_[i] = color;
-    }
+    for (int i = 0; i < n; ++i) pixels_[i] = color;
+}
+
+void Canvas::CopyFrom(const uint16_t* src_rgb565) {
+    if (!src_rgb565 || !pixels_) return;
+    std::memcpy(pixels_, src_rgb565, static_cast<size_t>(width_) * height_ * sizeof(uint16_t));
 }
 
 void Canvas::FillVerticalGradient(uint16_t top_color, uint16_t bottom_color) {
@@ -92,9 +109,7 @@ void Canvas::FillVerticalGradient(uint16_t top_color, uint16_t bottom_color) {
         const int b = b0 + ((b1 - b0) * y) / denom;
         const uint16_t c = static_cast<uint16_t>((r << 11) | (g << 5) | b);
         uint16_t* row = pixels_ + y * width_;
-        for (int x = 0; x < width_; ++x) {
-            row[x] = c;
-        }
+        for (int x = 0; x < width_; ++x) row[x] = c;
     }
 }
 
@@ -157,14 +172,8 @@ void Canvas::DrawLine(int x0, int y0, int x1, int y1, uint16_t color, uint8_t al
         BlendPixel(x0, y0, color, alpha);
         if (x0 == x1 && y0 == y1) break;
         int e2 = 2 * err;
-        if (e2 >= dy) {
-            err += dy;
-            x0 += sx;
-        }
-        if (e2 <= dx) {
-            err += dx;
-            y0 += sy;
-        }
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
     }
 }
 
@@ -185,13 +194,8 @@ void Canvas::FillRect(int x, int y, int w, int h, uint16_t color, uint8_t alpha)
 }
 
 void Canvas::DrawCircle(int cx, int cy, int r, uint16_t color, uint8_t alpha) {
-    if (r <= 0) {
-        BlendPixel(cx, cy, color, alpha);
-        return;
-    }
-    int x = r;
-    int y = 0;
-    int err = 1 - x;
+    if (r <= 0) { BlendPixel(cx, cy, color, alpha); return; }
+    int x = r, y = 0, err = 1 - x;
     while (x >= y) {
         BlendPixel(cx + x, cy + y, color, alpha);
         BlendPixel(cx + y, cy + x, color, alpha);
@@ -202,27 +206,18 @@ void Canvas::DrawCircle(int cx, int cy, int r, uint16_t color, uint8_t alpha) {
         BlendPixel(cx + y, cy - x, color, alpha);
         BlendPixel(cx + x, cy - y, color, alpha);
         ++y;
-        if (err < 0) {
-            err += 2 * y + 1;
-        } else {
-            --x;
-            err += 2 * (y - x + 1);
-        }
+        if (err < 0) err += 2 * y + 1;
+        else { --x; err += 2 * (y - x + 1); }
     }
 }
 
 void Canvas::FillCircle(int cx, int cy, int r, uint16_t color, uint8_t alpha) {
-    if (r <= 0) {
-        BlendPixel(cx, cy, color, alpha);
-        return;
-    }
+    if (r <= 0) { BlendPixel(cx, cy, color, alpha); return; }
     for (int dy = -r; dy <= r; ++dy) {
         const int py = cy + dy;
         if (py < 0 || py >= height_) continue;
         int dx = 0;
-        while ((dx + 1) * (dx + 1) + dy * dy <= r * r) {
-            ++dx;
-        }
+        while ((dx + 1) * (dx + 1) + dy * dy <= r * r) ++dx;
         DrawHLine(cx - dx, py, dx * 2 + 1, color, alpha);
     }
 }
@@ -234,7 +229,6 @@ void Canvas::DrawGlow(int cx, int cy, int radius, uint16_t color, uint8_t peak_a
     const int y1 = std::min(height_ - 1, cy + radius);
     const int x0 = std::max(0, cx - radius);
     const int x1 = std::min(width_ - 1, cx + radius);
-
     for (int py = y0; py <= y1; ++py) {
         const int dy = py - cy;
         const int dy2 = dy * dy;
@@ -243,14 +237,11 @@ void Canvas::DrawGlow(int cx, int cy, int radius, uint16_t color, uint8_t peak_a
             const int dx = px - cx;
             const int d2 = dx * dx + dy2;
             if (d2 >= r2) continue;
-            // 二次衰减让光晕中心聚光、边缘柔和
             const int inv = r2 - d2;
             const uint32_t ratio = (static_cast<uint32_t>(inv) * inv) /
                                    (static_cast<uint32_t>(r2) * r2 / 255U + 1U);
             const uint8_t a = static_cast<uint8_t>((ratio * peak_alpha) >> 8);
-            if (a > 2) {
-                row[px] = AddRgb565(row[px], color, a);
-            }
+            if (a > 2) row[px] = AddRgb565(row[px], color, a);
         }
     }
 }
@@ -258,32 +249,249 @@ void Canvas::DrawGlow(int cx, int cy, int radius, uint16_t color, uint8_t peak_a
 void Canvas::BlitIndexedSprite(const uint8_t* sprite, int sw, int sh,
                                const uint16_t* palette,
                                int dx, int dy,
-                               bool flip_x,
-                               int scale,
-                               uint8_t alpha,
-                               int glitch_offset) {
+                               bool flip_x, int scale, uint8_t alpha, int glitch_offset) {
     if (!sprite || !palette || scale < 1 || alpha == 0) return;
-
     for (int sy = 0; sy < sh; ++sy) {
         const uint8_t* row = sprite + sy * sw;
         const int row_shift = (glitch_offset != 0 && ((sy & 1) == 0)) ? glitch_offset : 0;
         const int py_base = dy + sy * scale;
         if (py_base + scale <= 0 || py_base >= height_) continue;
-
         for (int sx = 0; sx < sw; ++sx) {
             const uint8_t idx = row[flip_x ? (sw - 1 - sx) : sx];
             if (idx == 0) continue;
             const uint16_t color = palette[idx];
             const int px_base = dx + sx * scale + row_shift;
-
             if (scale == 1) {
-                if (alpha == 255) {
-                    PutPixel(px_base, py_base, color);
-                } else {
-                    BlendPixel(px_base, py_base, color, alpha);
-                }
+                if (alpha == 255) PutPixel(px_base, py_base, color);
+                else BlendPixel(px_base, py_base, color, alpha);
             } else {
                 FillRect(px_base, py_base, scale, scale, color, alpha);
+            }
+        }
+    }
+}
+
+void Canvas::BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                         int dx, int dy, bool flip_x, uint8_t global_alpha) {
+    if (!rgb || !alpha || global_alpha == 0) return;
+
+    const int y0 = std::max(0, -dy);
+    const int y1 = std::min(sh, height_ - dy);
+    const int x0 = std::max(0, -dx);
+    const int x1 = std::min(sw, width_ - dx);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    for (int sy = y0; sy < y1; ++sy) {
+        uint16_t* dst_row = pixels_ + (dy + sy) * width_;
+        const uint16_t* src_rgb = rgb + sy * sw;
+        const uint8_t* src_a = alpha + sy * sw;
+        for (int sx = x0; sx < x1; ++sx) {
+            const int s_idx = flip_x ? (sw - 1 - sx) : sx;
+            uint8_t a = src_a[s_idx];
+            if (a < 8) continue;
+            if (global_alpha < 255) a = static_cast<uint8_t>((a * global_alpha) >> 8);
+            uint16_t& dst = dst_row[dx + sx];
+            if (a >= 248) dst = src_rgb[s_idx];
+            else dst = BlendRgb565(dst, src_rgb[s_idx], a);
+        }
+    }
+}
+
+void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                          int center_x, int center_y, bool flip_x,
+                          float wave_phase, float wave_amp,
+                          float scale_x, float scale_y,
+                          uint16_t haze_color, uint8_t haze_amount,
+                          float pitch_slope) {
+    if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
+
+    const int dw = std::clamp(static_cast<int>(sw * scale_x + 0.5f), 2, 220);
+    const int dh = std::max(2, static_cast<int>(sh * scale_y + 0.5f));
+    const int x_start = center_x - dw / 2;
+    const int y_start = center_y - dh / 2;
+
+    const int cx0 = std::max(0, -x_start);
+    const int cx1 = std::min(dw, width_ - x_start);
+    if (cx0 >= cx1) return;
+
+    const float half_dw = dw * 0.5f;
+    const float inv_sw = 1.0f / static_cast<float>(sw);
+    const uint32_t step_x_fp = static_cast<uint32_t>((static_cast<uint64_t>(sw) << 16) / dw);
+    const uint32_t step_y_fp = static_cast<uint32_t>((static_cast<uint64_t>(sh) << 16) / dh);
+
+    // 预计算每列的源索引与垂直波浪/俯仰偏移（仅一次循环，后续按行顺序读 PSRAM，Cache 命中率翻倍！）
+    uint16_t col_sx[220];
+    int16_t col_y_base[220];
+    const bool has_wave = (wave_amp > 0.05f);
+    const bool has_pitch = (std::fabs(pitch_slope) > 0.005f);
+
+    for (int ox = cx0; ox < cx1; ++ox) {
+        const int sx_raw = static_cast<int>((static_cast<uint32_t>(ox) * step_x_fp) >> 16);
+        const int sx = flip_x ? (sw - 1 - sx_raw) : sx_raw;
+        col_sx[ox] = static_cast<uint16_t>(sx);
+
+        int dy_off = 0;
+        if (has_wave) {
+            const float tail_t = 1.0f - static_cast<float>(sx) * inv_sw;
+            dy_off += static_cast<int>(FastSin(wave_phase - tail_t * 4.2f) * wave_amp * (tail_t * tail_t));
+        }
+        if (has_pitch) {
+            const float rel_x = static_cast<float>(ox) - half_dw;
+            dy_off += static_cast<int>((flip_x ? -rel_x : rel_x) * pitch_slope);
+        }
+        col_y_base[ox] = static_cast<int16_t>(y_start + dy_off);
+    }
+
+    // 行优先遍历：保证对 PSRAM 中 src_rgb/src_a 的读取 100% 落在同一 Cache 行内！
+    uint32_t sy_fp = 0;
+    if (haze_amount == 0) {
+        for (int oy = 0; oy < dh; ++oy, sy_fp += step_y_fp) {
+            const int sy = static_cast<int>(sy_fp >> 16);
+            const uint16_t* src_rgb_row = rgb + sy * sw;
+            const uint8_t* src_a_row = alpha + sy * sw;
+            for (int ox = cx0; ox < cx1; ++ox) {
+                const int py = col_y_base[ox] + oy;
+                if (static_cast<unsigned>(py) >= static_cast<unsigned>(height_)) continue;
+                const uint16_t sx = col_sx[ox];
+                const uint8_t a = src_a_row[sx];
+                if (a < 10) continue;
+                uint16_t& dst = pixels_[py * width_ + x_start + ox];
+                if (a >= 246) dst = src_rgb_row[sx];
+                else dst = BlendRgb565(dst, src_rgb_row[sx], a);
+            }
+        }
+    } else {
+        for (int oy = 0; oy < dh; ++oy, sy_fp += step_y_fp) {
+            const int sy = static_cast<int>(sy_fp >> 16);
+            const uint16_t* src_rgb_row = rgb + sy * sw;
+            const uint8_t* src_a_row = alpha + sy * sw;
+            for (int ox = cx0; ox < cx1; ++ox) {
+                const int py = col_y_base[ox] + oy;
+                if (static_cast<unsigned>(py) >= static_cast<unsigned>(height_)) continue;
+                const uint16_t sx = col_sx[ox];
+                const uint8_t a = src_a_row[sx];
+                if (a < 10) continue;
+                const uint16_t src = BlendRgb565(src_rgb_row[sx], haze_color, haze_amount);
+                uint16_t& dst = pixels_[py * width_ + x_start + ox];
+                if (a >= 246) dst = src;
+                else dst = BlendRgb565(dst, src, a);
+            }
+        }
+    }
+}
+
+void Canvas::BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                           int dx, int dy, float sway_phase, float sway_amp,
+                           uint16_t tint_color, uint8_t tint_amount) {
+    if (!rgb || !alpha || sw <= 0 || sh <= 0) return;
+    const int y0 = std::max(0, -dy);
+    const int y1 = std::min(sh, height_ - dy);
+    if (y0 >= y1) return;
+
+    const float inv_sh = 1.0f / static_cast<float>(sh);
+    for (int sy = y0; sy < y1; ++sy) {
+        // 底部固定 (frac=0)，顶部随水流柔顺摆动 (frac=1)
+        const float frac = 1.0f - static_cast<float>(sy) * inv_sh;
+        const int shift_x = static_cast<int>(
+            FastSin(sway_phase + frac * 1.8f) * sway_amp * frac * frac);
+        const int row_x = dx + shift_x;
+        const int x0 = std::max(0, -row_x);
+        const int x1 = std::min(sw, width_ - row_x);
+        if (x0 >= x1) continue;
+
+        // 根部最底 5px 轻微暗部 AO 与柔化，消除硬生生贴在沙面上的违和感
+        const int dist_from_bottom = sh - 1 - sy;
+        const uint8_t base_shade = (dist_from_bottom < 8)
+                                       ? static_cast<uint8_t>((8 - dist_from_bottom) * 14)
+                                       : 0;
+
+        uint16_t* dst_row = pixels_ + (dy + sy) * width_;
+        const uint16_t* src_rgb = rgb + sy * sw;
+        const uint8_t* src_a = alpha + sy * sw;
+        for (int sx = x0; sx < x1; ++sx) {
+            uint8_t a = src_a[sx];
+            if (a < 10) continue;
+            if (dist_from_bottom < 4) {
+                a = static_cast<uint8_t>((a * (dist_from_bottom + 2)) / 6);
+            }
+            uint16_t c = src_rgb[sx];
+            if (tint_amount > 0) {
+                c = BlendRgb565(c, tint_color, tint_amount);
+            }
+            if (base_shade > 0) {
+                c = BlendRgb565(c, 0x0000, base_shade);
+            }
+            uint16_t& dst = dst_row[row_x + sx];
+            if (a >= 246) dst = c;
+            else dst = BlendRgb565(dst, c, a);
+        }
+    }
+}
+
+void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
+                              int center_x, int center_y,
+                              float wave_phase, float wave_amp,
+                              uint8_t intensity, float scale) {
+    if (!rgb || sw <= 0 || sh <= 0 || intensity == 0 || scale <= 0.1f) return;
+    const int dw = std::max(2, static_cast<int>(sw * scale + 0.5f));
+    const int dh = std::max(2, static_cast<int>(sh * scale + 0.5f));
+    const int dx = center_x - dw / 2;
+    const int dy = center_y - dh / 2;
+    const int y0 = std::max(0, -dy);
+    const int y1 = std::min(dh, height_ - dy);
+    if (y0 >= y1) return;
+
+    const float inv_dh = 1.0f / static_cast<float>(dh);
+    const uint32_t step_x_fp = static_cast<uint32_t>((static_cast<uint64_t>(sw) << 16) / dw);
+    const uint32_t step_y_fp = static_cast<uint32_t>((static_cast<uint64_t>(sh) << 16) / dh);
+
+    for (int oy = y0; oy < y1; ++oy) {
+        const float frac = static_cast<float>(oy) * inv_dh;
+        const int shift_x = (frac > 0.35f)
+            ? static_cast<int>(FastSin(wave_phase - frac * 4.5f) * wave_amp * (frac - 0.35f))
+            : 0;
+        const int row_x = dx + shift_x;
+        const int x0 = std::max(0, -row_x);
+        const int x1 = std::min(dw, width_ - row_x);
+        if (x0 >= x1) continue;
+
+        const int sy = static_cast<int>((static_cast<uint32_t>(oy) * step_y_fp) >> 16);
+        uint16_t* dst_row = pixels_ + (dy + oy) * width_;
+        const uint16_t* src_rgb = rgb + sy * sw;
+        uint32_t sx_fp = static_cast<uint32_t>(x0) * step_x_fp;
+        for (int ox = x0; ox < x1; ++ox, sx_fp += step_x_fp) {
+            const uint16_t c = src_rgb[sx_fp >> 16];
+            if (c == 0) continue;
+            uint16_t& dst = dst_row[row_x + ox];
+            dst = AddRgb565(dst, c, intensity);
+        }
+    }
+}
+
+void Canvas::DrawSoftEllipseShadow(int cx, int cy, int rx, int ry,
+                                   uint16_t shadow_color, uint8_t peak_alpha) {
+    if (rx <= 1 || ry <= 1 || peak_alpha < 4) return;
+    const int y0 = std::max(0, cy - ry);
+    const int y1 = std::min(height_ - 1, cy + ry);
+    const int x0 = std::max(0, cx - rx);
+    const int x1 = std::min(width_ - 1, cx + rx);
+    if (x0 > x1 || y0 > y1) return;
+
+    // 纯整数定点运算消除椭圆投影的浮点开销
+    const uint32_t inv_rx2_fp = (1U << 16) / static_cast<uint32_t>(rx * rx);
+    const uint32_t inv_ry2_fp = (1U << 16) / static_cast<uint32_t>(ry * ry);
+    for (int y = y0; y <= y1; ++y) {
+        const int dy = y - cy;
+        const uint32_t ny2_fp = static_cast<uint32_t>(dy * dy) * inv_ry2_fp;
+        if (ny2_fp >= (1U << 16)) continue;
+        uint16_t* row = pixels_ + y * width_;
+        for (int x = x0; x <= x1; ++x) {
+            const int dx = x - cx;
+            const uint32_t d2_fp = static_cast<uint32_t>(dx * dx) * inv_rx2_fp + ny2_fp;
+            if (d2_fp >= (1U << 16)) continue;
+            const uint8_t a = static_cast<uint8_t>((peak_alpha * ((1U << 16) - d2_fp)) >> 16);
+            if (a > 3) {
+                row[x] = BlendRgb565(row[x], shadow_color, a);
             }
         }
     }

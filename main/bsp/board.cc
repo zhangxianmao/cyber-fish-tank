@@ -2,6 +2,7 @@
 #include "board_config.h"
 
 #include <algorithm>
+#include <cstring>
 #include <driver/gpio.h>
 #include <driver/ledc.h>
 #include <driver/spi_master.h>
@@ -9,6 +10,7 @@
 #include <esp_lcd_ili9341.h>
 #include <esp_lcd_touch_ft5x06.h>
 #include <esp_log.h>
+#include <freertos/task.h>
 
 namespace bsp {
 
@@ -206,6 +208,110 @@ esp_err_t Board::InitSpiDisplay() {
     ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel_, BOARD_LCD_SWAP_XY));
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_, BOARD_LCD_MIRROR_X, BOARD_LCD_MIRROR_Y));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
+
+    // 初始化 CPU1 后台智能脏区刷屏流水线（利用空闲第二核 + PSRAM 帧对比，在稳健 40MHz 下大幅提升 FPS）
+    const size_t full_bytes = BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t);
+    async_tx_buf_ = static_cast<uint16_t*>(
+        heap_caps_malloc(full_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    prev_tx_buf_ = static_cast<uint16_t*>(
+        heap_caps_malloc(full_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    tx_idle_sem_ = xSemaphoreCreateBinary();
+    tx_ready_sem_ = xSemaphoreCreateBinary();
+    force_full_refresh_ = true;
+    dma_buf_idx_ = 0;
+    if (async_tx_buf_ && prev_tx_buf_ && tx_idle_sem_ && tx_ready_sem_) {
+        xSemaphoreGive(tx_idle_sem_);
+        xTaskCreatePinnedToCore(FlushWorkerTask, "lcd_flush", 4096, this, 5, nullptr, 1);
+        ESP_LOGI(kTag, "Dual-core dirty-rect LCD flush worker started on CPU1");
+    }
+    return ESP_OK;
+}
+
+void Board::FlushWorkerTask(void* arg) {
+    auto* self = static_cast<Board*>(arg);
+    while (true) {
+        if (xSemaphoreTake(self->tx_ready_sem_, portMAX_DELAY) == pdTRUE) {
+            const bool full = self->force_full_refresh_;
+            self->force_full_refresh_ = false;
+
+            for (int y = 0; y < BOARD_LCD_HEIGHT; y += kStripLines) {
+                const int lines = std::min(kStripLines, BOARD_LCD_HEIGHT - y);
+                int min_x = BOARD_LCD_WIDTH;
+                int max_x = -1;
+
+                if (full) {
+                    min_x = 0;
+                    max_x = BOARD_LCD_WIDTH - 1;
+                } else {
+                    // 32-bit 步进快速扫描本条带的脏列边界 [min_x, max_x]
+                    constexpr int kWordsPerRow = BOARD_LCD_WIDTH >> 1;
+                    for (int row = 0; row < lines; ++row) {
+                        const uint32_t* cur32 = reinterpret_cast<const uint32_t*>(
+                            self->async_tx_buf_ + (y + row) * BOARD_LCD_WIDTH);
+                        const uint32_t* prev32 = reinterpret_cast<const uint32_t*>(
+                            self->prev_tx_buf_ + (y + row) * BOARD_LCD_WIDTH);
+                        for (int w = 0; w < kWordsPerRow; ++w) {
+                            if (cur32[w] != prev32[w]) {
+                                const int x0 = w << 1;
+                                const int x1 = x0 + 1;
+                                if (x0 < min_x) min_x = x0;
+                                if (x1 > max_x) max_x = x1;
+                            }
+                        }
+                    }
+                }
+
+                // 无变化条带直接跳过，节省大量 SPI 带宽
+                if (min_x > max_x) {
+                    continue;
+                }
+
+                // 对齐到偶数起止像素，便于 32-bit 向量化字节序交换
+                min_x &= ~1;
+                max_x |= 1;
+                if (max_x >= BOARD_LCD_WIDTH) max_x = BOARD_LCD_WIDTH - 1;
+                const int dirty_w = max_x - min_x + 1;
+                const int dirty_words = dirty_w >> 1;
+
+                const int cur_buf = self->dma_buf_idx_;
+                uint32_t* dst32 = reinterpret_cast<uint32_t*>(self->dma_strip_buf_[cur_buf]);
+
+                // 仅拷贝并交换脏矩形像素到内部 DMA 缓冲，同时更新 prev_tx_buf_
+                for (int row = 0; row < lines; ++row) {
+                    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(
+                        self->async_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
+                    uint32_t* prev32 = reinterpret_cast<uint32_t*>(
+                        self->prev_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
+                    for (int w = 0; w < dirty_words; ++w) {
+                        const uint32_t v = src32[w];
+                        prev32[w] = v;
+                        *dst32++ = ((v & 0x00FF00FFU) << 8) | ((v & 0xFF00FF00U) >> 8);
+                    }
+                }
+
+                xSemaphoreTake(self->dma_done_sem_, portMAX_DELAY);
+                esp_lcd_panel_draw_bitmap(self->panel_, min_x, y,
+                                          min_x + dirty_w, y + lines,
+                                          self->dma_strip_buf_[cur_buf]);
+                self->dma_buf_idx_ ^= 1;
+            }
+            // 所有脏区像素已脱离 async_tx_buf_，安全释放给 CPU0；且跨帧严格交替 dma_buf_idx_ 防冲突
+            xSemaphoreGive(self->tx_idle_sem_);
+        }
+    }
+}
+
+esp_err_t Board::SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int height) {
+    if (!async_tx_buf_ || !tx_idle_sem_ || !tx_ready_sem_) {
+        return FlushFrame(rgb565_buf, width, height);
+    }
+    if (!rgb565_buf || width != BOARD_LCD_WIDTH || height != BOARD_LCD_HEIGHT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(tx_idle_sem_, portMAX_DELAY);
+    std::memcpy(async_tx_buf_, rgb565_buf,
+                static_cast<size_t>(width) * height * sizeof(uint16_t));
+    xSemaphoreGive(tx_ready_sem_);
     return ESP_OK;
 }
 

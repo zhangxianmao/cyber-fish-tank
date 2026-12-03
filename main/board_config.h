@@ -13,13 +13,14 @@
 #define BOARD_LCD_CS_PIN          GPIO_NUM_10
 #define BOARD_LCD_DC_PIN          GPIO_NUM_46
 #define BOARD_LCD_RST_PIN         GPIO_NUM_NC
-#define BOARD_LCD_PCLK_HZ         (60 * 1000 * 1000)
+// 40 MHz 为 ILI9341 绝对稳定上限（80 MHz 会导致屏幕地址错乱跳屏），配合 CPU1 智能脏区局部刷新实现高帧率
+#define BOARD_LCD_PCLK_HZ         (40 * 1000 * 1000)
 
 #define BOARD_LCD_WIDTH           320
 #define BOARD_LCD_HEIGHT          240
 #define BOARD_LCD_SWAP_XY         true
-#define BOARD_LCD_MIRROR_X        false
-#define BOARD_LCD_MIRROR_Y        true
+#define BOARD_LCD_MIRROR_X        true
+#define BOARD_LCD_MIRROR_Y        false
 #define BOARD_LCD_INVERT_COLOR    true
 
 // Backlight: PWM (高电平有效)

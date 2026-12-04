@@ -515,10 +515,12 @@ void RealisticTank::PopulateInitialEcosystem() {
         SpawnEdibleFish(PickEdibleFishAsset(), FishSpawn::kScattered);
     }
 
-    // 2. 独立点缀非鱼类海洋生物（鲨鱼绝不捕食！）
+    // 2. 独立点缀非鱼类生物（鲨鱼绝不捕食！水母由 kEnableJellyfish 控制暂停出场）
     if (biome_ == BiomeMode::kMarineReef) {
-        SpawnAmbientCreature(assets::AssetId::kCreatureMoonJelly, false);
-        SpawnAmbientCreature(assets::AssetId::kCreatureSeaNettle, false);
+        if constexpr (kEnableJellyfish) {
+            SpawnAmbientCreature(assets::AssetId::kCreatureMoonJelly, false);
+            SpawnAmbientCreature(assets::AssetId::kCreatureSeaNettle, false);
+        }
     } else {
         SpawnAmbientCreature(assets::AssetId::kCreatureRedShrimp, false);
     }

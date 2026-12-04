@@ -313,6 +313,7 @@ private:
     static constexpr int kReplenishTriggerCount = 15;
     static constexpr float kReplenishIntervalSec = 2.0f;
     static constexpr bool kEnableWhalePair = false;  // 鲸鲨资产与代码保留，当前暂停出场
+    static constexpr bool kEnableJellyfish = false;  // 水母资产与代码保留，当前暂停出场
 
     static constexpr int kMaxBenthic = 8;
     static constexpr int kMaxPlants = 8;

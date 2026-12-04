@@ -1414,9 +1414,13 @@ void RealisticTank::UpdateShark(float dt_sec)
     s.pitch = std::clamp(-s.vy / s.speed * 0.3f, -0.12f, 0.12f);
     if (s.state == SharkState::kShaking)
     {
-        s.pitch += 0.10f * gfx::FastSin(s.state_timer * (3.0f * 6.2831853f / 0.4f));
+        // 用起止归零的阻尼包络做 1.5 次沉稳低幅甩头，避免 7.5 Hz 高频全身抽搐。
+        const float p = std::clamp(s.state_timer / 0.55f, 0.0f, 1.0f);
+        const float env = gfx::FastSin(p * 3.1415927f) * (1.0f - 0.35f * p);
+        s.pitch += 0.032f * env * gfx::FastSin(p * (1.5f * 6.2831853f));
     }
-    s.wave_phase += dt_sec * (0.9f * 6.2831853f / 70.0f) * s.speed;
+    const float beat_hz = 0.78f + 0.65f * std::clamp((s.speed - 55.0f) / 135.0f, 0.0f, 1.0f);
+    s.wave_phase += dt_sec * 6.2831853f * beat_hz;
     if (s.wave_phase >= 6.2831853f) s.wave_phase -= 6.2831853f;
 
     const auto mouth = SharkMouthPosition();
@@ -1523,8 +1527,8 @@ void RealisticTank::UpdateShark(float dt_sec)
             }
             break;
         case SharkState::kShaking:
-            s.jaw_open = std::max(0.0f, 1.0f - s.state_timer / 0.4f);
-            if (s.state_timer >= 0.4f)
+            s.jaw_open = std::max(0.0f, 1.0f - s.state_timer / 0.35f);
+            if (s.state_timer >= 0.55f)
             {
                 s.hunger = std::max(0.0f, s.hunger - 0.6f);
                 SetSharkState(SharkState::kSated);
@@ -2354,12 +2358,20 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 const auto proj = Project3D(shark_.wx, shark_.wy, shark_.wz);
                 const float sc = shark_.sprite_scale;
                 const float side = shark_.turn_side;
-                // 当前两帧为 112×40 与 112×44，咬合帧的躯干中心比巡游帧高约 2 个源像素。
-                const float center_y = proj.subpixel_y + (biting ? 2.0f * sc : 0.0f);
+                // 实测巡游帧(112×40)与咬合帧(112×44)的躯干中线差约 1.5 个源像素。
+                const float center_y = proj.subpixel_y + (biting ? 1.5f * sc : 0.0f);
                 const auto& texture = fish_textures_[static_cast<size_t>(id)];
                 float tail_amp = 0.8f;
-                if (shark_.state == SharkState::kShaking) tail_amp *= 2.5f;
-                if (shark_.state == SharkState::kSated) tail_amp *= 0.65f;
+                float swish_amp = 0.12f;
+                if (shark_.state == SharkState::kShaking) {
+                    const float p = std::clamp(shark_.state_timer / 0.55f, 0.0f, 1.0f);
+                    const float env = gfx::FastSin(p * 3.1415927f) * (1.0f - 0.35f * p);
+                    tail_amp *= (1.0f + 0.45f * env);
+                    swish_amp += 0.06f * env;
+                } else if (shark_.state == SharkState::kSated) {
+                    const float calm = std::clamp(shark_.state_timer / 0.5f, 0.0f, 1.0f);
+                    tail_amp *= (1.0f - 0.35f * calm);
+                }
                 const float top_t = std::clamp((shark_.wy + 56.0f) * (1.0f / 134.0f), 0.0f, 1.0f);
                 const float ray_t = ray_intensity_at(proj.subpixel_x, center_y);
                 const auto light = static_cast<uint8_t>(std::clamp(128.0f + top_t * 40.0f + ray_t * 25.0f,
@@ -2370,7 +2382,7 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 canvas.BlitFish(sa->rgb565, sa->alpha, sa->width, sa->height,
                                 proj.subpixel_x, center_y, side, shark_.wave_phase, tail_amp * sc,
                                 sc, sc, water_haze_color_, DepthHaze(shark_.wz), shark_.pitch * side,
-                                texture.alpha_blocks, texture.expanded_colors, 0.12f,
+                                texture.alpha_blocks, texture.expanded_colors, swish_amp,
                                 0.0f, 0.0f, light, red_gain);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {

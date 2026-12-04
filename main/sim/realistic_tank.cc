@@ -1990,23 +1990,54 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
     const float t_glint = QuantizeEffectTime(elapsed_sec_, tuning::kGlintUpdateHz);
     const float t_caustic = QuantizeEffectTime(elapsed_sec_, tuning::kCausticUpdateHz);
     uint16_t* fb = canvas.data();
+    // 逐像素绘制体积光束并叠加 4x4 Bayer 有序抖动，去除隔行网点与低亮度色带。
+    static constexpr float kBayer4[4][4] = {
+        { 0.0f / 16.0f,  8.0f / 16.0f,  2.0f / 16.0f, 10.0f / 16.0f},
+        {12.0f / 16.0f,  4.0f / 16.0f, 14.0f / 16.0f,  6.0f / 16.0f},
+        { 3.0f / 16.0f, 11.0f / 16.0f,  1.0f / 16.0f,  9.0f / 16.0f},
+        {15.0f / 16.0f,  7.0f / 16.0f, 13.0f / 16.0f,  5.0f / 16.0f},
+    };
+    const float ray_r5 = static_cast<float>((ray_col >> 11) & 0x1F) * (1.0f / 255.0f);
+    const float ray_g6 = static_cast<float>((ray_col >> 5) & 0x3F) * (1.0f / 255.0f);
+    const float ray_b5 = static_cast<float>(ray_col & 0x1F) * (1.0f / 255.0f);
     for (int r = 0; r < 3; ++r) {
         const float base_x = std::round(64.0f + r * 96.0f +
                                         std::sinf(t_ray * 0.42f + r * 2.1f) * 16.0f);
         const float breath = 0.65f + 0.35f * std::sinf(t_ray * 0.75f + r * 1.7f);
-        for (int y = 14; y < 142; y += 2) {
-            const float prog = static_cast<float>(y - 14) / 128.0f;
+        for (int y = 14; y < 142; ++y) {
+            const float prog = static_cast<float>(y - 14) * (1.0f / 128.0f);
+            const float base_alpha = 11.0f * breath * (1.0f - prog);
+            if (base_alpha < 1.2f) break;
             const int cx = static_cast<int>(base_x + prog * 24.0f);
             const int hw = static_cast<int>(10.0f + prog * 18.0f);
-            const uint8_t alpha = static_cast<uint8_t>(22.0f * breath * (1.0f - prog));
-            if (alpha < 4) break;
             const int x0 = std::max(0, cx - hw);
             const int x1 = std::min(width_ - 1, cx + hw);
-            uint16_t* row0 = fb + y * width_;
-            uint16_t* row1 = fb + (y + 1) * width_;
-            for (int x = x0; x <= x1; x += 2) {
-                row0[x] = gfx::AddRgb565(row0[x], ray_col, alpha);
-                row1[x + 1 < width_ ? x + 1 : x] = gfx::AddRgb565(row1[x + 1 < width_ ? x + 1 : x], ray_col, alpha);
+            const float fr = ray_r5 * base_alpha;
+            const float fg = ray_g6 * base_alpha;
+            const float fb_c = ray_b5 * base_alpha;
+            const float* bayer_row = kBayer4[y & 3];
+            uint8_t dr[4], dg[4], db[4];
+            for (int bx = 0; bx < 4; ++bx) {
+                const float d = bayer_row[bx];
+                dr[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fr + d)));
+                dg[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fg + d)));
+                db[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fb_c + d)));
+            }
+            uint16_t* row = fb + y * width_;
+            for (int x = x0; x <= x1; ++x) {
+                const int bx = x & 3;
+                const uint32_t ar = dr[bx];
+                const uint32_t ag = dg[bx];
+                const uint32_t ab = db[bx];
+                if ((ar | ag | ab) == 0U) continue;
+                const uint32_t px = row[x];
+                uint32_t cr = ((px >> 11) & 0x1FU) + ar;
+                uint32_t cg = ((px >> 5) & 0x3FU) + ag;
+                uint32_t cb = (px & 0x1FU) + ab;
+                if (cr > 0x1FU) cr = 0x1FU;
+                if (cg > 0x3FU) cg = 0x3FU;
+                if (cb > 0x1FU) cb = 0x1FU;
+                row[x] = static_cast<uint16_t>((cr << 11) | (cg << 5) | cb);
             }
         }
     }

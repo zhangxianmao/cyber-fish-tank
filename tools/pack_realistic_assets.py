@@ -261,10 +261,37 @@ def fit_size(w: int, h: int, max_w: int, max_h: int) -> tuple[int, int]:
     return max(4, int(round(w * scale))), max(4, int(round(h * scale)))
 
 
-def to_rgb565_bytes(rgb: np.ndarray) -> bytes:
-    r = (rgb[:, :, 0].astype(np.uint16) & 0xF8) << 8
-    g = (rgb[:, :, 1].astype(np.uint16) & 0xFC) << 3
-    b = (rgb[:, :, 2].astype(np.uint16)) >> 3
+BAYER4 = (
+    np.array(
+        [
+            [0, 8, 2, 10],
+            [12, 4, 14, 6],
+            [3, 11, 1, 9],
+            [15, 7, 13, 5],
+        ],
+        dtype=np.float32,
+    )
+    / 16.0
+    - 0.5
+)
+
+
+def dither_rgb565(rgb: np.ndarray) -> np.ndarray:
+    """在转 RGB565 前叠加 4x4 有序抖动（R/B 步长 8，G 步长 4），消除水体与硬景色带。"""
+    h, w, _ = rgb.shape
+    tile = np.tile(BAYER4, ((h + 3) // 4, (w + 3) // 4))[:h, :w]
+    out = rgb.astype(np.float32)
+    out[:, :, 0] += tile * 8.0
+    out[:, :, 1] += tile * 4.0
+    out[:, :, 2] += tile * 8.0
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def to_rgb565_bytes(rgb: np.ndarray, *, dither: bool = False) -> bytes:
+    src = dither_rgb565(rgb) if dither else rgb
+    r = (src[:, :, 0].astype(np.uint16) & 0xF8) << 8
+    g = (src[:, :, 1].astype(np.uint16) & 0xFC) << 3
+    b = (src[:, :, 2].astype(np.uint16)) >> 3
     c = (r | g | b).astype("<u2")
     return c.tobytes()
 
@@ -292,29 +319,30 @@ def main():
     def add_bg(aid: int, name: str, filename: str):
         rgb = load_rgb(os.path.join(RAW_DIR, filename))
         resized = resize_rgb_cover(rgb, 320, 240)
-        records.append((aid, 0, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized), resized))
+        records.append((aid, 0, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized, dither=True), resized))
 
     def add_sprite_rgba(aid: int, name: str, rgba: np.ndarray, max_w: int, max_h: int,
                         *, native_alpha: bool = False, sharpen: bool = False,
-                        mip_level: int = 0):
+                        mip_level: int = 0, dither: bool = False):
         tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
         scaled = resize_rgba_lanczos(rgba, tw, th, native_alpha=native_alpha)
         if sharpen:
             scaled = sharpen_fish_details(scaled)
-        payload = to_rgb565_bytes(scaled[:, :, :3]) + scaled[:, :, 3].tobytes()
+        payload = to_rgb565_bytes(scaled[:, :, :3], dither=dither) + scaled[:, :, 3].tobytes()
         records.append((aid, mip_level, name, tw, th, FMT_RGB565_A8, payload, scaled))
 
     def add_sprite_white(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int,
                          white_thresh: int = 232, sat_thresh: int = 24,
-                         remove_interior_white: bool = False, *, is_fish: bool = False):
+                         remove_interior_white: bool = False, *, is_fish: bool = False,
+                         dither: bool = False):
         rgba = cutout_white_bg(cell, white_thresh=white_thresh, sat_thresh=sat_thresh,
                                remove_interior_white=remove_interior_white)
         add_sprite_rgba(aid, name, rgba, max_w, max_h, native_alpha=is_fish, sharpen=is_fish,
-                        mip_level=0)
+                        mip_level=0, dither=dither)
         if is_fish:
             # L0 (2x) 仅用于近景高倍缩放，跳过锐化避免产生高频噪点。
             add_sprite_rgba(aid, f"{name}_L0", rgba, max_w * 2, max_h * 2,
-                            native_alpha=True, sharpen=False, mip_level=1)
+                            native_alpha=True, sharpen=False, mip_level=1, dither=False)
 
     def add_sprite_black(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int):
         rgba = cutout_black_bg(cell)
@@ -397,7 +425,7 @@ def main():
     ]
     for (aid, name, mw, mh, rm_in), cell in zip(rock_specs, rock_cells):
         add_sprite_white(aid, name, cell, mw, mh, white_thresh=234, sat_thresh=20,
-                         remove_interior_white=rm_in)
+                         remove_interior_white=rm_in, dither=True)
 
     # 31-36: 沙滩底栖生物 (螃蟹双步态、海螺、闭合贝壳、张口贝壳、透视海星)
     benthic_v1 = split_grid(load_rgb(os.path.join(RAW_DIR, "benthic_sheet.jpg")), 2, 3)
@@ -429,10 +457,11 @@ def main():
     ]
     for aid, name, filename, mw, mh, is_fish in marine_rgba_specs:
         rgba = trim_rgba(load_rgb(os.path.join(RAW_DIR, filename), include_alpha=True))
-        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=is_fish, mip_level=0)
+        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=is_fish,
+                        mip_level=0, dither=not is_fish)
         if is_fish:
             add_sprite_rgba(aid, f"{name}_L0", rgba, mw * 2, mh * 2,
-                            native_alpha=True, sharpen=False, mip_level=1)
+                            native_alpha=True, sharpen=False, mip_level=1, dither=False)
 
     # 写入二进制包 aquarium.pak
     header_size = 8 + len(records) * 16

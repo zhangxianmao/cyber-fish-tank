@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 
@@ -13,7 +14,7 @@ namespace gfx {
 namespace {
 constexpr const char* kTag = "Canvas";
 
-// 256 项快速正弦查表（避免 3D 精灵与水草每帧数百次浮点 sinf 调用）
+// 256 项快速正弦查表（全局静态初始化，双核无锁只读，避免每帧数百次浮点 sinf）
 struct SinLut {
     float table[256];
     SinLut() {
@@ -23,6 +24,8 @@ struct SinLut {
     }
 };
 
+const SinLut kSineLut;
+
 /*
  * 函数名称：SampleSineTable
  * 输入参数：rad，弧度角
@@ -30,16 +33,15 @@ struct SinLut {
  * 功能介绍：从 256 项周期表采样
  * 使用说明：供画布热路径及水体效果共用
  */
-inline float SampleSineTable(float rad)
+inline __attribute__((always_inline)) float SampleSineTable(float rad)
 {
-    static const SinLut kLut;
     constexpr float kScale = 256.0f / 6.2831853f;
     const float pos = rad * kScale;
     const int i0 = static_cast<int>(std::floorf(pos));
     const float frac = pos - static_cast<float>(i0);
     const int idx0 = i0 & 255;
     const int idx1 = (idx0 + 1) & 255;
-    return kLut.table[idx0] + (kLut.table[idx1] - kLut.table[idx0]) * frac;
+    return kSineLut.table[idx0] + (kSineLut.table[idx1] - kSineLut.table[idx0]) * frac;
 }
 
 struct FishSample {
@@ -153,6 +155,67 @@ inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
     const bool same_alpha = (use_top ? top_delta : bottom_delta) == 0;
     const unsigned fraction = same_alpha ? fx : (right << 8) / sum;
     return {SampleFishColor(rgb_row, col, fraction), coverage};
+}
+struct FishLightParams {
+    uint32_t tint;
+    uint32_t fish_weight;
+    uint32_t gb_mul;
+    uint32_t r_mul;
+    uint32_t tint_r;
+    uint32_t tint_g;
+    uint32_t tint_b;
+    uint8_t reverse_mix;
+};
+
+constexpr int kFishYPrecision = 12;
+constexpr int kFishYUnit = 1 << kFishYPrecision;
+
+// 将最热的鱼体像素内循环放入 IRAM，消除双核并发光栅时的 Flash 32KB I-Cache 抖动。
+template <bool kCached, bool kTurning, bool kLit, typename Color>
+void IRAM_ATTR DrawFishRows(uint16_t* pixels, int canvas_width, const Color* colors,
+                            const uint8_t* alpha, const uint32_t* alpha_blocks,
+                            const FishColumn* columns, int sw, int sh,
+                            int draw_x, int count, int first_row, int end_row,
+                            int row_source_y, int y_step, const FishLightParams& lp) {
+    for (int y = first_row; y < end_row; ++y, row_source_y += y_step) {
+        uint16_t* dst = pixels + y * canvas_width + draw_x;
+        for (int x = 0; x < count; ++x) {
+            const FishColumn& col = columns[x];
+            const int sy_fp = row_source_y + col.y_offset;
+            const int sy = sy_fp >> kFishYPrecision;
+            if (sy < -1 || sy >= sh) continue;
+            const auto fy = static_cast<uint8_t>((sy_fp >> (kFishYPrecision - 8)) & 255);
+            const uint32_t* blocks = nullptr;
+            if constexpr (kCached) blocks = alpha_blocks + (sy + 1) * (sw + 1);
+            const uint32_t packed = kCached ? blocks[col.block_x] : ReadFishAlpha(alpha, sw, sh, col, sy);
+            FishSample sample = SampleFish<kTurning>(colors, packed, sw, col, sy, fy);
+            if constexpr (kTurning) {
+                const FishColumn& mirrored = columns[count + x];
+                const uint32_t opposite = kCached ? blocks[mirrored.block_x]
+                                                  : ReadFishAlpha(alpha, sw, sh, mirrored, sy);
+                sample = FilterFishSamples(sample, SampleFish<true>(colors, opposite, sw, mirrored, sy, fy),
+                                           lp.reverse_mix);
+            }
+            if (sample.alpha < 4) continue;
+            uint32_t color;
+            if constexpr (kLit) {
+                uint32_t cr = (((sample.color >> 11) & 0x1FU) * lp.r_mul + lp.tint_r) >> 5;
+                uint32_t cg = (((sample.color >> 21) & 0x3FU) * lp.gb_mul + lp.tint_g) >> 5;
+                uint32_t cb = ((sample.color & 0x1FU) * lp.gb_mul + lp.tint_b) >> 5;
+                if (cr > 0x1FU) cr = 0x1FU;
+                if (cg > 0x3FU) cg = 0x3FU;
+                if (cb > 0x1FU) cb = 0x1FU;
+                color = (cg << 21) | (cr << 11) | cb;
+            } else {
+                color = ((sample.color * lp.fish_weight + lp.tint) >> 5) & detail::kRgb565BlendMask;
+            }
+            const uint32_t mixed = sample.alpha >= 252
+                                       ? color
+                                       : detail::BlendExpandedRgb565(detail::ExpandRgb565(dst[x]), color,
+                                                                     (sample.alpha + 4) >> 3);
+            dst[x] = detail::CollapseRgb565(mixed);
+        }
+    }
 }
 }
 
@@ -461,15 +524,20 @@ void Canvas::BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int 
  * 功能介绍：以水平收放与轻微纵弯绘制侧视鱼体，掉头时插值两面
  * 使用说明：在软件渲染任务中调用，tail_swish_amp 为纹理长度的比例
  */
-void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
-                      float center_x, float center_y, float turn_side,
-                      float wave_phase, float wave_amp, float scale_x, float scale_y,
-                      uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
-                      const uint32_t* alpha_blocks, const uint32_t* expanded_colors,
-                      float tail_swish_amp, float fin_phase, float fin_amp,
-                      uint8_t light, uint8_t red_gain)
+void IRAM_ATTR Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                                float center_x, float center_y, float turn_side,
+                                float wave_phase, float wave_amp, float scale_x, float scale_y,
+                                uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
+                                const uint32_t* alpha_blocks, const uint32_t* expanded_colors,
+                                float tail_swish_amp, float fin_phase, float fin_amp,
+                                uint8_t light, uint8_t red_gain,
+                                int clip_y0, int clip_y1)
 {
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
+
+    const int min_y = std::max(0, clip_y0);
+    const int max_y = (clip_y1 < 0) ? height_ : std::min(height_, clip_y1);
+    if (min_y >= max_y) return;
 
     constexpr int kMaxColumns = 320;
     scale_x = std::min(scale_x, (kMaxColumns - 1) / static_cast<float>(sw + 1));
@@ -489,15 +557,13 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                               std::fabs(screen_pitch) * half_width;
     const int x0 = std::max(0, static_cast<int>(std::ceil(center_x - half_width)));
     const int x1 = std::min(width_, static_cast<int>(std::ceil(center_x + half_width)));
-    const int y0 = std::max(0, static_cast<int>(std::ceil(center_y - half_height)));
-    const int y1 = std::min(height_, static_cast<int>(std::ceil(center_y + half_height)));
+    const int y0 = std::max(min_y, static_cast<int>(std::ceil(center_y - half_height)));
+    const int y1 = std::min(max_y, static_cast<int>(std::ceil(center_y + half_height)));
     if (x0 >= x1 || y0 >= y1) return;
 
     FishColumn columns[kMaxColumns];
-    constexpr int kYPrecision = 12;
-    constexpr int kYUnit = 1 << kYPrecision;
     const float inv_scale_x = (turn_side < 0.0f ? -1.0f : 1.0f) / scale_x;
-    const float inv_scale_y = kYUnit / scale_y;
+    const float inv_scale_y = kFishYUnit / scale_y;
     const int y_step = static_cast<int>(inv_scale_y + 0.5f);
     const float inv_tail_length = 1.0f / static_cast<float>(std::max(1, sw - 1));
     const auto make_column = [&](float local_x, float source_x, float fin_motion) {
@@ -522,57 +588,17 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
 
     // 在插值、雾化和写屏混合之间保持每个 RGB565 通道展开，最后才压回 16 位。
     const uint32_t haze_weight = (haze_amount + 4) >> 3;
-    const uint32_t tint = detail::ExpandRgb565(haze_color) * haze_weight;
     const uint32_t fish_weight = 32 - haze_weight;
     const bool lit = (light != 128) || (red_gain != 128);
-    const uint32_t gb_mul = (fish_weight * light + 64U) >> 7;
-    const uint32_t r_mul = (fish_weight * light * red_gain + 8192U) >> 14;
-    const uint32_t tint_r = ((haze_color >> 11) & 0x1FU) * haze_weight;
-    const uint32_t tint_g = ((haze_color >> 5) & 0x3FU) * haze_weight;
-    const uint32_t tint_b = (haze_color & 0x1FU) * haze_weight;
-    // 每条鱼只选择一次缓存、掉头与水下光照路径，避免在内循环增加分支。
-    const auto draw = [&]<bool kCached, bool kTurning, bool kLit>(const auto* colors, int draw_x, int count,
-                                                                   int first_row, int end_row) {
-        int row_source_y = static_cast<int>(source_cy * kYUnit + (first_row - center_y) * inv_scale_y);
-        for (int y = first_row; y < end_row; ++y, row_source_y += y_step) {
-            uint16_t* dst = pixels_ + y * width_ + draw_x;
-            for (int x = 0; x < count; ++x) {
-                const FishColumn& col = columns[x];
-                const int sy_fp = row_source_y + col.y_offset;
-                const int sy = sy_fp >> kYPrecision;
-                if (sy < -1 || sy >= sh) continue;
-                const auto fy = static_cast<uint8_t>((sy_fp >> (kYPrecision - 8)) & 255);
-                const uint32_t* blocks = nullptr;
-                if constexpr (kCached) blocks = alpha_blocks + (sy + 1) * (sw + 1);
-                const uint32_t packed = kCached ? blocks[col.block_x] : ReadFishAlpha(alpha, sw, sh, col, sy);
-                FishSample sample = SampleFish<kTurning>(colors, packed, sw, col, sy, fy);
-                if constexpr (kTurning) {
-                    const FishColumn& mirrored = columns[count + x];
-                    const uint32_t opposite = kCached ? blocks[mirrored.block_x]
-                                                      : ReadFishAlpha(alpha, sw, sh, mirrored, sy);
-                    sample = FilterFishSamples(sample, SampleFish<true>(colors, opposite, sw, mirrored, sy, fy),
-                                               reverse_mix);
-                }
-                if (sample.alpha < 4) continue;
-                uint32_t color;
-                if constexpr (kLit) {
-                    uint32_t cr = (((sample.color >> 11) & 0x1FU) * r_mul + tint_r) >> 5;
-                    uint32_t cg = (((sample.color >> 21) & 0x3FU) * gb_mul + tint_g) >> 5;
-                    uint32_t cb = ((sample.color & 0x1FU) * gb_mul + tint_b) >> 5;
-                    if (cr > 0x1FU) cr = 0x1FU;
-                    if (cg > 0x3FU) cg = 0x3FU;
-                    if (cb > 0x1FU) cb = 0x1FU;
-                    color = (cg << 21) | (cr << 11) | cb;
-                } else {
-                    color = ((sample.color * fish_weight + tint) >> 5) & detail::kRgb565BlendMask;
-                }
-                const uint32_t mixed = sample.alpha >= 252
-                                           ? color
-                                           : detail::BlendExpandedRgb565(detail::ExpandRgb565(dst[x]), color,
-                                                                         (sample.alpha + 4) >> 3);
-                dst[x] = detail::CollapseRgb565(mixed);
-            }
-        }
+    const FishLightParams lp = {
+        detail::ExpandRgb565(haze_color) * haze_weight,
+        fish_weight,
+        (fish_weight * light + 64U) >> 7,
+        (fish_weight * light * red_gain + 8192U) >> 14,
+        ((haze_color >> 11) & 0x1FU) * haze_weight,
+        ((haze_color >> 5) & 0x3FU) * haze_weight,
+        (haze_color & 0x1FU) * haze_weight,
+        reverse_mix,
     };
     // 掉头时每段并排存储两个面的列参数，维持原来的栈缓冲尺寸。
     const int chunk_width = reverse_mix ? kMaxColumns / 2 : kMaxColumns;
@@ -596,24 +622,25 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                     columns[count + x] = make_column(local_x, source_cx - local_x * inv_scale_x, motion);
                 }
             }
+            const int row_source_y = static_cast<int>(source_cy * kFishYUnit + (first_row - center_y) * inv_scale_y);
             if (alpha_blocks && expanded_colors)
             {
                 if (lit) {
-                    if (reverse_mix) draw.template operator()<true, true, true>(expanded_colors, left, count, first_row, end_row);
-                    else draw.template operator()<true, false, true>(expanded_colors, left, count, first_row, end_row);
+                    if (reverse_mix) DrawFishRows<true, true, true>(pixels_, width_, expanded_colors, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
+                    else DrawFishRows<true, false, true>(pixels_, width_, expanded_colors, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
                 } else {
-                    if (reverse_mix) draw.template operator()<true, true, false>(expanded_colors, left, count, first_row, end_row);
-                    else draw.template operator()<true, false, false>(expanded_colors, left, count, first_row, end_row);
+                    if (reverse_mix) DrawFishRows<true, true, false>(pixels_, width_, expanded_colors, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
+                    else DrawFishRows<true, false, false>(pixels_, width_, expanded_colors, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
                 }
             }
             else
             {
                 if (lit) {
-                    if (reverse_mix) draw.template operator()<false, true, true>(rgb, left, count, first_row, end_row);
-                    else draw.template operator()<false, false, true>(rgb, left, count, first_row, end_row);
+                    if (reverse_mix) DrawFishRows<false, true, true>(pixels_, width_, rgb, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
+                    else DrawFishRows<false, false, true>(pixels_, width_, rgb, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
                 } else {
-                    if (reverse_mix) draw.template operator()<false, true, false>(rgb, left, count, first_row, end_row);
-                    else draw.template operator()<false, false, false>(rgb, left, count, first_row, end_row);
+                    if (reverse_mix) DrawFishRows<false, true, false>(pixels_, width_, rgb, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
+                    else DrawFishRows<false, false, false>(pixels_, width_, rgb, alpha, alpha_blocks, columns, sw, sh, left, count, first_row, end_row, row_source_y, y_step, lp);
                 }
             }
         };
@@ -635,13 +662,20 @@ void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int
                           float scale_x, float scale_y,
                           uint16_t haze_color, uint8_t haze_amount,
                           float pitch_slope,
-                          bool full_body_wave) {
+                          bool full_body_wave,
+                          int clip_y0, int clip_y1) {
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
+
+    const int min_y = std::max(0, clip_y0);
+    const int max_y = (clip_y1 < 0) ? height_ : std::min(height_, clip_y1);
+    if (min_y >= max_y) return;
 
     const int dw = std::clamp(static_cast<int>(sw * scale_x + 0.5f), 2, 300);
     const int dh = std::max(2, static_cast<int>(sh * scale_y + 0.5f));
     const int x_start = center_x - dw / 2;
     const int y_start = center_y - dh / 2;
+    const int y_margin = static_cast<int>(std::ceil(wave_amp + std::fabs(pitch_slope) * (dw * 0.5f))) + 2;
+    if (y_start + dh + y_margin <= min_y || y_start - y_margin >= max_y) return;
 
     const int cx0 = std::max(0, -x_start);
     const int cx1 = std::min(dw, width_ - x_start);
@@ -713,7 +747,7 @@ void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int
 
         for (int ox = cx0; ox < cx1; ++ox) {
             const int py = col_y_base[ox] + oy;
-            if (static_cast<unsigned>(py) >= static_cast<unsigned>(height_)) continue;
+            if (py < min_y || py >= max_y) continue;
 
             const uint16_t sx = col_sx[ox];
             const uint8_t fy = col_y_frac[ox];
@@ -751,10 +785,13 @@ void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int
 
 void Canvas::BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                            int dx, int dy, float sway_phase, float sway_amp,
-                           uint16_t tint_color, uint8_t tint_amount) {
+                           uint16_t tint_color, uint8_t tint_amount,
+                           int clip_y0, int clip_y1) {
     if (!rgb || !alpha || sw <= 0 || sh <= 0) return;
-    const int y0 = std::max(0, -dy);
-    const int y1 = std::min(sh, height_ - dy);
+    const int min_y = std::max(0, clip_y0);
+    const int max_y = (clip_y1 < 0) ? height_ : std::min(height_, clip_y1);
+    const int y0 = std::max(0, min_y - dy);
+    const int y1 = std::min(sh, max_y - dy);
     if (y0 >= y1) return;
 
     const float inv_sh = 1.0f / static_cast<float>(sh);
@@ -820,8 +857,13 @@ void Canvas::BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, in
 void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
                               int center_x, int center_y,
                               float wave_phase, float wave_amp,
-                              uint8_t intensity, float scale) {
+                              uint8_t intensity, float scale,
+                              int clip_y0, int clip_y1) {
     if (!rgb || sw <= 0 || sh <= 0 || intensity == 0 || scale <= 0.1f) return;
+
+    const int min_y = std::max(0, clip_y0);
+    const int max_y = (clip_y1 < 0) ? height_ : std::min(height_, clip_y1);
+    if (min_y >= max_y) return;
 
     // 水母伞盖自然呼吸舒张（收缩推进时略窄高、舒展漂浮时略宽扁）
     const float pulse = SampleSineTable(wave_phase);
@@ -832,8 +874,8 @@ void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
     const int dh = std::max(2, static_cast<int>(sh * sy_scale + 0.5f));
     const int dx = center_x - dw / 2;
     const int dy = center_y - dh / 2;
-    const int y0 = std::max(0, -dy);
-    const int y1 = std::min(dh, height_ - dy);
+    const int y0 = std::max(0, min_y - dy);
+    const int y1 = std::min(dh, max_y - dy);
     if (y0 >= y1) return;
 
     const float inv_dh = 1.0f / static_cast<float>(dh);
@@ -878,10 +920,13 @@ void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
 }
 
 void Canvas::DrawSoftEllipseShadow(int cx, int cy, int rx, int ry,
-                                   uint16_t shadow_color, uint8_t peak_alpha) {
+                                   uint16_t shadow_color, uint8_t peak_alpha,
+                                   int clip_y0, int clip_y1) {
     if (rx <= 1 || ry <= 1 || peak_alpha < 4) return;
-    const int y0 = std::max(0, cy - ry);
-    const int y1 = std::min(height_ - 1, cy + ry);
+    const int min_y = std::max(0, clip_y0);
+    const int max_y = (clip_y1 < 0) ? height_ : std::min(height_, clip_y1);
+    const int y0 = std::max(min_y, cy - ry);
+    const int y1 = std::min(max_y - 1, cy + ry);
     const int x0 = std::max(0, cx - rx);
     const int x1 = std::min(width_ - 1, cx + rx);
     if (x0 > x1 || y0 > y1) return;

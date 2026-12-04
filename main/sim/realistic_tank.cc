@@ -193,24 +193,21 @@ void CompositeSubmergedHardscape(uint16_t* dst_buf, int dst_w, int dst_h,
     }
 }
 
-enum class RenderKind : uint8_t {
-    kPlant = 0,
-    kBenthic,
-    kSwimmer,
-    kShark,
-    kWhaleMom,
-    kWhaleCalf,
-};
-
-struct RenderItem {
-    RenderKind kind;
-    uint8_t index;
-    float wz;
-};
-
 }  // namespace
 
 RealisticTank::~RealisticTank() {
+    if (render_worker_task_) {
+        vTaskDelete(render_worker_task_);
+        render_worker_task_ = nullptr;
+    }
+    if (worker_start_sem_) {
+        vSemaphoreDelete(worker_start_sem_);
+        worker_start_sem_ = nullptr;
+    }
+    if (worker_done_sem_) {
+        vSemaphoreDelete(worker_done_sem_);
+        worker_done_sem_ = nullptr;
+    }
     ClearFishTextureCache();
     if (baked_bg_) {
         heap_caps_free(baked_bg_);
@@ -304,9 +301,30 @@ bool RealisticTank::Init(int width, int height) {
         };
     }
 
-    ESP_LOGI(kTag, "3D Aquarium ready | Biome=%s | Fish=%d | Benthic=%d | Shark in %.1fs | WhalePair in %.1fs",
+    worker_start_sem_ = xSemaphoreCreateBinary();
+    worker_done_sem_ = xSemaphoreCreateBinary();
+    if (worker_start_sem_ && worker_done_sem_) {
+        // BlitFish 栈上分配 FishColumn[320] (~3.84 KB)，工作线程栈需 >= 6 KB；
+        // 优先级 4 低于 CPU1 刷屏任务 (5)，在 SPI DMA 等待间隙无缝接管上半屏渲染。
+        constexpr uint32_t kRenderWorkerStackBytes = 6144;
+        constexpr UBaseType_t kRenderWorkerPriority = 4;
+        if (xTaskCreatePinnedToCore(RenderWorkerTask, "tank_render1",
+                                    kRenderWorkerStackBytes, this,
+                                    kRenderWorkerPriority, &render_worker_task_, 1) != pdPASS) {
+            render_worker_task_ = nullptr;
+            ESP_LOGW(kTag, "Dual-core render worker creation failed, falling back to CPU0");
+        }
+    }
+    if (!render_worker_task_) {
+        if (worker_start_sem_) { vSemaphoreDelete(worker_start_sem_); worker_start_sem_ = nullptr; }
+        if (worker_done_sem_) { vSemaphoreDelete(worker_done_sem_); worker_done_sem_ = nullptr; }
+    }
+
+    ESP_LOGI(kTag, "3D Aquarium ready | Biome=%s | Fish=%d | Benthic=%d | Shark in %.1fs | WhalePair in %.1fs | DualRender=%s | internal_free=%u B",
              CurrentBiomeName(), EdibleFishCount(), BenthicCount(),
-             shark_.cooldown_sec, whale_pair_.cooldown_sec);
+             shark_.cooldown_sec, whale_pair_.cooldown_sec,
+             render_worker_task_ ? "CPU0+CPU1" : "CPU0-only",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     return true;
 }
 
@@ -2235,97 +2253,167 @@ void RealisticTank::Update(float dt_sec) {
     }
 }
 
-void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
-    auto& store = assets::AssetStore::GetInstance();
+void RealisticTank::RenderWorkerTask(void* arg) {
+    auto* self = static_cast<RealisticTank*>(arg);
+    while (true) {
+        if (xSemaphoreTake(self->worker_start_sem_, portMAX_DELAY) == pdTRUE) {
+            self->RenderBand(self->render_job_, 0, self->render_job_.split_y);
+            xSemaphoreGive(self->worker_done_sem_);
+        }
+    }
+}
 
+void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
     // 1. 拷贝预烘焙实景底图 + 静态水下石景
     if (!background_ready) canvas.CopyFrom(baked_bg_);
 
-    // 2. 动态水下阳光体积光束（3 道柔和摇曳斜射水束）+ 顶部水面微光 + 白沙焦散微纹
-    const uint16_t ray_col = (biome_ == BiomeMode::kFreshwaterPlanted)
-                                 ? gfx::Rgb565(180, 245, 225)
-                                 : gfx::Rgb565(145, 225, 255);
+    // 2. 准备本帧只读渲染作业快照（含水束参数与按深度排序后的 3D 实体表）
+    auto& job = render_job_;
+    job.canvas = &canvas;
+    job.ray_col = (biome_ == BiomeMode::kFreshwaterPlanted)
+                      ? gfx::Rgb565(180, 245, 225)
+                      : gfx::Rgb565(145, 225, 255);
     const float t_ray = QuantizeEffectTime(elapsed_sec_, tuning::kRayUpdateHz);
-    const float t_glint = QuantizeEffectTime(elapsed_sec_, tuning::kGlintUpdateHz);
-    const float t_caustic = QuantizeEffectTime(elapsed_sec_, tuning::kCausticUpdateHz);
+    job.t_glint = QuantizeEffectTime(elapsed_sec_, tuning::kGlintUpdateHz);
+    job.t_caustic = QuantizeEffectTime(elapsed_sec_, tuning::kCausticUpdateHz);
+    for (int r = 0; r < 3; ++r) {
+        job.ray_base_x[r] = std::round(64.0f + r * 96.0f +
+                                       std::sinf(t_ray * 0.42f + r * 2.1f) * 16.0f);
+        job.ray_breath[r] = 0.65f + 0.35f * std::sinf(t_ray * 0.75f + r * 1.7f);
+    }
+
+    int item_cnt = 0;
+    for (int i = 0; i < plant_count_; ++i) {
+        job.items[item_cnt++] = {RenderKind::kPlant, static_cast<uint8_t>(i), plants_[i].wz};
+    }
+    for (int i = 0; i < kMaxBenthic; ++i) {
+        if (benthic_[i].active) {
+            job.items[item_cnt++] = {RenderKind::kBenthic, static_cast<uint8_t>(i), benthic_[i].wz};
+        }
+    }
+    for (int i = 0; i < kMaxSwimmers; ++i) {
+        if (swimmers_[i].active) {
+            job.items[item_cnt++] = {RenderKind::kSwimmer, static_cast<uint8_t>(i), swimmers_[i].wz};
+        }
+    }
+    if (shark_.state != SharkState::kHidden) {
+        job.items[item_cnt++] = {RenderKind::kShark, 0, shark_.wz};
+    }
+    if (whale_pair_.active) {
+        job.items[item_cnt++] = {RenderKind::kWhaleMom, 0, whale_pair_.mom_wz};
+        job.items[item_cnt++] = {RenderKind::kWhaleCalf, 0, whale_pair_.calf_wz};
+    }
+    job.item_cnt = item_cnt;
+
+    std::sort(job.items, job.items + item_cnt,
+              [](const RenderItem& a, const RenderItem& b) { return a.wz > b.wz; });
+
+    // 3. 双核并行水平分带渲染：CPU1 绘制上半屏 [0, split_y)，CPU0 绘制下半屏 [split_y, height_)
+    // CPU1 同时承担 FlushWorkerTask (~7 ms diff+pack)，实测 split_y=104 时两核耗时最均衡（均约 14.5~15.5 ms）。
+    constexpr int kDualSplitY = 104;
+    job.split_y = std::clamp(kDualSplitY, 0, height_);
+
+    if (render_worker_task_ && worker_start_sem_ && worker_done_sem_) {
+        xSemaphoreGive(worker_start_sem_);
+        RenderBand(job, job.split_y, height_);
+        xSemaphoreTake(worker_done_sem_, portMAX_DELAY);
+    } else {
+        RenderBand(job, 0, height_);
+    }
+
+    // 5.5 ~ 8. 浮游微尘、咬合碎片、抗锯齿水泡与轻触波纹（极轻量，CPU0 收尾）
+    RenderSmallElements(canvas);
+}
+
+void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) const {
+    if (clip_y0 >= clip_y1) return;
+    auto& store = assets::AssetStore::GetInstance();
+    gfx::Canvas& canvas = *job.canvas;
     uint16_t* fb = canvas.data();
-    // 逐像素绘制体积光束并叠加 4x4 Bayer 有序抖动，去除隔行网点与低亮度色带。
+
+    // 2. 动态水下阳光体积光束（3 道柔和摇曳斜射水束）+ 顶部水面微光 + 白沙焦散微纹
     static constexpr float kBayer4[4][4] = {
         { 0.0f / 16.0f,  8.0f / 16.0f,  2.0f / 16.0f, 10.0f / 16.0f},
         {12.0f / 16.0f,  4.0f / 16.0f, 14.0f / 16.0f,  6.0f / 16.0f},
         { 3.0f / 16.0f, 11.0f / 16.0f,  1.0f / 16.0f,  9.0f / 16.0f},
         {15.0f / 16.0f,  7.0f / 16.0f, 13.0f / 16.0f,  5.0f / 16.0f},
     };
-    const float ray_r5 = static_cast<float>((ray_col >> 11) & 0x1F) * (1.0f / 255.0f);
-    const float ray_g6 = static_cast<float>((ray_col >> 5) & 0x3F) * (1.0f / 255.0f);
-    const float ray_b5 = static_cast<float>(ray_col & 0x1F) * (1.0f / 255.0f);
-    float ray_base_x[3];
-    float ray_breath[3];
-    for (int r = 0; r < 3; ++r) {
-        const float base_x = std::round(64.0f + r * 96.0f +
-                                        std::sinf(t_ray * 0.42f + r * 2.1f) * 16.0f);
-        const float breath = 0.65f + 0.35f * std::sinf(t_ray * 0.75f + r * 1.7f);
-        ray_base_x[r] = base_x;
-        ray_breath[r] = breath;
-        for (int y = 14; y < 142; ++y) {
-            const float prog = static_cast<float>(y - 14) * (1.0f / 128.0f);
-            const float base_alpha = 11.0f * breath * (1.0f - prog);
-            if (base_alpha < 1.2f) break;
-            const int cx = static_cast<int>(base_x + prog * 24.0f);
-            const int hw = static_cast<int>(10.0f + prog * 18.0f);
-            const int x0 = std::max(0, cx - hw);
-            const int x1 = std::min(width_ - 1, cx + hw);
-            const float fr = ray_r5 * base_alpha;
-            const float fg = ray_g6 * base_alpha;
-            const float fb_c = ray_b5 * base_alpha;
-            const float* bayer_row = kBayer4[y & 3];
-            uint8_t dr[4], dg[4], db[4];
-            for (int bx = 0; bx < 4; ++bx) {
-                const float d = bayer_row[bx];
-                dr[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fr + d)));
-                dg[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fg + d)));
-                db[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fb_c + d)));
-            }
-            uint16_t* row = fb + y * width_;
-            for (int x = x0; x <= x1; ++x) {
-                const int bx = x & 3;
-                const uint32_t ar = dr[bx];
-                const uint32_t ag = dg[bx];
-                const uint32_t ab = db[bx];
-                if ((ar | ag | ab) == 0U) continue;
-                const uint32_t px = row[x];
-                uint32_t cr = ((px >> 11) & 0x1FU) + ar;
-                uint32_t cg = ((px >> 5) & 0x3FU) + ag;
-                uint32_t cb = (px & 0x1FU) + ab;
-                if (cr > 0x1FU) cr = 0x1FU;
-                if (cg > 0x3FU) cg = 0x3FU;
-                if (cb > 0x1FU) cb = 0x1FU;
-                row[x] = static_cast<uint16_t>((cr << 11) | (cg << 5) | cb);
+    const int ray_y0 = std::max(14, clip_y0);
+    const int ray_y1 = std::min(142, clip_y1);
+    if (ray_y0 < ray_y1) {
+        const float ray_r5 = static_cast<float>((job.ray_col >> 11) & 0x1F) * (1.0f / 255.0f);
+        const float ray_g6 = static_cast<float>((job.ray_col >> 5) & 0x3F) * (1.0f / 255.0f);
+        const float ray_b5 = static_cast<float>(job.ray_col & 0x1F) * (1.0f / 255.0f);
+        for (int r = 0; r < 3; ++r) {
+            const float base_x = job.ray_base_x[r];
+            const float breath = job.ray_breath[r];
+            for (int y = ray_y0; y < ray_y1; ++y) {
+                const float prog = static_cast<float>(y - 14) * (1.0f / 128.0f);
+                const float base_alpha = 11.0f * breath * (1.0f - prog);
+                if (base_alpha < 1.2f) break;
+                const int cx = static_cast<int>(base_x + prog * 24.0f);
+                const int hw = static_cast<int>(10.0f + prog * 18.0f);
+                const int x0 = std::max(0, cx - hw);
+                const int x1 = std::min(width_ - 1, cx + hw);
+                const float fr = ray_r5 * base_alpha;
+                const float fg = ray_g6 * base_alpha;
+                const float fb_c = ray_b5 * base_alpha;
+                const float* bayer_row = kBayer4[y & 3];
+                uint8_t dr[4], dg[4], db[4];
+                for (int bx = 0; bx < 4; ++bx) {
+                    const float d = bayer_row[bx];
+                    dr[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fr + d)));
+                    dg[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fg + d)));
+                    db[bx] = static_cast<uint8_t>(std::max(0, static_cast<int>(fb_c + d)));
+                }
+                uint16_t* row = fb + y * width_;
+                for (int x = x0; x <= x1; ++x) {
+                    const int bx = x & 3;
+                    const uint32_t ar = dr[bx];
+                    const uint32_t ag = dg[bx];
+                    const uint32_t ab = db[bx];
+                    if ((ar | ag | ab) == 0U) continue;
+                    const uint32_t px = row[x];
+                    uint32_t cr = ((px >> 11) & 0x1FU) + ar;
+                    uint32_t cg = ((px >> 5) & 0x3FU) + ag;
+                    uint32_t cb = (px & 0x1FU) + ab;
+                    if (cr > 0x1FU) cr = 0x1FU;
+                    if (cg > 0x3FU) cg = 0x3FU;
+                    if (cb > 0x1FU) cb = 0x1FU;
+                    row[x] = static_cast<uint16_t>((cr << 11) | (cg << 5) | cb);
+                }
             }
         }
     }
 
-    const uint16_t glint_col = gfx::Rgb565(180, 240, 255);
-    constexpr float kHalfPi = 1.5707963f;
-    for (int x = 0; x < width_; x += 2) {
-        const float wv = gfx::FastSin(x * 0.045f + t_glint * 2.4f) +
-                         gfx::FastSin(x * 0.09f - t_glint * 1.7f + kHalfPi);
-        if (wv > 0.85f) {
-            const int wy = 8 + static_cast<int>(wv * 4.0f);
-            canvas.AddPixel(x, wy, glint_col, 70);
-            canvas.AddPixel(x + 1, wy, glint_col, 45);
+    if (clip_y0 < 20) {
+        const uint16_t glint_col = gfx::Rgb565(180, 240, 255);
+        constexpr float kHalfPi = 1.5707963f;
+        for (int x = 0; x < width_; x += 2) {
+            const float wv = gfx::FastSin(x * 0.045f + job.t_glint * 2.4f) +
+                             gfx::FastSin(x * 0.09f - job.t_glint * 1.7f + kHalfPi);
+            if (wv > 0.85f) {
+                const int wy = 8 + static_cast<int>(wv * 4.0f);
+                if (wy >= clip_y0 && wy < clip_y1) {
+                    canvas.AddPixel(x, wy, glint_col, 70);
+                    canvas.AddPixel(x + 1, wy, glint_col, 45);
+                }
+            }
         }
     }
 
     // 沙滩表面柔和水波焦散微光（让白沙随水波呼吸闪耀）
-    for (int c = 0; c < 8; ++c) {
-        const int cy = 190 + (c * 5) % 34;
-        const int cx = static_cast<int>(48.0f + c * 31.0f +
-                                        std::sinf(t_caustic * 1.15f + c * 1.3f) * 14.0f);
-        const float pulse = 0.5f + 0.5f * std::sinf(t_caustic * 2.1f + c * 1.9f);
-        const uint8_t ca = static_cast<uint8_t>(28.0f * pulse);
-        if (ca > 4) {
-            canvas.DrawHLine(cx - 8, cy, 16, ray_col, ca);
+    if (clip_y1 > 188) {
+        for (int c = 0; c < 8; ++c) {
+            const int cy = 190 + (c * 5) % 34;
+            if (cy < clip_y0 || cy >= clip_y1) continue;
+            const int cx = static_cast<int>(48.0f + c * 31.0f +
+                                            std::sinf(job.t_caustic * 1.15f + c * 1.3f) * 14.0f);
+            const float pulse = 0.5f + 0.5f * std::sinf(job.t_caustic * 2.1f + c * 1.9f);
+            const uint8_t ca = static_cast<uint8_t>(28.0f * pulse);
+            if (ca > 4) {
+                canvas.DrawHLine(cx - 8, cy, 16, job.ray_col, ca);
+            }
         }
     }
 
@@ -2336,104 +2424,83 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
         const float vert = 1.0f - prog * 0.45f;
         float best = 0.0f;
         for (int r = 0; r < 3; ++r) {
-            const float cx = ray_base_x[r] + prog * 24.0f;
+            const float cx = job.ray_base_x[r] + prog * 24.0f;
             const float dist = std::fabs(sx - cx);
             if (dist < hw) {
-                best = std::max(best, ray_breath[r] * (1.0f - dist / hw) * vert);
+                best = std::max(best, job.ray_breath[r] * (1.0f - dist / hw) * vert);
             }
         }
         return std::min(1.0f, best);
     };
 
-    // 3. 在 3D 白沙滩上实时投射鱼群、鲨鱼与底栖生物的柔和阴影（强化立体空间感）
-    for (int i = 0; i < kMaxSwimmers; ++i) {
-        const auto& f = swimmers_[i];
-        if (!f.active || f.is_jelly) continue;
-        // 越靠近底砂阴影越清晰，越靠近水面阴影越柔和淡出
-        const float alt = (f.wy + 72.0f) / 145.0f;  // 0 贴底 .. 1 水面
-        if (alt > 0.82f) continue;
-        const auto proj = Project3D(f.wx, f.wy, f.wz);
-        if (proj.sx < -24 || proj.sx > width_ + 24) continue;
-        const int sy = SandFloorScreenY(f.wz);
-        const int rx = std::max(4, static_cast<int>(13.0f * proj.scale * f.yaw_squash * (1.0f + alt * 0.4f)));
-        const int ry = std::max(2, static_cast<int>(3.5f * proj.scale));
-        int shadow_a = static_cast<int>((1.0f - alt) * 72.0f);
-        if (ray_intensity_at(proj.subpixel_x, proj.subpixel_y) > 0.25f) {
-            shadow_a = std::min(255, (shadow_a * 12) / 10);
+    // 3. 在 3D 白沙滩上实时投射鱼群、鲨鱼与底栖生物的柔和阴影（仅下半屏执行）
+    if (clip_y1 > 164) {
+        for (int i = 0; i < kMaxSwimmers; ++i) {
+            const auto& f = swimmers_[i];
+            if (!f.active || f.is_jelly) continue;
+            // 越靠近底砂阴影越清晰，越靠近水面阴影越柔和淡出
+            const float alt = (f.wy + 72.0f) / 145.0f;  // 0 贴底 .. 1 水面
+            if (alt > 0.82f) continue;
+            const auto proj = Project3D(f.wx, f.wy, f.wz);
+            if (proj.sx < -24 || proj.sx > width_ + 24) continue;
+            const int sy = SandFloorScreenY(f.wz);
+            const int rx = std::max(4, static_cast<int>(13.0f * proj.scale * f.yaw_squash * (1.0f + alt * 0.4f)));
+            const int ry = std::max(2, static_cast<int>(3.5f * proj.scale));
+            if (sy + ry < clip_y0 || sy - ry >= clip_y1) continue;
+            int shadow_a = static_cast<int>((1.0f - alt) * 72.0f);
+            if (ray_intensity_at(proj.subpixel_x, proj.subpixel_y) > 0.25f) {
+                shadow_a = std::min(255, (shadow_a * 12) / 10);
+            }
+            canvas.DrawSoftEllipseShadow(proj.sx, sy, rx, ry, floor_shadow_color_,
+                                         static_cast<uint8_t>(shadow_a), clip_y0, clip_y1);
         }
-        canvas.DrawSoftEllipseShadow(proj.sx, sy, rx, ry, floor_shadow_color_, static_cast<uint8_t>(shadow_a));
-    }
 
-    if (shark_.state != SharkState::kHidden) {
-        const auto sp = Project3D(shark_.wx, shark_.wy, shark_.wz);
-        const float sc = shark_.sprite_scale;
-        const int sy = SandFloorScreenY(shark_.wz);
-        const float alt = std::clamp((shark_.wy + 72.0f) / 145.0f, 0.0f, 1.0f);
-        const int rx = std::max(10, static_cast<int>(44.0f * sc * (1.0f + alt * 0.25f)));
-        const int ry = std::max(4, static_cast<int>(9.0f * sc * (1.0f + alt * 0.20f)));
-        int shadow_a = static_cast<int>((1.0f - alt * 0.55f) * 95.0f);
-        if (ray_intensity_at(sp.subpixel_x, sp.subpixel_y) > 0.25f) {
-            shadow_a = std::min(255, (shadow_a * 12) / 10);
+        if (shark_.state != SharkState::kHidden) {
+            const auto sp = Project3D(shark_.wx, shark_.wy, shark_.wz);
+            const float sc = shark_.sprite_scale;
+            const int sy = SandFloorScreenY(shark_.wz);
+            const float alt = std::clamp((shark_.wy + 72.0f) / 145.0f, 0.0f, 1.0f);
+            const int rx = std::max(10, static_cast<int>(44.0f * sc * (1.0f + alt * 0.25f)));
+            const int ry = std::max(4, static_cast<int>(9.0f * sc * (1.0f + alt * 0.20f)));
+            int shadow_a = static_cast<int>((1.0f - alt * 0.55f) * 95.0f);
+            if (ray_intensity_at(sp.subpixel_x, sp.subpixel_y) > 0.25f) {
+                shadow_a = std::min(255, (shadow_a * 12) / 10);
+            }
+            canvas.DrawSoftEllipseShadow(sp.sx, sy, rx, ry, floor_shadow_color_,
+                                         static_cast<uint8_t>(shadow_a), clip_y0, clip_y1);
         }
-        canvas.DrawSoftEllipseShadow(sp.sx, sy, rx, ry, floor_shadow_color_, static_cast<uint8_t>(shadow_a));
-    }
 
-    // 巨型鲸鲨母子在白沙滩上投射出极具压迫感与温柔感的巨大深海投影
-    if (whale_pair_.active) {
-        const auto mp = Project3D(whale_pair_.mom_wx, whale_pair_.mom_wy, whale_pair_.mom_wz);
-        const int msy = SandFloorScreenY(whale_pair_.mom_wz);
-        const int mrx = std::max(24, static_cast<int>(92.0f * mp.scale));
-        const int mry = std::max(6, static_cast<int>(13.0f * mp.scale));
-        canvas.DrawSoftEllipseShadow(mp.sx, msy, mrx, mry, floor_shadow_color_, 68);
+        // 巨型鲸鲨母子在白沙滩上投射出极具压迫感与温柔感的巨大深海投影
+        if (whale_pair_.active) {
+            const auto mp = Project3D(whale_pair_.mom_wx, whale_pair_.mom_wy, whale_pair_.mom_wz);
+            const int msy = SandFloorScreenY(whale_pair_.mom_wz);
+            const int mrx = std::max(24, static_cast<int>(92.0f * mp.scale));
+            const int mry = std::max(6, static_cast<int>(13.0f * mp.scale));
+            canvas.DrawSoftEllipseShadow(mp.sx, msy, mrx, mry, floor_shadow_color_, 68, clip_y0, clip_y1);
 
-        const auto cp = Project3D(whale_pair_.calf_wx, whale_pair_.calf_wy, whale_pair_.calf_wz);
-        const int csy = SandFloorScreenY(whale_pair_.calf_wz);
-        const int crx = std::max(12, static_cast<int>(38.0f * cp.scale));
-        const int cry = std::max(3, static_cast<int>(6.0f * cp.scale));
-        canvas.DrawSoftEllipseShadow(cp.sx, csy, crx, cry, floor_shadow_color_, 56);
-    }
-
-    // 4. 收集全部 3D 实体（水草 + 沙滩底栖生物 + 鱼群 + 大白鲨 + 鲸鲨母子）按深度 wz 由远到近排序
-    RenderItem items[kMaxSwimmers + kMaxBenthic + kMaxPlants + 3];
-    int item_cnt = 0;
-
-    for (int i = 0; i < plant_count_; ++i) {
-        items[item_cnt++] = {RenderKind::kPlant, static_cast<uint8_t>(i), plants_[i].wz};
-    }
-    for (int i = 0; i < kMaxBenthic; ++i) {
-        if (benthic_[i].active) {
-            items[item_cnt++] = {RenderKind::kBenthic, static_cast<uint8_t>(i), benthic_[i].wz};
+            const auto cp = Project3D(whale_pair_.calf_wx, whale_pair_.calf_wy, whale_pair_.calf_wz);
+            const int csy = SandFloorScreenY(whale_pair_.calf_wz);
+            const int crx = std::max(12, static_cast<int>(38.0f * cp.scale));
+            const int cry = std::max(3, static_cast<int>(6.0f * cp.scale));
+            canvas.DrawSoftEllipseShadow(cp.sx, csy, crx, cry, floor_shadow_color_, 56, clip_y0, clip_y1);
         }
     }
-    for (int i = 0; i < kMaxSwimmers; ++i) {
-        if (swimmers_[i].active) {
-            items[item_cnt++] = {RenderKind::kSwimmer, static_cast<uint8_t>(i), swimmers_[i].wz};
-        }
-    }
-    if (shark_.state != SharkState::kHidden) {
-        items[item_cnt++] = {RenderKind::kShark, 0, shark_.wz};
-    }
-    if (whale_pair_.active) {
-        items[item_cnt++] = {RenderKind::kWhaleMom, 0, whale_pair_.mom_wz};
-        items[item_cnt++] = {RenderKind::kWhaleCalf, 0, whale_pair_.calf_wz};
-    }
 
-    std::sort(items, items + item_cnt,
-              [](const RenderItem& a, const RenderItem& b) { return a.wz > b.wz; });
-
-    // 5. 由远及近绘制全部 3D 实体
-    for (int k = 0; k < item_cnt; ++k) {
-        const auto& it = items[k];
+    // 5. 由远及近绘制全部 3D 实体（仅光栅化落入 [clip_y0, clip_y1) 的像素行）
+    for (int k = 0; k < job.item_cnt; ++k) {
+        const auto& it = job.items[k];
         if (it.kind == RenderKind::kPlant) {
             const auto& pl = plants_[it.index];
             const auto* a = store.Get(pl.asset_id);
             if (a && a->rgb565 && a->alpha) {
+                if (pl.y >= clip_y1 || pl.y + a->height <= clip_y0) continue;
                 const uint8_t tint = (pl.wz > 300.0f) ? 44 : 24;
                 canvas.BlitPlantSway(a->rgb565, a->alpha, a->width, a->height,
                                      pl.x, pl.y, elapsed_sec_ * 1.55f + pl.phase, pl.sway_amp,
-                                     water_haze_color_, tint);
+                                     water_haze_color_, tint, clip_y0, clip_y1);
             }
         } else if (it.kind == RenderKind::kBenthic) {
+            if (clip_y1 <= 145) continue;
             const auto& b = benthic_[it.index];
             const auto proj = Project3D(b.wx, -80.0f, b.wz);
             const int sy = SandFloorScreenY(b.wz);
@@ -2459,14 +2526,16 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 // 底栖生物紧贴沙滩的小接触阴影
                 const int srx = std::max(5, static_cast<int>(a->width * b_scale * 0.45f));
                 const int sry = std::max(2, static_cast<int>(3.5f * b_scale));
-                canvas.DrawSoftEllipseShadow(proj.sx, sy + 2, srx, sry, floor_shadow_color_, 120);
+                canvas.DrawSoftEllipseShadow(proj.sx, sy + 2, srx, sry, floor_shadow_color_, 120,
+                                             clip_y0, clip_y1);
 
                 // 绘制在沙床上，与全场景共用统一深度雾化曲线
                 const uint8_t haze = DepthHaze(b.wz);
                 const int center_y = sy - static_cast<int>(a->height * b_scale * 0.36f);
                 canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,
                                     proj.sx, center_y, flip, 0.0f, 0.0f,
-                                    b_scale, b_scale, water_haze_color_, haze, 0.0f);
+                                    b_scale, b_scale, water_haze_color_, haze, 0.0f,
+                                    false, clip_y0, clip_y1);
             }
         } else if (it.kind == RenderKind::kSwimmer) {
             const auto& f = swimmers_[it.index];
@@ -2478,8 +2547,15 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
             if (a->format == assets::PixelFormat::kRgb565Add) {
                 const uint8_t inten = static_cast<uint8_t>(std::clamp(245 - proj.haze, 120, 245));
                 canvas.BlitAdditiveWave(a->rgb565, a->width, a->height,
-                                        proj.sx, proj.sy, f.wave_phase, 3.2f, inten, sc);
+                                        proj.sx, proj.sy, f.wave_phase, 3.2f, inten, sc,
+                                        clip_y0, clip_y1);
             } else if (a->alpha && f.is_edible_fish) {
+                // 带足量仰角/摆尾余量的 O(1) 行带粗裁剪，跳过另一半屏的鱼体预处理。
+                const float max_half_h = (a->height * 0.6f + a->width * 0.45f) * sc + 12.0f;
+                if (proj.subpixel_y + max_half_h < static_cast<float>(clip_y0) ||
+                    proj.subpixel_y - max_half_h > static_cast<float>(clip_y1)) {
+                    continue;
+                }
                 const float side = f.turn_side;
                 const float tail_amp = a->width * 0.03f * f.tail_drive * sc;
                 const uint8_t fish_haze = DepthHaze(f.wz);
@@ -2509,14 +2585,14 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                                 sc * mip_scale_y, water_haze_color_, fish_haze, f.pitch_slope * side,
                                 texture.alpha_blocks, texture.expanded_colors,
                                 GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive,
-                                f.fin_phase, f.fin_amp, light, red_gain);
+                                f.fin_phase, f.fin_amp, light, red_gain, clip_y0, clip_y1);
             } else if (a->alpha) {
                 const float glide_mod = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 1.45f + it.index * 2.1f);
                 const float wave_amp = (f.panic_timer > 0.0f ? 2.6f : (1.55f * glide_mod)) * sc;
                 canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,
                                     proj.sx, proj.sy, !f.facing_right, f.wave_phase, wave_amp,
                                     sc * f.yaw_squash, sc, water_haze_color_, DepthHaze(f.wz),
-                                    f.pitch_slope);
+                                    f.pitch_slope, false, clip_y0, clip_y1);
             }
         } else if (it.kind == RenderKind::kShark) {
             const bool biting = shark_.jaw_open >= 0.5f;
@@ -2561,7 +2637,7 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                                 proj.subpixel_x, center_y, side, shark_.wave_phase, tail_amp * sc,
                                 sc * mip_scale_x, sc * mip_scale_y, water_haze_color_, DepthHaze(shark_.wz),
                                 shark_.pitch * side, texture.alpha_blocks, texture.expanded_colors,
-                                swish_amp, 0.0f, 0.0f, light, red_gain);
+                                swish_amp, 0.0f, 0.0f, light, red_gain, clip_y0, clip_y1);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {
             const auto* wa = store.Get(assets::AssetId::kWhaleShark);
@@ -2574,7 +2650,8 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 canvas.BlitSwimWave(wa->rgb565, wa->alpha, wa->width, wa->height,
                                     proj.sx, proj.sy, !whale_pair_.facing_right,
                                     whale_pair_.mom_wave, 4.4f * sc,
-                                    sc, sc, water_haze_color_, haze, mom_pitch, true);
+                                    sc, sc, water_haze_color_, haze, mom_pitch, true,
+                                    clip_y0, clip_y1);
             }
         } else if (it.kind == RenderKind::kWhaleCalf) {
             const auto* wa = store.Get(assets::AssetId::kWhaleShark);
@@ -2586,13 +2663,11 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 canvas.BlitSwimWave(wa->rgb565, wa->alpha, wa->width, wa->height,
                                     proj.sx, proj.sy, !whale_pair_.facing_right,
                                     whale_pair_.calf_wave, 3.2f * sc,
-                                    sc, sc, water_haze_color_, haze, calf_pitch, true);
+                                    sc, sc, water_haze_color_, haze, calf_pitch, true,
+                                    clip_y0, clip_y1);
             }
         }
     }
-
-    // 5.5 ~ 8. 浮游微尘、咬合碎片、抗锯齿水泡与轻触波纹
-    RenderSmallElements(canvas);
 }
 
 void RealisticTank::RenderSmallElements(gfx::Canvas& canvas) const {

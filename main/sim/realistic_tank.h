@@ -5,6 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 namespace sim {
 
@@ -273,8 +276,43 @@ private:
         uint8_t alpha[9 * 9] = {};
     };
 
+    enum class RenderKind : uint8_t {
+        kPlant = 0,
+        kBenthic,
+        kSwimmer,
+        kShark,
+        kWhaleMom,
+        kWhaleCalf,
+    };
+
+    struct RenderItem {
+        RenderKind kind;
+        uint8_t index;
+        float wz;
+    };
+
+    static constexpr int kMaxEdibleFish = 50;
+    static constexpr int kMaxSwimmers = 54;
+    static constexpr int kMaxBenthic = 8;
+    static constexpr int kMaxPlants = 8;
+    static constexpr int kMaxRenderItems = kMaxSwimmers + kMaxBenthic + kMaxPlants + 3;
+
+    struct RenderJob {
+        gfx::Canvas* canvas = nullptr;
+        RenderItem items[kMaxRenderItems] = {};
+        int item_cnt = 0;
+        uint16_t ray_col = 0;
+        float ray_base_x[3] = {};
+        float ray_breath[3] = {};
+        float t_glint = 0.0f;
+        float t_caustic = 0.0f;
+        int split_y = 112;
+    };
+
     void BuildBubbleSprites();
+    void RenderBand(const RenderJob& job, int clip_y0, int clip_y1) const;
     void RenderSmallElements(gfx::Canvas& canvas) const;
+    static void RenderWorkerTask(void* arg);
 
     struct CachedFishTexture {
         uint32_t* alpha_blocks = nullptr;
@@ -326,15 +364,11 @@ private:
     void EmitFoodNibble(float x, float y, uint16_t color);
 
     // 最多 50 条可捕食鱼（<=15 条触发每 2 秒自动补鱼至 50）+ 预留 4 个槽位给水母/水晶虾
-    static constexpr int kMaxEdibleFish = 50;
-    static constexpr int kMaxSwimmers = 54;
     static constexpr int kReplenishTriggerCount = 15;
     static constexpr float kReplenishIntervalSec = 2.0f;
     static constexpr bool kEnableWhalePair = false;  // 鲸鲨资产与代码保留，当前暂停出场
     static constexpr bool kEnableJellyfish = false;  // 水母资产与代码保留，当前暂停出场
 
-    static constexpr int kMaxBenthic = 8;
-    static constexpr int kMaxPlants = 8;
     static constexpr int kMaxBubbles = 36;
     static constexpr int kMaxFlashes = 28;
     static constexpr int kMaxDust = 24;
@@ -374,6 +408,12 @@ private:
     MarineDust dust_[kMaxDust] = {};
     FoodPellet food_[kMaxFoodPellets] = {};
     Ripple ripple_ = {};
+
+    // 双核并行水平分带渲染（CPU1 渲染上半屏 [0, split_y)，CPU0 渲染下半屏 [split_y, height_)）
+    SemaphoreHandle_t worker_start_sem_ = nullptr;
+    SemaphoreHandle_t worker_done_sem_ = nullptr;
+    TaskHandle_t render_worker_task_ = nullptr;
+    mutable RenderJob render_job_ = {};
 };
 
 }  // namespace sim

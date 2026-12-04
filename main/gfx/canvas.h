@@ -102,7 +102,8 @@ public:
                   uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
                   const uint32_t* alpha_blocks = nullptr, const uint32_t* expanded_colors = nullptr,
                   float tail_swish_amp = 0.14f, float fin_phase = 0.0f, float fin_amp = 0.0f,
-                  uint8_t light = 128, uint8_t red_gain = 128);
+                  uint8_t light = 128, uint8_t red_gain = 128,
+                  int clip_y0 = 0, int clip_y1 = -1);
 
     // 写实鱼类真 3D 透视 + 脊椎 S 型摆尾渲染（full_body_wave=true 时用于鲸鲨全身优雅波浪游动）
     void BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
@@ -111,22 +112,26 @@ public:
                       float scale_x = 1.0f, float scale_y = 1.0f,
                       uint16_t haze_color = 0, uint8_t haze_amount = 0,
                       float pitch_slope = 0.0f,
-                      bool full_body_wave = false);
+                      bool full_body_wave = false,
+                      int clip_y0 = 0, int clip_y1 = -1);
 
     // 写实水草底部固定、上部随水流摇曳渲染（支持水体环境色融入与根部阴影衰减）
     void BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                        int dx, int dy, float sway_phase, float sway_amp,
-                       uint16_t tint_color = 0, uint8_t tint_amount = 0);
+                       uint16_t tint_color = 0, uint8_t tint_amount = 0,
+                       int clip_y0 = 0, int clip_y1 = -1);
 
     // 半透明发光水母加色透光渲染（支持 3D 景深缩放 + 触手柔顺摇摆）
     void BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
                           int center_x, int center_y,
                           float wave_phase, float wave_amp,
-                          uint8_t intensity = 235, float scale = 1.0f);
+                          uint8_t intensity = 235, float scale = 1.0f,
+                          int clip_y0 = 0, int clip_y1 = -1);
 
     // 3D 沙滩实时柔和投影椭圆（用于游动鱼群、鲨鱼与沙滩底栖生物的实时立体深度感）
     void DrawSoftEllipseShadow(int cx, int cy, int rx, int ry,
-                               uint16_t shadow_color, uint8_t peak_alpha);
+                               uint16_t shadow_color, uint8_t peak_alpha,
+                               int clip_y0 = 0, int clip_y1 = -1);
 
 private:
     uint16_t* pixels_ = nullptr;

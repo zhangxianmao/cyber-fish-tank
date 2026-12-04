@@ -160,6 +160,7 @@ private:
         float turn_side = 1.0f;
         unsigned misses = 0;
         bool approach_from_depth = false;
+        bool use_hires = false;
         float wave_phase = 0.0f;
     };
 

@@ -491,7 +491,14 @@ void RealisticTank::CacheFishTextures()
         shark_bytes += CacheFishTexture(
             store.Get(assets::AssetId::kSharkBite),
             fish_textures_[static_cast<size_t>(assets::AssetId::kSharkBite)], MALLOC_CAP_SPIRAM);
-        ESP_LOGI(kTag, "Shark texture cache in PSRAM: %u B", static_cast<unsigned>(shark_bytes));
+        size_t shark_hires_bytes = CacheFishTexture(
+            store.GetHiRes(assets::AssetId::kSharkCruise),
+            fish_hires_textures_[static_cast<size_t>(assets::AssetId::kSharkCruise)], MALLOC_CAP_SPIRAM);
+        shark_hires_bytes += CacheFishTexture(
+            store.GetHiRes(assets::AssetId::kSharkBite),
+            fish_hires_textures_[static_cast<size_t>(assets::AssetId::kSharkBite)], MALLOC_CAP_SPIRAM);
+        ESP_LOGI(kTag, "Shark texture cache in PSRAM: L1 %u B | L0 %u B",
+                 static_cast<unsigned>(shark_bytes), static_cast<unsigned>(shark_hires_bytes));
     }
 }
 
@@ -1288,6 +1295,7 @@ void RealisticTank::StartSharkRaid()
     }
     shark_.sprite_scale = std::clamp(Project3D(0.0f, shark_.wy, shark_.wz).scale * 1.10f,
                                      0.52f, 1.56f);
+    shark_.use_hires = shark_.sprite_scale > 0.98f;
     const float margin = shark_.sprite_scale * kSharkSpriteHalfWidth + 12.0f;
     const float start_x = (width_ * 0.5f + margin) * (shark_.wz / kFocalLen);
     shark_.wx = -shark_.turn_side * start_x;
@@ -1411,6 +1419,8 @@ void RealisticTank::UpdateShark(float dt_sec)
     s.wy = std::clamp(s.wy + s.vy * dt_sec, -52.0f, 68.0f);
     s.wz = std::clamp(s.wz + s.vz * dt_sec, kNearZ, kFarZ);
     s.sprite_scale = std::clamp(Project3D(s.wx, s.wy, s.wz).scale * 1.10f, 0.52f, 1.56f);
+    if (!s.use_hires && s.sprite_scale > 1.05f) s.use_hires = true;
+    else if (s.use_hires && s.sprite_scale < 0.90f) s.use_hires = false;
     s.pitch = std::clamp(-s.vy / s.speed * 0.3f, -0.12f, 0.12f);
     if (s.state == SharkState::kShaking)
     {
@@ -2360,7 +2370,17 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 const float side = shark_.turn_side;
                 // 实测巡游帧(112×40)与咬合帧(112×44)的躯干中线差约 1.5 个源像素。
                 const float center_y = proj.subpixel_y + (biting ? 1.5f * sc : 0.0f);
-                const auto& texture = fish_textures_[static_cast<size_t>(id)];
+                const size_t asset_idx = static_cast<size_t>(id);
+                const auto* hires = shark_.use_hires ? store.GetHiRes(id) : nullptr;
+                const auto* src = (hires && hires->rgb565 && hires->alpha) ? hires : sa;
+                const float mip_scale_x = (src == hires)
+                                              ? (static_cast<float>(sa->width) / static_cast<float>(hires->width))
+                                              : 1.0f;
+                const float mip_scale_y = (src == hires)
+                                              ? (static_cast<float>(sa->height) / static_cast<float>(hires->height))
+                                              : 1.0f;
+                const auto& texture = (src == hires) ? fish_hires_textures_[asset_idx]
+                                                     : fish_textures_[asset_idx];
                 float tail_amp = 0.8f;
                 float swish_amp = 0.12f;
                 if (shark_.state == SharkState::kShaking) {
@@ -2379,11 +2399,11 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 const float depth_t = std::clamp((shark_.wz - kNearZ) * (1.0f / (kFarZ - kNearZ)), 0.0f, 1.0f);
                 const auto red_gain = static_cast<uint8_t>(std::clamp(128.0f * (1.0f - depth_t * 0.35f),
                                                                       72.0f, 128.0f));
-                canvas.BlitFish(sa->rgb565, sa->alpha, sa->width, sa->height,
+                canvas.BlitFish(src->rgb565, src->alpha, src->width, src->height,
                                 proj.subpixel_x, center_y, side, shark_.wave_phase, tail_amp * sc,
-                                sc, sc, water_haze_color_, DepthHaze(shark_.wz), shark_.pitch * side,
-                                texture.alpha_blocks, texture.expanded_colors, swish_amp,
-                                0.0f, 0.0f, light, red_gain);
+                                sc * mip_scale_x, sc * mip_scale_y, water_haze_color_, DepthHaze(shark_.wz),
+                                shark_.pitch * side, texture.alpha_blocks, texture.expanded_colors,
+                                swish_amp, 0.0f, 0.0f, light, red_gain);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {
             const auto* wa = store.Get(assets::AssetId::kWhaleShark);

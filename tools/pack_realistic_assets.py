@@ -448,7 +448,7 @@ def main():
     add_sprite_additive(15, "CREATURE_SEA_NETTLE", glow_cells[1], 28, 48)
     add_sprite_black(16, "CREATURE_RED_SHRIMP", glow_cells[2], 24, 16)
 
-    # 17-18: 掠食鲨鱼双姿态 (巡航 + 扑咬)：高分 JPEG 轻微去振铃 + native_alpha + 边缘色回填，彻底去白边
+    # 17-18: 掠食鲨鱼双姿态 (巡航 + 扑咬)：1x L1 + 2x L0 高清 Mip，彻底去白边并保留皮肤/鳃裂/牙齿细节
     shark_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "shark_sheet.jpg")), 2, 1)
     for aid, name, cell, mw, mh in (
         (17, "SHARK_CRUISE", shark_cells[0], 112, 46),
@@ -456,7 +456,10 @@ def main():
     ):
         rgba = cutout_white_bg(cell, white_thresh=228, sat_thresh=24,
                                erode_px=2, fringe_px=4, bleed_rgb=True)
-        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=False, bleed_after=True)
+        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=True,
+                        mip_level=0, bleed_after=True)
+        add_sprite_rgba(aid, f"{name}_L0", rgba, mw * 2, mh * 2, native_alpha=True, sharpen=False,
+                        mip_level=1, bleed_after=True)
 
     # 19-24: 水草与海葵 (6)
     plant_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "plants_sheet.jpg")), 2, 3)

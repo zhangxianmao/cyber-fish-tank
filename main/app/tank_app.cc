@@ -78,6 +78,7 @@ void TankApp::Render() {
 void TankApp::RunLoop() {
     int64_t last_us = esp_timer_get_time();
     int64_t fps_window_start_us = last_us;
+    int64_t update_accum_us = 0;
     int64_t render_accum_us = 0;
     int64_t submit_accum_us = 0;
     uint32_t frame_count = 0;
@@ -89,8 +90,10 @@ void TankApp::RunLoop() {
         if (dt_sec > 0.1f) dt_sec = 0.1f;
 
         Update(dt_sec);
+        const int64_t after_update_us = esp_timer_get_time();
         Render();
         const int64_t after_render_us = esp_timer_get_time();
+        update_accum_us += after_update_us - now_us;
         render_accum_us += (after_render_us - now_us);
 
         // 解除 30 FPS 人为封顶：由 CPU1 的 SPI DMA 完成信号自然节拍，榨干硬件最高帧率！
@@ -101,14 +104,16 @@ void TankApp::RunLoop() {
         if (now_us - fps_window_start_us >= 8000000LL) {
             const float fps = static_cast<float>(frame_count) * 1e6f /
                               static_cast<float>(now_us - fps_window_start_us);
+            const float avg_update_ms = static_cast<float>(update_accum_us) / (frame_count * 1000.0f);
             const float avg_render_ms = static_cast<float>(render_accum_us) / (frame_count * 1000.0f);
             const float avg_submit_ms = static_cast<float>(submit_accum_us) / (frame_count * 1000.0f);
-            ESP_LOGI(kTag, "FPS: %.1f (render=%.1fms submit=%.1fms) | Fish:%d/50 Benthic:%d Shark:%s Replenish:%s",
-                     fps, avg_render_ms, avg_submit_ms,
+            ESP_LOGI(kTag, "FPS: %.1f (render=%.1fms update=%.1fms draw=%.1fms submit=%.1fms) | Fish:%d/50 Benthic:%d Shark:%s Replenish:%s",
+                     fps, avg_render_ms, avg_update_ms, avg_render_ms - avg_update_ms, avg_submit_ms,
                      tank_.EdibleFishCount(), tank_.BenthicCount(),
                      tank_.IsSharkActive() ? "HUNT" : "idle",
                      tank_.IsReplenishing() ? "ON" : "off");
             frame_count = 0;
+            update_accum_us = 0;
             render_accum_us = 0;
             submit_accum_us = 0;
             fps_window_start_us = now_us;

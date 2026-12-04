@@ -83,6 +83,33 @@ def resize_rgba_lanczos(rgba: np.ndarray, target_w: int, target_h: int, *,
     return res
 
 
+def sharpen_fish_details(rgba: np.ndarray) -> np.ndarray:
+    """在最终贴图尺寸增强鱼身局部明暗对比，并保留透明轮廓。"""
+    rgb = rgba[:, :, :3].astype(np.float32)
+    alpha = rgba[:, :, 3].astype(np.float32) / 255.0
+    height, width = alpha.shape
+    luma = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+
+    # 3×3 加权模糊排除透明背景的颜色，避免轮廓附近产生白边或黑边。
+    padded_luma = np.pad(luma * alpha, 1)
+    padded_alpha = np.pad(alpha, 1)
+    weighted_luma = np.zeros_like(luma)
+    weight_sum = np.zeros_like(alpha)
+    kernel = (1, 2, 1)
+    for y, wy in enumerate(kernel):
+        for x, wx in enumerate(kernel):
+            region = np.s_[y:y + height, x:x + width]
+            weighted_luma += (wy * wx) * padded_luma[region]
+            weight_sum += (wy * wx) * padded_alpha[region]
+
+    blurred = np.divide(weighted_luma, weight_sum, out=luma.copy(), where=weight_sum > 0)
+    interior = np.clip((alpha - 0.84) / 0.16, 0.0, 1.0)
+    detail = np.clip((luma - blurred) * 0.85, -24.0, 24.0) * interior
+    sharpened = rgba.copy()
+    sharpened[:, :, :3] = np.rint(np.clip(rgb + detail[:, :, None], 0, 255)).astype(np.uint8)
+    return sharpened
+
+
 def resize_rgb_cover(rgb: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
     h, w, _ = rgb.shape
     proc = subprocess.Popen(
@@ -268,18 +295,20 @@ def main():
         records.append((aid, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized), resized))
 
     def add_sprite_rgba(aid: int, name: str, rgba: np.ndarray, max_w: int, max_h: int,
-                        *, native_alpha: bool = False):
+                        *, native_alpha: bool = False, sharpen: bool = False):
         tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
         scaled = resize_rgba_lanczos(rgba, tw, th, native_alpha=native_alpha)
+        if sharpen:
+            scaled = sharpen_fish_details(scaled)
         payload = to_rgb565_bytes(scaled[:, :, :3]) + scaled[:, :, 3].tobytes()
         records.append((aid, name, tw, th, FMT_RGB565_A8, payload, scaled))
 
     def add_sprite_white(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int,
                          white_thresh: int = 232, sat_thresh: int = 24,
-                         remove_interior_white: bool = False, *, native_alpha: bool = False):
+                         remove_interior_white: bool = False, *, is_fish: bool = False):
         rgba = cutout_white_bg(cell, white_thresh=white_thresh, sat_thresh=sat_thresh,
                                remove_interior_white=remove_interior_white)
-        add_sprite_rgba(aid, name, rgba, max_w, max_h, native_alpha=native_alpha)
+        add_sprite_rgba(aid, name, rgba, max_w, max_h, native_alpha=is_fish, sharpen=is_fish)
 
     def add_sprite_black(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int):
         rgba = cutout_black_bg(cell)
@@ -310,7 +339,7 @@ def main():
         (7, "FISH_CORYDORAS", 28, 16),
     ]
     for (aid, name, mw, mh), cell in zip(fw_specs, fw_cells):
-        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22, native_alpha=True)
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22, is_fish=True)
 
     # 8-13: 海水写实鱼 (6)
     sw_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "fish_marine_sheet.jpg")), 2, 3)
@@ -323,7 +352,7 @@ def main():
         (13, "FISH_CARDINALFISH", 32, 26),
     ]
     for (aid, name, mw, mh), cell in zip(sw_specs, sw_cells):
-        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22, native_alpha=True)
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22, is_fish=True)
 
     # 14-16: 半透明发光水母 (加色) + 水晶虾 (黑底抠图)
     glow_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "creatures_glow_sheet.jpg")), 1, 3)
@@ -385,16 +414,16 @@ def main():
 
     # 38-43: 带透明底的海水礁景和新增鱼种
     marine_rgba_specs = [
-        (38, "CORAL_SEA_FAN", "coral_sea_fan.png", 80, 64),
-        (39, "CORAL_ACROPORA", "coral_acropora.png", 66, 46),
-        (40, "FISH_EMPEROR_ANGELFISH", "fish_emperor_angelfish.png", 40, 30),
-        (41, "FISH_ROYAL_GRAMMA", "fish_royal_gramma.png", 32, 18),
-        (42, "FISH_PURPLE_FIREFISH", "fish_purple_firefish.png", 34, 20),
-        (43, "FISH_FLAME_HAWKFISH", "fish_flame_hawkfish.png", 30, 18),
+        (38, "CORAL_SEA_FAN", "coral_sea_fan.png", 80, 64, False),
+        (39, "CORAL_ACROPORA", "coral_acropora.png", 66, 46, False),
+        (40, "FISH_EMPEROR_ANGELFISH", "fish_emperor_angelfish.png", 40, 30, True),
+        (41, "FISH_ROYAL_GRAMMA", "fish_royal_gramma.png", 32, 18, True),
+        (42, "FISH_PURPLE_FIREFISH", "fish_purple_firefish.png", 34, 20, True),
+        (43, "FISH_FLAME_HAWKFISH", "fish_flame_hawkfish.png", 30, 18, True),
     ]
-    for aid, name, filename, mw, mh in marine_rgba_specs:
+    for aid, name, filename, mw, mh, is_fish in marine_rgba_specs:
         rgba = trim_rgba(load_rgb(os.path.join(RAW_DIR, filename), include_alpha=True))
-        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True)
+        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=is_fish)
 
     # 写入二进制包 aquarium.pak
     header_size = 8 + len(records) * 16

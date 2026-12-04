@@ -34,22 +34,38 @@ inline float FastSin(float rad) {
 }
 
 struct FishSample {
-    uint16_t color;
+    uint32_t color;
     uint8_t alpha;
 };
 
 struct FishColumn {
     int y_offset;
+    uint16_t block_x;
     uint16_t left;
     uint16_t right;
-    uint16_t left_weight;
-    uint16_t right_weight;
+    uint16_t fraction;
 };
+
+inline uint32_t PackFishAlpha(unsigned top_left, unsigned top_right,
+                              unsigned bottom_left, unsigned bottom_right) {
+    return top_left | (top_right << 8) | (bottom_left << 16) | (bottom_right << 24);
+}
+
+inline uint32_t ReadFishAlpha(const uint8_t* alpha, int sw, int sh, const FishColumn& col, int sy) {
+    const uint8_t* top = sy >= 0 ? alpha + sy * sw : nullptr;
+    const uint8_t* bottom = sy + 1 < sh ? alpha + (sy + 1) * sw : nullptr;
+    const bool has_left = col.block_x > 0;
+    const bool has_right = col.block_x < sw;
+    return PackFishAlpha(top && has_left ? top[col.left] : 0,
+                         top && has_right ? top[col.right] : 0,
+                         bottom && has_left ? bottom[col.left] : 0,
+                         bottom && has_right ? bottom[col.right] : 0);
+}
 
 inline FishSample FilterFishSamples(FishSample a, FishSample b, unsigned fraction) {
     if (a.alpha == b.alpha) {
         if (a.alpha == 0 || a.color == b.color) return a;
-        return {BlendRgb565(a.color, b.color, static_cast<uint8_t>(fraction)), a.alpha};
+        return {detail::BlendExpandedRgb565(a.color, b.color, (fraction + 4) >> 3), a.alpha};
     }
     const unsigned weight_a = a.alpha * (256 - fraction);
     const unsigned weight_b = b.alpha * fraction;
@@ -60,43 +76,94 @@ inline FishSample FilterFishSamples(FishSample a, FishSample b, unsigned fractio
 
     // 透明边缘的颜色按覆盖度加权，避免透明像素的黑色渗入轮廓。
     const unsigned color_fraction = (weight_b << 8) / weight;
-    return {BlendRgb565(a.color, b.color, static_cast<uint8_t>(color_fraction)), alpha};
+    return {detail::BlendExpandedRgb565(a.color, b.color, (color_fraction + 4) >> 3), alpha};
 }
 
-inline FishSample SampleFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
-                             const FishColumn& col, int sy, uint8_t fy) {
-    const int top = std::max(sy, 0) * sw;
-    const int bottom = std::min(sy + 1, sh - 1) * sw;
-    const unsigned wy0 = sy >= 0 ? 256 - fy : 0;
-    const unsigned wy1 = sy + 1 < sh ? fy : 0;
+inline uint32_t ReadFishColor(uint16_t color) {
+    return detail::ExpandRgb565(color);
+}
 
-    const unsigned a0 = alpha[top + col.left];
-    const unsigned a1 = alpha[top + col.right];
-    const unsigned a2 = alpha[bottom + col.left];
-    const unsigned a3 = alpha[bottom + col.right];
-    if ((a0 | a1 | a2 | a3) == 0) return {};
-    const unsigned top_left = a0 * col.left_weight;
-    const unsigned top_right = a1 * col.right_weight;
-    const unsigned bottom_left = a2 * col.left_weight;
-    const unsigned bottom_right = a3 * col.right_weight;
-    const unsigned top_coverage = (top_left + top_right) * wy0;
-    const unsigned bottom_coverage = (bottom_left + bottom_right) * wy1;
+inline uint32_t ReadFishColor(uint32_t color) {
+    return color;
+}
+
+template <typename Color>
+inline uint32_t SampleFishColor(const Color* row, const FishColumn& col, unsigned fraction) {
+    return detail::BlendExpandedRgb565(ReadFishColor(row[col.left]), ReadFishColor(row[col.right]),
+                                       (fraction + 4) >> 3);
+}
+
+template <bool kTurning, typename Color>
+inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
+                             const FishColumn& col, int sy, uint8_t fy) {
+    if (alpha == 0) return {};
+    const unsigned fx = col.fraction;
+    if (alpha == UINT32_MAX) {
+        const Color* row = rgb + (sy + (fy > 128)) * sw;
+        return {SampleFishColor(row, col, fx), 255};
+    }
+
+    const int a0 = alpha & 255;
+    const int a1 = (alpha >> 8) & 255;
+    const int a2 = (alpha >> 16) & 255;
+    const int a3 = alpha >> 24;
+    const int top_delta = a1 - a0;
+    const int bottom_delta = a3 - a2;
+    if constexpr (!kTurning) {
+        // RGB565 混合权重以 8 为步长，覆盖度 >=252 时等效为完全覆盖。
+        if ((alpha & 0xfcfcfcfcU) == 0xfcfcfcfcU) {
+            bool use_top = fy < 128;
+            if (fy == 128) {
+                const int top_alpha = a0 * 256 + top_delta * static_cast<int>(fx);
+                const int bottom_alpha = a2 * 256 + bottom_delta * static_cast<int>(fx);
+                use_top = top_alpha >= bottom_alpha;
+            }
+            // 此时两像素 Alpha 最多相差 3，颜色权重偏差不足 1。
+            // 只有正好在取整边界且左像素更实，才需要下调一档。
+            const int delta = use_top ? top_delta : bottom_delta;
+            const unsigned fraction = fx - ((fx & 7U) == 4U && delta < 0);
+            return {SampleFishColor(rgb + (sy + !use_top) * sw, col, fraction), 255};
+        }
+    }
+
+    const unsigned top_alpha = a0 * 256 + top_delta * static_cast<int>(fx);
+    const unsigned bottom_alpha = a2 * 256 + bottom_delta * static_cast<int>(fx);
+    const unsigned top_coverage = top_alpha * (256 - fy);
+    const unsigned bottom_coverage = bottom_alpha * fy;
     const auto coverage = static_cast<uint8_t>((top_coverage + bottom_coverage + 32768) >> 16);
-    if (coverage == 0) return {};
+    if (coverage < (kTurning ? 1 : 4)) return {};
 
     // 轮廓用双线性覆盖度，颜色取贡献最大的行，省去第二次 RGB565 插值。
     const bool use_top = top_coverage >= bottom_coverage;
-    const int row = use_top ? top : bottom;
-    const unsigned a = use_top ? top_left : bottom_left;
-    const unsigned b = use_top ? top_right : bottom_right;
-    if (a == 0) return {rgb[row + col.right], coverage};
-    if (b == 0) return {rgb[row + col.left], coverage};
-    const bool same_alpha = use_top ? a0 == a1 : a2 == a3;
-    const unsigned color_fraction = same_alpha ? col.right_weight : (b << 8) / (a + b);
-    const uint16_t color = BlendRgb565(rgb[row + col.left], rgb[row + col.right],
-                                       static_cast<uint8_t>(color_fraction));
-    return {color, coverage};
+    const int row = use_top ? sy : sy + 1;
+    const Color* rgb_row = rgb + row * sw;
+    const unsigned sum = use_top ? top_alpha : bottom_alpha;
+    const unsigned right = (use_top ? a1 : a3) * fx;
+    if (right == sum) return {ReadFishColor(rgb_row[col.right]), coverage};
+    if (right == 0) return {ReadFishColor(rgb_row[col.left]), coverage};
+    const bool same_alpha = (use_top ? top_delta : bottom_delta) == 0;
+    const unsigned fraction = same_alpha ? fx : (right << 8) / sum;
+    return {SampleFishColor(rgb_row, col, fraction), coverage};
 }
+}
+
+void BuildFishTextureCache(uint32_t* alpha_blocks, uint32_t* expanded_colors,
+                           const uint16_t* rgb, const uint8_t* alpha, int width, int height) {
+    const size_t pixel_count = static_cast<size_t>(width) * height;
+    for (size_t i = 0; i < pixel_count; ++i) expanded_colors[i] = detail::ExpandRgb565(rgb[i]);
+    for (int y = -1; y < height; ++y) {
+        const uint8_t* top = y >= 0 ? alpha + y * width : nullptr;
+        const uint8_t* bottom = y + 1 < height ? alpha + (y + 1) * width : nullptr;
+        unsigned top_left = 0;
+        unsigned bottom_left = 0;
+        for (int x = 0; x <= width; ++x) {
+            const unsigned top_right = top && x < width ? top[x] : 0;
+            const unsigned bottom_right = bottom && x < width ? bottom[x] : 0;
+            *alpha_blocks++ = PackFishAlpha(top_left, top_right, bottom_left, bottom_right);
+            top_left = top_right;
+            bottom_left = bottom_right;
+        }
+    }
 }
 
 uint16_t HsvToRgb565(uint16_t h, uint8_t s, uint8_t v) {
@@ -369,7 +436,8 @@ void Canvas::BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int 
 void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                       float center_x, float center_y, float turn_side,
                       float wave_phase, float wave_amp, float scale_x, float scale_y,
-                      uint16_t haze_color, uint8_t haze_amount, float screen_pitch) {
+                      uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
+                      const uint32_t* alpha_blocks, const uint32_t* expanded_colors) {
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
 
     constexpr int kMaxColumns = 320;
@@ -407,35 +475,58 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
         const int texel = sx_fp >> 8;
         const int fx = sx_fp & 255;
         columns[x - x0] = {static_cast<int>(-dy * inv_scale_y),
+                           static_cast<uint16_t>(texel + 1),
                            static_cast<uint16_t>(std::max(texel, 0)),
                            static_cast<uint16_t>(std::min(texel + 1, sw - 1)),
-                           static_cast<uint16_t>(texel >= 0 ? 256 - fx : 0),
-                           static_cast<uint16_t>(texel + 1 < sw ? fx : 0)};
+                           static_cast<uint16_t>(fx)};
     }
 
-    int row_source_y = static_cast<int>(source_cy * kYUnit + (y0 - center_y) * inv_scale_y);
-    for (int y = y0; y < y1; ++y, row_source_y += y_step) {
-        uint16_t* dst = pixels_ + y * width_ + x0;
-        for (int x = 0; x < x1 - x0; ++x) {
-            const FishColumn& col = columns[x];
-            const int sy_fp = row_source_y + col.y_offset;
-            const int sy = sy_fp >> kYPrecision;
-            if (sy < -1 || sy >= sh) continue;
-            const auto fy = static_cast<uint8_t>((sy_fp >> (kYPrecision - 8)) & 255);
-            FishSample sample = SampleFish(rgb, alpha, sw, sh, col, sy, fy);
-            if (reverse_mix != 0) {
-                const FishColumn mirrored = {col.y_offset,
-                                             static_cast<uint16_t>(sw - 1 - col.right),
-                                             static_cast<uint16_t>(sw - 1 - col.left),
-                                             col.right_weight, col.left_weight};
-                sample = FilterFishSamples(sample,
-                                           SampleFish(rgb, alpha, sw, sh, mirrored, sy, fy),
-                                           reverse_mix);
+    // 在插值、雾化和写屏混合之间保持每个 RGB565 通道展开，最后才压回 16 位。
+    const uint32_t haze_weight = (haze_amount + 4) >> 3;
+    const uint32_t tint = detail::ExpandRgb565(haze_color) * haze_weight;
+    const uint32_t fish_weight = 32 - haze_weight;
+    // 每条鱼只选择一次缓存和掉头路径，避免在内循环判断。
+    const auto draw = [&]<bool kCached, bool kTurning>(const auto* colors) {
+        int row_source_y = static_cast<int>(source_cy * kYUnit + (y0 - center_y) * inv_scale_y);
+        for (int y = y0; y < y1; ++y, row_source_y += y_step) {
+            uint16_t* dst = pixels_ + y * width_ + x0;
+            for (int x = 0; x < x1 - x0; ++x) {
+                const FishColumn& col = columns[x];
+                const int sy_fp = row_source_y + col.y_offset;
+                const int sy = sy_fp >> kYPrecision;
+                if (sy < -1 || sy >= sh) continue;
+                const auto fy = static_cast<uint8_t>((sy_fp >> (kYPrecision - 8)) & 255);
+                const uint32_t* blocks = nullptr;
+                if constexpr (kCached) blocks = alpha_blocks + (sy + 1) * (sw + 1);
+                const uint32_t packed = kCached ? blocks[col.block_x] : ReadFishAlpha(alpha, sw, sh, col, sy);
+                FishSample sample = SampleFish<kTurning>(colors, packed, sw, col, sy, fy);
+                if constexpr (kTurning) {
+                    const FishColumn mirrored = {col.y_offset,
+                                                 static_cast<uint16_t>(sw - col.block_x),
+                                                 static_cast<uint16_t>(sw - 1 - col.right),
+                                                 static_cast<uint16_t>(sw - 1 - col.left),
+                                                 static_cast<uint16_t>(256 - col.fraction)};
+                    const uint32_t opposite = kCached ? blocks[mirrored.block_x]
+                                                      : ReadFishAlpha(alpha, sw, sh, mirrored, sy);
+                    sample = FilterFishSamples(sample, SampleFish<true>(colors, opposite, sw, mirrored, sy, fy),
+                                               reverse_mix);
+                }
+                if (sample.alpha < 4) continue;
+                const uint32_t color = ((sample.color * fish_weight + tint) >> 5) & detail::kRgb565BlendMask;
+                const uint32_t mixed = sample.alpha >= 252
+                                           ? color
+                                           : detail::BlendExpandedRgb565(detail::ExpandRgb565(dst[x]), color,
+                                                                         (sample.alpha + 4) >> 3);
+                dst[x] = detail::CollapseRgb565(mixed);
             }
-            if (sample.alpha == 0) continue;
-            const uint16_t color = BlendRgb565(sample.color, haze_color, haze_amount);
-            dst[x] = sample.alpha == 255 ? color : BlendRgb565(dst[x], color, sample.alpha);
         }
+    };
+    if (alpha_blocks && expanded_colors) {
+        if (reverse_mix != 0) draw.template operator()<true, true>(expanded_colors);
+        else draw.template operator()<true, false>(expanded_colors);
+    } else {
+        if (reverse_mix != 0) draw.template operator()<false, true>(rgb);
+        else draw.template operator()<false, false>(rgb);
     }
 }
 

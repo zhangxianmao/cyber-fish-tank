@@ -10,15 +10,31 @@ constexpr uint16_t Rgb565(uint8_t r, uint8_t g, uint8_t b) {
 
 uint16_t HsvToRgb565(uint16_t h, uint8_t s, uint8_t v);
 
+// 缓存展开的 RGB565 颜色和相邻 2×2 的 Alpha，纹理周围补一圈透明边。
+void BuildFishTextureCache(uint32_t* alpha_blocks, uint32_t* expanded_colors,
+                           const uint16_t* rgb, const uint8_t* alpha, int width, int height);
+
+namespace detail {
+constexpr uint32_t kRgb565BlendMask = 0x07E0F81FU;
+
+inline uint32_t ExpandRgb565(uint16_t color) {
+    return (color | (static_cast<uint32_t>(color) << 16)) & kRgb565BlendMask;
+}
+
+inline uint16_t CollapseRgb565(uint32_t color) {
+    return static_cast<uint16_t>(color | (color >> 16));
+}
+
+inline uint32_t BlendExpandedRgb565(uint32_t dst, uint32_t src, uint32_t weight) {
+    return ((src * weight + dst * (32 - weight)) >> 5) & kRgb565BlendMask;
+}
+}  // namespace detail
+
 inline uint16_t BlendRgb565(uint16_t dst, uint16_t src, uint8_t alpha) {
     if (alpha == 0) return dst;
     if (alpha == 255) return src;
-    const uint32_t a = (alpha + 4) >> 3;  // 0..32
-    const uint32_t ia = 32 - a;
-    uint32_t d = (dst | (static_cast<uint32_t>(dst) << 16)) & 0x07E0F81FU;
-    uint32_t s = (src | (static_cast<uint32_t>(src) << 16)) & 0x07E0F81FU;
-    uint32_t res = ((s * a + d * ia) >> 5) & 0x07E0F81FU;
-    return static_cast<uint16_t>(res | (res >> 16));
+    return detail::CollapseRgb565(detail::BlendExpandedRgb565(detail::ExpandRgb565(dst),
+                                                             detail::ExpandRgb565(src), (alpha + 4) >> 3));
 }
 
 inline uint16_t AddRgb565(uint16_t dst, uint16_t src, uint8_t alpha) {
@@ -80,7 +96,8 @@ public:
     void BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                   float center_x, float center_y, float turn_side,
                   float wave_phase, float wave_amp, float scale_x, float scale_y,
-                  uint16_t haze_color, uint8_t haze_amount, float screen_pitch);
+                  uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
+                  const uint32_t* alpha_blocks = nullptr, const uint32_t* expanded_colors = nullptr);
 
     // 写实鱼类真 3D 透视 + 脊椎 S 型摆尾渲染（full_body_wave=true 时用于鲸鲨全身优雅波浪游动）
     void BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,

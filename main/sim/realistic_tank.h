@@ -40,10 +40,9 @@ public:
 private:
     enum class SharkState : uint8_t {
         kHidden = 0,
-        kStalking,   // 3D 闭嘴潜行逼近（可从深海雾气中浮现或侧方潜入）
-        kLunge,      // 3D 闭嘴猛甩尾加速冲刺
-        kSnapBite,   // 贴脸瞬间张口吞入 -> 合嘴咬合甩头
-        kLeaving,    // 饱餐 3D 游离
+        kCruising,   // 横穿鱼缸，只有嘴边遇到鱼才捕食
+        kBiting,
+        kLeaving,    // 咬合后沿原路线继续游出
     };
 
     enum class BenthicKind : uint8_t {
@@ -93,7 +92,6 @@ private:
         float base_scale = 1.0f;
         float pitch_slope = 0.0f;
         float yaw_squash = 1.0f;
-        float turn_side = 1.0f;      // -1 朝左，0 为掉头中点，+1 朝右
         float tail_drive = 1.0f;
         bool facing_right = true;
         bool being_eaten = false;
@@ -110,19 +108,12 @@ private:
         float wy = 10.0f;
         float wz = 320.0f;
         float vx = 0.0f;
-        float vy = 0.0f;
-        float vz = 0.0f;
-        float pitch_slope = 0.0f;
-        float yaw_squash = 1.0f;
+        float sprite_scale = 1.0f;
         bool facing_right = true;
-        bool jaws_open = false;
-        bool prey_consumed = false;
         int prey_idx = -1;
         float cooldown_sec = 10.0f;
-        float state_timer = 0.0f;
-        float hunt_total_sec = 0.0f;
+        float bite_timer = 0.0f;
         float wave_phase = 0.0f;
-        bool leave_right = true;
     };
 
     // 巨型鲸鲨母子深海巡游（温顺滤食巨兽，定时悠然横穿 3D 远景，绝不吃鱼）
@@ -212,16 +203,24 @@ private:
         float radius = 0.0f;
     };
 
+    struct CachedFishTexture {
+        uint32_t* alpha_blocks = nullptr;
+        const uint32_t* expanded_colors = nullptr;
+    };
+
     // 真 3D 透视投影与沙滩高度映射
     Projected Project3D(float wx, float wy, float wz) const;
     int SandFloorScreenY(float wz) const;
 
     void RebuildSceneBackdrop();
+    void ClearFishTextureCache();
+    void CacheFishTextures();
     void PopulateInitialEcosystem();
     bool SpawnEdibleFish(assets::AssetId id, FishSpawn spawn);
     bool SpawnAmbientCreature(assets::AssetId id, bool from_edge);
     assets::AssetId PickEdibleFishAsset() const;
     void PickNewSwimmerTarget(Swimmer& f) const;
+    void TurnFishOutsideView(Swimmer& fish) const;
     void UpdateFishPose(Swimmer& f, float dt_sec);
 
     void PopulateInitialBenthic();
@@ -230,7 +229,7 @@ private:
 
     void UpdateShark(float dt_sec);
     void StartSharkRaid();
-    int PickEdiblePrey(float swx, float swy, float swz) const;
+    int FindSharkPreyAlongPath(float previous_mouth_x, float mouth_x, float mouth_y) const;
     void TriggerBiteShockwave(float bx, float by, float bz);
 
     void UpdateWhalePair(float dt_sec);
@@ -265,6 +264,7 @@ private:
     float elapsed_sec_ = 0.0f;
 
     uint16_t* baked_bg_ = nullptr;
+    CachedFishTexture fish_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
     uint16_t water_haze_color_ = 0;
     uint16_t floor_shadow_color_ = 0;
 

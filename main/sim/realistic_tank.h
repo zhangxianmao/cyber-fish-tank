@@ -101,6 +101,11 @@ private:
         float pitch_slope = 0.0f;
         float yaw_squash = 1.0f;
         float tail_drive = 1.0f;
+        float propulsion_speed = 36.0f;
+        float propulsion_timer = 0.0f;
+        float fin_phase = 0.0f;
+        float fin_amp = 0.0f;
+        bool gliding = false;
         float turn_side = 1.0f;
         float turn_origin = 1.0f;
         float turn_timer = 0.0f;
@@ -264,6 +269,7 @@ private:
     void TryStartFishTurn(Swimmer& fish, bool shark_head_on) const;
     void UpdateFishTurn(Swimmer& fish, float dt_sec) const;
     void UpdateFishPose(Swimmer& f, float dt_sec);
+    void UpdateFishPropulsion(Swimmer& fish, float requested_speed, float dt_sec);
 
     void PopulateInitialBenthic();
     bool SpawnBenthic(BenthicKind kind, bool from_edge);

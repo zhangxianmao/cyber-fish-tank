@@ -60,62 +60,46 @@ float RandF(float lo, float hi) {
     return lo + (static_cast<float>(esp_random() & 0xFFFFU) / 65535.0f) * (hi - lo);
 }
 
-// 按品种区分真实游动速度区间（同品种内部也会叠加大幅个体随机差异！）
-void GetSpeciesSpeedRange(assets::AssetId id, float& out_min, float& out_max, bool& out_hover_prone) {
-    out_hover_prone = false;
-    switch (id) {
-        // 慢速悬停/优雅观赏型
-        case assets::AssetId::kFishBoxfish:
-            out_min = 13.0f; out_max = 26.0f; out_hover_prone = true; break;
-        case assets::AssetId::kFishCardinalfish:
-            out_min = 14.0f; out_max = 29.0f; out_hover_prone = true; break;
-        case assets::AssetId::kFishFlameHawkfish:
-            out_min = 15.0f; out_max = 29.0f; out_hover_prone = true; break;
-        case assets::AssetId::kFishDiscus:
-            out_min = 16.0f; out_max = 31.0f; out_hover_prone = true; break;
-        case assets::AssetId::kFishPurpleFirefish:
-            out_min = 17.0f; out_max = 32.0f; out_hover_prone = true; break;
-        case assets::AssetId::kFishAngelfish:
-            out_min = 17.0f; out_max = 33.0f; out_hover_prone = true; break;
-        case assets::AssetId::kFishGoldfish:
-            out_min = 19.0f; out_max = 36.0f; break;
-        case assets::AssetId::kFishRoyalGramma:
-            out_min = 20.0f; out_max = 37.0f; out_hover_prone = true; break;
-        // 中速灵动型
-        case assets::AssetId::kFishClownfish:
-            out_min = 23.0f; out_max = 45.0f; break;
-        case assets::AssetId::kFishEmperorAngelfish:
-            out_min = 25.0f; out_max = 44.0f; break;
-        case assets::AssetId::kFishButterflyfish:
-            out_min = 25.0f; out_max = 46.0f; out_hover_prone = true; break;
-        case assets::AssetId::kFishCorydoras:
-            out_min = 22.0f; out_max = 42.0f; break;
-        // 高速敏捷型
-        case assets::AssetId::kFishYellowTang:
-            out_min = 34.0f; out_max = 60.0f; break;
-        case assets::AssetId::kFishGuppy:
-            out_min = 36.0f; out_max = 66.0f; break;
-        case assets::AssetId::kFishBlueTang:
-            out_min = 42.0f; out_max = 76.0f; break;
-        case assets::AssetId::kFishNeonTetra:
-            out_min = 45.0f; out_max = 80.0f; break;
-        default:
-            out_min = 26.0f; out_max = 50.0f; break;
-    }
-}
+struct SpeciesTraits {
+    float speed_min;
+    float speed_max;
+    bool hover_prone;
+    float beat_hz;
+    float swish_amp;
+    float glide_ratio;
+    uint8_t school;
+};
 
 /*
- * 函数名称：IsSchoolingSpecies
+ * 函数名称：GetSpeciesTraits
  * 输入参数：id，鱼类素材 ID
- * 返回参数：该品种是否倾向群游
- * 功能介绍：识别遇到鲨鱼会收紧鱼群的品种
- * 使用说明：鱼群行为更新时调用
+ * 返回参数：品种的速度、尾鳍、滑行和群游参数
+ * 功能介绍：集中维护品种之间的运动差异
+ * 使用说明：鱼群初始化、模拟和绘制使用同一份参数
  */
-bool IsSchoolingSpecies(assets::AssetId id)
+SpeciesTraits GetSpeciesTraits(assets::AssetId id)
 {
     using assets::AssetId;
-    return id == AssetId::kFishNeonTetra || id == AssetId::kFishCardinalfish ||
-           id == AssetId::kFishBlueTang || id == AssetId::kFishGuppy;
+    switch (id)
+    {
+        case AssetId::kFishBoxfish:           return {13, 26, true,  2.2f, 0.10f, 0.24f, 0};
+        case AssetId::kFishCardinalfish:      return {14, 29, true,  2.8f, 0.13f, 0.34f, 2};
+        case AssetId::kFishFlameHawkfish:     return {15, 29, true,  2.5f, 0.12f, 0.22f, 0};
+        case AssetId::kFishDiscus:            return {16, 31, true,  1.8f, 0.08f, 0.20f, 0};
+        case AssetId::kFishPurpleFirefish:    return {17, 32, true,  3.6f, 0.16f, 0.38f, 1};
+        case AssetId::kFishAngelfish:        return {17, 33, true,  1.8f, 0.08f, 0.20f, 0};
+        case AssetId::kFishGoldfish:         return {19, 36, false, 2.6f, 0.13f, 0.30f, 1};
+        case AssetId::kFishRoyalGramma:      return {20, 37, true,  3.1f, 0.13f, 0.32f, 1};
+        case AssetId::kFishClownfish:        return {23, 45, false, 3.2f, 0.14f, 0.28f, 1};
+        case AssetId::kFishEmperorAngelfish: return {25, 44, false, 1.8f, 0.08f, 0.20f, 0};
+        case AssetId::kFishButterflyfish:    return {25, 46, true,  1.8f, 0.08f, 0.23f, 1};
+        case AssetId::kFishCorydoras:        return {22, 42, false, 3.0f, 0.13f, 0.30f, 1};
+        case AssetId::kFishYellowTang:       return {34, 60, false, 3.2f, 0.13f, 0.45f, 1};
+        case AssetId::kFishGuppy:            return {36, 66, false, 4.5f, 0.16f, 0.40f, 2};
+        case AssetId::kFishBlueTang:         return {42, 76, false, 3.2f, 0.15f, 0.45f, 2};
+        case AssetId::kFishNeonTetra:        return {45, 80, false, 4.5f, 0.16f, 0.45f, 2};
+        default:                            return {26, 50, false, 3.0f, 0.14f, 0.30f, 1};
+    }
 }
 
 void DrawSoftGroundShadowBuf(uint16_t* dst_buf, int dst_w, int dst_h,
@@ -535,14 +519,13 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     f.turn_cooldown = RandF(1.5f, 3.5f);
 
     // 分品种基础速度 + 强烈个体差异（同品种里也有慢吞吞的懒鱼和爱冲刺的快鱼！）
-    float spd_min = 26.0f, spd_max = 50.0f;
-    bool hover_prone = false;
-    GetSpeciesSpeedRange(f.asset_id, spd_min, spd_max, hover_prone);
+    const auto traits = GetSpeciesTraits(f.asset_id);
     const float individual_factor = RandF(0.76f, 1.32f);
-    f.cruise_speed = std::clamp(RandF(spd_min, spd_max) * individual_factor, 11.0f, 92.0f);
+    f.cruise_speed = std::clamp(RandF(traits.speed_min, traits.speed_max) * individual_factor, 11.0f, 92.0f);
+    f.propulsion_speed = f.cruise_speed;
+    f.propulsion_timer = RandF(1.0f, 3.0f) / traits.beat_hz;
     f.cur_speed_mult = RandF(0.85f, 1.15f);
     f.mood_timer = RandF(1.5f, 4.5f);
-    (void)hover_prone;
 
     const float min_wy = f.is_bottom ? -66.0f : -48.0f;
     const float max_wy = f.is_bottom ? -36.0f : 72.0f;
@@ -709,16 +692,68 @@ void RealisticTank::UpdateFishTurn(Swimmer& fish, float dt_sec) const
                   (25.0f * gfx::FastSin(progress * 3.1415927f));
 }
 
+/*
+ * 函数名称：RealisticTank::UpdateFishPropulsion
+ * 输入参数：fish，普通鱼；requested_speed，期望速度；dt_sec，步长秒数
+ * 返回参数：无
+ * 功能介绍：交替更新摆尾推力、阻力滑行和低速悬停
+ * 使用说明：普通鱼巡航时调用，转向速度分量仍由目标方向和局部避让决定
+ */
+void RealisticTank::UpdateFishPropulsion(Swimmer& fish, float requested_speed, float dt_sec)
+{
+    const auto traits = GetSpeciesTraits(fish.asset_id);
+    if (fish.cur_speed_mult < 0.4f)
+    {
+        fish.propulsion_speed += (requested_speed - fish.propulsion_speed) * std::min(1.0f, dt_sec * 5.0f);
+        fish.propulsion_timer = 0.0f;
+        fish.gliding = false;
+        return;
+    }
+
+    fish.propulsion_timer -= dt_sec;
+    const float min_speed = 0.70f * requested_speed;
+    if (fish.propulsion_timer <= 0.0f || (fish.gliding && fish.propulsion_speed < min_speed))
+    {
+        if (fish.gliding || fish.propulsion_speed < min_speed)
+        {
+            fish.gliding = false;
+            fish.propulsion_timer = RandF(1.0f, 3.0f) / traits.beat_hz;
+        }
+        else
+        {
+            fish.gliding = true;
+            fish.propulsion_timer = (2.0f / traits.beat_hz) * traits.glide_ratio / (1.0f - traits.glide_ratio);
+        }
+    }
+    if (fish.gliding)
+    {
+        fish.propulsion_speed *= std::exp(-1.2f * dt_sec);
+    }
+    else
+    {
+        fish.propulsion_speed = std::min(requested_speed * 1.25f,
+                                         fish.propulsion_speed + requested_speed * 1.6f * dt_sec);
+    }
+}
+
 void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
     const float horizontal_sq = f.vx * f.vx + f.vz * f.vz;
-    const float speed = std::sqrt(horizontal_sq + f.vy * f.vy);
-    const bool fleeing = f.panic_timer > 0.0f;
-    const float drive = (fleeing || f.being_eaten) ? 1.45f : std::clamp(speed / f.cruise_speed, 0.32f, 1.20f);
-    const float pose_blend = std::min(1.0f, dt_sec * 5.0f);
+    const bool fleeing = f.panic_timer > 0.0f || f.being_eaten;
+    const bool hovering = !fleeing && f.cur_speed_mult < 0.4f;
+    const float drive = fleeing ? 1.45f : (hovering || f.gliding ? 0.05f : 1.0f);
+    const float pose_blend = std::min(1.0f, dt_sec * 7.0f);
     f.tail_drive += (drive - f.tail_drive) * pose_blend;
-    f.wave_phase += dt_sec * (5.2f + 9.0f * f.tail_drive);
     constexpr float kTau = 6.2831853f;
+    const float beat = GetSpeciesTraits(f.asset_id).beat_hz * (fleeing ? 1.8f : 1.0f);
+    f.wave_phase += dt_sec * kTau * beat * (0.4f + 0.6f * f.tail_drive);
     if (f.wave_phase >= kTau) f.wave_phase -= kTau;
+    f.fin_amp += ((hovering ? 0.4f : 0.0f) - f.fin_amp) * pose_blend;
+    if (f.fin_amp < 0.01f && !hovering) f.fin_amp = 0.0f;
+    if (f.fin_amp > 0.0f)
+    {
+        f.fin_phase += dt_sec * kTau * 5.0f;
+        if (f.fin_phase >= kTau) f.fin_phase -= kTau;
+    }
     if (f.being_eaten) return;
 
     const float horizontal_speed = std::sqrt(horizontal_sq);
@@ -1654,9 +1689,7 @@ void RealisticTank::Update(float dt_sec) {
                 bool turn_requested = may_turn && f.mood_timer <= 0.0f && f.cur_speed_mult < 0.4f &&
                                       (esp_random() % 4 == 0);
                 if (f.mood_timer <= 0.0f) {
-                    float smin = 0.0f, smax = 0.0f;
-                    bool hover_prone = false;
-                    GetSpeciesSpeedRange(f.asset_id, smin, smax, hover_prone);
+                    const bool hover_prone = GetSpeciesTraits(f.asset_id).hover_prone;
                     const uint32_t roll = esp_random() % 100;
                     if (roll < (hover_prone ? 36U : 16U)) {
                         // 原地悬停/极慢观察
@@ -1673,9 +1706,11 @@ void RealisticTank::Update(float dt_sec) {
                     }
                 }
 
-                const float eff_speed = f.cruise_speed * f.cur_speed_mult * (1.0f + f.shark_alert * 0.18f);
+                const float requested_speed = f.cruise_speed * f.cur_speed_mult * (1.0f + f.shark_alert * 0.18f);
+                if (f.is_edible_fish) UpdateFishPropulsion(f, requested_speed, dt_sec);
+                const float eff_speed = f.is_edible_fish ? f.propulsion_speed : requested_speed;
                 const bool behind = !shark_present || (f.wx - shark_.wx) * shark_.turn_side < 0.0f;
-                const float group_weight = IsSchoolingSpecies(f.asset_id)
+                const float group_weight = GetSpeciesTraits(f.asset_id).school == 2
                     ? std::max(f.shark_alert * 0.12f, behind && f.regroup_timer > 0.0f ? 0.20f : 0.0f)
                     : 0.0f;
                 const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
@@ -2035,7 +2070,8 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                                 f.wave_phase, tail_amp, sc * f.yaw_squash, sc,
                                 water_haze_color_, fish_haze, f.pitch_slope * side,
                                 texture.alpha_blocks, texture.expanded_colors,
-                                tuning::kTailSwishAmp * f.tail_drive);
+                                GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive,
+                                f.fin_phase, f.fin_amp);
             } else if (a->alpha) {
                 const float glide_mod = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 1.45f + it.index * 2.1f);
                 const float wave_amp = (f.panic_timer > 0.0f ? 2.6f : (1.55f * glide_mod)) * sc;

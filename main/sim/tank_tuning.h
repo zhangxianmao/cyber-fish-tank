@@ -8,7 +8,6 @@ inline constexpr float kRayUpdateHz = 6.0f;
 inline constexpr float kGlintUpdateHz = 10.0f;
 inline constexpr float kCausticUpdateHz = 8.0f;
 
-inline constexpr float kTailSwishAmp = 0.15f;
 inline constexpr float kTurnMinSec = 0.4f;
 inline constexpr float kTurnMaxSec = 0.7f;
 

@@ -466,7 +466,7 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                       float wave_phase, float wave_amp, float scale_x, float scale_y,
                       uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
                       const uint32_t* alpha_blocks, const uint32_t* expanded_colors,
-                      float tail_swish_amp)
+                      float tail_swish_amp, float fin_phase, float fin_amp)
 {
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
 
@@ -484,7 +484,8 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
     const float source_cx = (sw - 1) * 0.5f;
     const float source_cy = (sh - 1) * 0.5f;
     const float half_width = (source_cx + 1.0f) * scale_x;
-    const float half_height = (source_cy + 1.0f) * scale_y + wave_amp + std::fabs(screen_pitch) * half_width;
+    const float half_height = (source_cy + 1.0f) * scale_y + wave_amp + fin_amp +
+                              std::fabs(screen_pitch) * half_width;
     const int x0 = std::max(0, static_cast<int>(std::ceil(center_x - half_width)));
     const int x1 = std::min(width_, static_cast<int>(std::ceil(center_x + half_width)));
     const int y0 = std::max(0, static_cast<int>(std::ceil(center_y - half_height)));
@@ -498,7 +499,7 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
     const float inv_scale_y = kYUnit / scale_y;
     const int y_step = static_cast<int>(inv_scale_y + 0.5f);
     const float inv_tail_length = 1.0f / static_cast<float>(std::max(1, sw - 1));
-    const auto make_column = [&](float local_x, float source_x) {
+    const auto make_column = [&](float local_x, float source_x, float fin_motion) {
         const float tail_weight = std::max(0.0f, 1.0f - 2.0f * source_x * inv_tail_length);
         const float sx = source_x - swish * tail_weight * tail_weight;
         const int sx_fp = std::clamp(static_cast<int>((sx + 1.0f) * 256.0f + 0.5f) - 256,
@@ -507,7 +508,8 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
         const float tail_flex = std::max(0.0f, (toward_tail - 0.30f) / 0.70f);
         const float bend = SampleSineTable(wave_phase - toward_tail * 4.2f) *
                            wave_amp * tail_flex * tail_flex;
-        const float dy = local_x * screen_pitch + bend;
+        const float fin_weight = std::max(0.0f, 1.0f - 10.0f * std::fabs(toward_tail - 0.35f));
+        const float dy = local_x * screen_pitch + bend + fin_motion * fin_weight;
         const int texel = sx_fp >> 8;
         const int fx = sx_fp & 255;
         return FishColumn{static_cast<int>(-dy * inv_scale_y),
@@ -522,9 +524,10 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
     const uint32_t tint = detail::ExpandRgb565(haze_color) * haze_weight;
     const uint32_t fish_weight = 32 - haze_weight;
     // 每条鱼只选择一次缓存和掉头路径，避免在内循环判断。
-    const auto draw = [&]<bool kCached, bool kTurning>(const auto* colors, int draw_x, int count) {
-        int row_source_y = static_cast<int>(source_cy * kYUnit + (y0 - center_y) * inv_scale_y);
-        for (int y = y0; y < y1; ++y, row_source_y += y_step) {
+    const auto draw = [&]<bool kCached, bool kTurning>(const auto* colors, int draw_x, int count,
+                                                               int first_row, int end_row) {
+        int row_source_y = static_cast<int>(source_cy * kYUnit + (first_row - center_y) * inv_scale_y);
+        for (int y = first_row; y < end_row; ++y, row_source_y += y_step) {
             uint16_t* dst = pixels_ + y * width_ + draw_x;
             for (int x = 0; x < count; ++x) {
                 const FishColumn& col = columns[x];
@@ -555,25 +558,45 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
     };
     // 掉头时每段并排存储两个面的列参数，维持原来的栈缓冲尺寸。
     const int chunk_width = reverse_mix ? kMaxColumns / 2 : kMaxColumns;
-    for (int left = x0; left < x1; left += chunk_width) {
+    const int fin_row = std::clamp(static_cast<int>(std::ceil(center_y)), y0, y1);
+    const float fin_motion = fin_amp > 0.0f ? fin_amp * SampleSineTable(fin_phase) : 0.0f;
+    for (int left = x0; left < x1; left += chunk_width)
+    {
         const int count = std::min(chunk_width, x1 - left);
-        for (int x = 0; x < count; ++x) {
-            const float local_x = left + x - center_x;
-            const float source_span = local_x * inv_scale_x;
-            columns[x] = make_column(local_x, source_cx + source_span);
-        }
-        if (reverse_mix) {
-            for (int x = 0; x < count; ++x) {
+        const auto render_rows = [&](int first_row, int end_row, float motion) {
+            for (int x = 0; x < count; ++x)
+            {
                 const float local_x = left + x - center_x;
-                columns[count + x] = make_column(local_x, source_cx - local_x * inv_scale_x);
+                const float source_span = local_x * inv_scale_x;
+                columns[x] = make_column(local_x, source_cx + source_span, motion);
             }
+            if (reverse_mix)
+            {
+                for (int x = 0; x < count; ++x)
+                {
+                    const float local_x = left + x - center_x;
+                    columns[count + x] = make_column(local_x, source_cx - local_x * inv_scale_x, motion);
+                }
+            }
+            if (alpha_blocks && expanded_colors)
+            {
+                if (reverse_mix) draw.template operator()<true, true>(expanded_colors, left, count, first_row, end_row);
+                else draw.template operator()<true, false>(expanded_colors, left, count, first_row, end_row);
+            }
+            else
+            {
+                if (reverse_mix) draw.template operator()<false, true>(rgb, left, count, first_row, end_row);
+                else draw.template operator()<false, false>(rgb, left, count, first_row, end_row);
+            }
+        };
+        if (fin_motion != 0.0f && fin_row < y1)
+        {
+            if (y0 < fin_row) render_rows(y0, fin_row, 0.0f);
+            render_rows(fin_row, y1, fin_motion);
         }
-        if (alpha_blocks && expanded_colors) {
-            if (reverse_mix) draw.template operator()<true, true>(expanded_colors, left, count);
-            else draw.template operator()<true, false>(expanded_colors, left, count);
-        } else {
-            if (reverse_mix) draw.template operator()<false, true>(rgb, left, count);
-            else draw.template operator()<false, false>(rgb, left, count);
+        else
+        {
+            render_rows(y0, y1, 0.0f);
         }
     }
 }

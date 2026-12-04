@@ -108,6 +108,7 @@ private:
         float bob_freq = 2.0f;
         float bob_phase = 0.0f;
         bool gliding = false;
+        bool use_hires = false;
         float turn_side = 1.0f;
         float turn_origin = 1.0f;
         float turn_timer = 0.0f;
@@ -261,7 +262,7 @@ private:
     void RebuildSceneBackdrop();
     void ClearFishTextureCache();
     void CacheFishTextures();
-    size_t CacheFishTexture(assets::AssetId id, uint32_t memory_caps);
+    size_t CacheFishTexture(const assets::Asset* asset, CachedFishTexture& dst, uint32_t memory_caps);
     void PopulateInitialEcosystem();
     bool SpawnEdibleFish(assets::AssetId id, FishSpawn spawn);
     bool SpawnAmbientCreature(assets::AssetId id, bool from_edge);
@@ -319,6 +320,7 @@ private:
 
     uint16_t* baked_bg_ = nullptr;
     CachedFishTexture fish_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
+    CachedFishTexture fish_hires_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
     uint16_t water_haze_color_ = 0;
     uint16_t floor_shadow_color_ = 0;
 

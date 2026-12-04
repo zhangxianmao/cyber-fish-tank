@@ -411,18 +411,22 @@ void RealisticTank::ClearFishTextureCache() {
         if (texture.alpha_blocks) heap_caps_free(texture.alpha_blocks);
         texture = {};
     }
+    for (auto& texture : fish_hires_textures_) {
+        if (texture.alpha_blocks) heap_caps_free(texture.alpha_blocks);
+        texture = {};
+    }
 }
 
 /*
  * 函数名称：RealisticTank::CacheFishTexture
- * 输入参数：id，纹理 ID；memory_caps，缓存内存能力
+ * 输入参数：asset，待缓存纹理资源；dst，缓存槽位；memory_caps，缓存内存能力
  * 返回参数：成功分配的字节数，未缓存时为 0
  * 功能介绍：为带透明度的像素构建采样缓存
- * 使用说明：初始化或切缸时调用，调用前该 ID 尚未缓存
+ * 使用说明：初始化或切缸时调用，调用前该槽位尚未缓存
  */
-size_t RealisticTank::CacheFishTexture(assets::AssetId id, uint32_t memory_caps)
+size_t RealisticTank::CacheFishTexture(const assets::Asset* asset, CachedFishTexture& dst,
+                                       uint32_t memory_caps)
 {
-    const auto* asset = assets::AssetStore::GetInstance().Get(id);
     if (!asset || !asset->alpha || asset->width == 0 || asset->height == 0)
     {
         return 0;
@@ -437,7 +441,7 @@ size_t RealisticTank::CacheFishTexture(assets::AssetId id, uint32_t memory_caps)
     }
     uint32_t* colors = blocks + block_count;
     gfx::BuildFishTextureCache(blocks, colors, asset->rgb565, asset->alpha, asset->width, asset->height);
-    fish_textures_[static_cast<size_t>(id)] = {blocks, colors};
+    dst = {blocks, colors};
     return texture_bytes;
 }
 
@@ -445,27 +449,41 @@ size_t RealisticTank::CacheFishTexture(assets::AssetId id, uint32_t memory_caps)
  * 函数名称：RealisticTank::CacheFishTextures
  * 输入参数：无
  * 返回参数：无
- * 功能介绍：刷新本缸鱼纹理及海水缸鲨鱼纹理缓存
+ * 功能介绍：刷新本缸 L1（SRAM）与 L0（PSRAM）鱼纹理及海水缸鲨鱼纹理缓存
  * 使用说明：初始化或切缸后、渲染前调用
  */
 void RealisticTank::CacheFishTextures()
 {
     ClearFishTextureCache();
+    auto& store = assets::AssetStore::GetInstance();
     const auto species = EdibleFishSpecies(biome_);
     unsigned cached_count = 0;
     size_t cached_bytes = 0;
+    unsigned hires_count = 0;
+    size_t hires_bytes = 0;
     for (const auto id : species)
     {
-        const size_t bytes = CacheFishTexture(id, MALLOC_CAP_INTERNAL);
+        const size_t idx = static_cast<size_t>(id);
+        const size_t bytes = CacheFishTexture(store.Get(id), fish_textures_[idx], MALLOC_CAP_INTERNAL);
         cached_count += bytes != 0;
         cached_bytes += bytes;
+
+        const size_t hbytes =
+            CacheFishTexture(store.GetHiRes(id), fish_hires_textures_[idx], MALLOC_CAP_SPIRAM);
+        hires_count += hbytes != 0;
+        hires_bytes += hbytes;
     }
-    ESP_LOGI(kTag, "Fish texture cache: %u/%u species in SRAM (%u B)", cached_count,
-             static_cast<unsigned>(species.size()), static_cast<unsigned>(cached_bytes));
+    ESP_LOGI(kTag, "Fish texture cache: L1 %u/%u in SRAM (%u B) | L0 %u/%u in PSRAM (%u B)",
+             cached_count, static_cast<unsigned>(species.size()), static_cast<unsigned>(cached_bytes),
+             hires_count, static_cast<unsigned>(species.size()), static_cast<unsigned>(hires_bytes));
     if (biome_ == BiomeMode::kMarineReef)
     {
-        size_t shark_bytes = CacheFishTexture(assets::AssetId::kSharkCruise, MALLOC_CAP_SPIRAM);
-        shark_bytes += CacheFishTexture(assets::AssetId::kSharkBite, MALLOC_CAP_SPIRAM);
+        size_t shark_bytes = CacheFishTexture(
+            store.Get(assets::AssetId::kSharkCruise),
+            fish_textures_[static_cast<size_t>(assets::AssetId::kSharkCruise)], MALLOC_CAP_SPIRAM);
+        shark_bytes += CacheFishTexture(
+            store.Get(assets::AssetId::kSharkBite),
+            fish_textures_[static_cast<size_t>(assets::AssetId::kSharkBite)], MALLOC_CAP_SPIRAM);
         ESP_LOGI(kTag, "Shark texture cache in PSRAM: %u B", static_cast<unsigned>(shark_bytes));
     }
 }
@@ -514,6 +532,7 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
 
     f.wz = spawn == FishSpawn::kVisible ? RandF(245.0f, 345.0f) : RandF(205.0f, 445.0f);
     f.base_scale = RandF(0.88f, 1.12f);
+    f.use_hires = ((kFocalLen / std::max(kNearZ, f.wz)) * f.base_scale) > 1.05f;
     f.facing_right = (esp_random() & 1U) == 0;
     f.turn_side = f.facing_right ? 1.0f : -1.0f;
     f.turn_cooldown = RandF(1.5f, 3.5f);
@@ -758,6 +777,10 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
         f.fin_phase += dt_sec * kTau * 5.0f;
         if (f.fin_phase >= kTau) f.fin_phase -= kTau;
     }
+    // 近景使用 2x L0、远景使用 1x L1，在 [0.95, 1.15] 区间做滞回防止频繁切换。
+    const float eff_scale = (kFocalLen / std::max(kNearZ, f.wz)) * f.base_scale;
+    if (!f.use_hires && eff_scale > 1.15f) f.use_hires = true;
+    else if (f.use_hires && eff_scale < 0.95f) f.use_hires = false;
     if (f.being_eaten) return;
 
     const float horizontal_speed = std::sqrt(horizontal_sq);
@@ -2147,10 +2170,20 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 constexpr float kFishHazeStartZ = 245.0f;
                 const float haze_depth = std::clamp((f.wz - kFishHazeStartZ) / (kFarZ - kFishHazeStartZ), 0.0f, 1.0f);
                 const auto fish_haze = static_cast<uint8_t>(haze_depth * 68.0f);
-                const auto& texture = fish_textures_[static_cast<size_t>(f.asset_id)];
-                canvas.BlitFish(a->rgb565, a->alpha, a->width, a->height,
+                const size_t asset_idx = static_cast<size_t>(f.asset_id);
+                const auto* hires = f.use_hires ? store.GetHiRes(f.asset_id) : nullptr;
+                const auto* src = (hires && hires->rgb565 && hires->alpha) ? hires : a;
+                const float mip_scale_x = (src == hires)
+                                              ? (static_cast<float>(a->width) / static_cast<float>(hires->width))
+                                              : 1.0f;
+                const float mip_scale_y = (src == hires)
+                                              ? (static_cast<float>(a->height) / static_cast<float>(hires->height))
+                                              : 1.0f;
+                const auto& texture = (src == hires) ? fish_hires_textures_[asset_idx]
+                                                     : fish_textures_[asset_idx];
+                canvas.BlitFish(src->rgb565, src->alpha, src->width, src->height,
                                 proj.subpixel_x, proj.subpixel_y, side,
-                                f.wave_phase, tail_amp, sc * f.yaw_squash, sc,
+                                f.wave_phase, tail_amp, sc * mip_scale_x * f.yaw_squash, sc * mip_scale_y,
                                 water_haze_color_, fish_haze, f.pitch_slope * side,
                                 texture.alpha_blocks, texture.expanded_colors,
                                 GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive,

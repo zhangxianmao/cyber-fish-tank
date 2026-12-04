@@ -286,29 +286,35 @@ def main():
     os.makedirs(OUT_SPIFFS_DIR, exist_ok=True)
     os.makedirs(PREVIEW_DIR, exist_ok=True)
 
-    # (id, name, width, height, fmt, payload_bytes, preview_rgba_or_rgb)
+    # (id, mip_level, name, width, height, fmt, payload_bytes, preview_rgba_or_rgb)
     records = []
 
     def add_bg(aid: int, name: str, filename: str):
         rgb = load_rgb(os.path.join(RAW_DIR, filename))
         resized = resize_rgb_cover(rgb, 320, 240)
-        records.append((aid, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized), resized))
+        records.append((aid, 0, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized), resized))
 
     def add_sprite_rgba(aid: int, name: str, rgba: np.ndarray, max_w: int, max_h: int,
-                        *, native_alpha: bool = False, sharpen: bool = False):
+                        *, native_alpha: bool = False, sharpen: bool = False,
+                        mip_level: int = 0):
         tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
         scaled = resize_rgba_lanczos(rgba, tw, th, native_alpha=native_alpha)
         if sharpen:
             scaled = sharpen_fish_details(scaled)
         payload = to_rgb565_bytes(scaled[:, :, :3]) + scaled[:, :, 3].tobytes()
-        records.append((aid, name, tw, th, FMT_RGB565_A8, payload, scaled))
+        records.append((aid, mip_level, name, tw, th, FMT_RGB565_A8, payload, scaled))
 
     def add_sprite_white(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int,
                          white_thresh: int = 232, sat_thresh: int = 24,
                          remove_interior_white: bool = False, *, is_fish: bool = False):
         rgba = cutout_white_bg(cell, white_thresh=white_thresh, sat_thresh=sat_thresh,
                                remove_interior_white=remove_interior_white)
-        add_sprite_rgba(aid, name, rgba, max_w, max_h, native_alpha=is_fish, sharpen=is_fish)
+        add_sprite_rgba(aid, name, rgba, max_w, max_h, native_alpha=is_fish, sharpen=is_fish,
+                        mip_level=0)
+        if is_fish:
+            # L0 (2x) 仅用于近景高倍缩放，跳过锐化避免产生高频噪点。
+            add_sprite_rgba(aid, f"{name}_L0", rgba, max_w * 2, max_h * 2,
+                            native_alpha=True, sharpen=False, mip_level=1)
 
     def add_sprite_black(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int):
         rgba = cutout_black_bg(cell)
@@ -322,7 +328,7 @@ def main():
         scaled_rgb = resize_rgba_lanczos(rgba_tmp, tw, th)[:, :, :3]
         scaled_rgb[scaled_rgb.max(axis=2) <= 10] = 0
         payload = to_rgb565_bytes(scaled_rgb)
-        records.append((aid, name, tw, th, FMT_RGB565_ADD, payload, scaled_rgb))
+        records.append((aid, 0, name, tw, th, FMT_RGB565_ADD, payload, scaled_rgb))
 
     # 0-1: 背景
     add_bg(0, "BG_PLANTED_TANK", "bg_planted_tank.jpg")
@@ -423,7 +429,10 @@ def main():
     ]
     for aid, name, filename, mw, mh, is_fish in marine_rgba_specs:
         rgba = trim_rgba(load_rgb(os.path.join(RAW_DIR, filename), include_alpha=True))
-        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=is_fish)
+        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=is_fish, mip_level=0)
+        if is_fish:
+            add_sprite_rgba(aid, f"{name}_L0", rgba, mw * 2, mh * 2,
+                            native_alpha=True, sharpen=False, mip_level=1)
 
     # 写入二进制包 aquarium.pak
     header_size = 8 + len(records) * 16
@@ -431,11 +440,11 @@ def main():
     table_bytes = bytearray()
     data_bytes = bytearray()
 
-    for aid, name, w, h, fmt, payload, _ in records:
-        table_bytes += struct.pack("<HHHBBII", aid, w, h, fmt, 0, offset, len(payload))
+    for aid, mip, name, w, h, fmt, payload, _ in records:
+        table_bytes += struct.pack("<HHHBBII", aid, w, h, fmt, mip, offset, len(payload))
         data_bytes += payload
         offset += len(payload)
-        print(f"  [{aid:2d}] {name:20s} {w:3d}x{h:3d} fmt={fmt} size={len(payload):6d} B")
+        print(f"  [{aid:2d} m{mip}] {name:24s} {w:3d}x{h:3d} fmt={fmt} size={len(payload):6d} B")
 
     with open(OUT_PAK, "wb") as f:
         f.write(b"AQPK")
@@ -447,7 +456,7 @@ def main():
     print(f"\nPacked {len(records)} assets -> {OUT_PAK} ({total_kb:.1f} KB)")
 
     # 生成一张模拟 320x240 实机效果的质检预览图（把所有抠好的精灵贴到深水背景上，放大 2x 查看无白边）
-    bg = records[1][6].copy().astype(np.float32)  # 用蓝色海水缸作质检底图
+    bg = records[1][7].copy().astype(np.float32)  # 用蓝色海水缸作质检底图
     canvas = np.zeros((240 * 2, 320 * 2, 3), dtype=np.float32)
     # 铺满深海蓝做 640x480 质检板
     canvas[:, :, 0] = 14
@@ -466,8 +475,8 @@ def main():
             dst[y:y + h, x:x + w] = np.clip(roi + img.astype(np.float32), 0, 255)
 
     cx, cy, row_h = 12, 12, 0
-    for aid, name, w, h, fmt, _, prev in records:
-        if fmt == FMT_RGB565:
+    for aid, mip, name, w, h, fmt, _, prev in records:
+        if fmt == FMT_RGB565 or mip != 0:
             continue
         if cx + w + 10 > canvas.shape[1]:
             cx = 12

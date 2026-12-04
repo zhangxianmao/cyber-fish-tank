@@ -96,12 +96,14 @@ public:
     esp_err_t Init();
 
     const Asset* Get(AssetId id) const;
+    const Asset* GetHiRes(AssetId id) const;
 
 private:
     AssetStore() = default;
 
     uint8_t* pak_buf_ = nullptr;
     Asset assets_[static_cast<int>(AssetId::kCount)] = {};
+    Asset hires_assets_[static_cast<int>(AssetId::kCount)] = {};
     bool loaded_ = false;
 };
 

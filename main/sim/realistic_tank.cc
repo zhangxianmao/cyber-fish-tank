@@ -103,6 +103,20 @@ void GetSpeciesSpeedRange(assets::AssetId id, float& out_min, float& out_max, bo
     }
 }
 
+/*
+ * 函数名称：IsSchoolingSpecies
+ * 输入参数：id，鱼类素材 ID
+ * 返回参数：该品种是否倾向群游
+ * 功能介绍：识别遇到鲨鱼会收紧鱼群的品种
+ * 使用说明：鱼群行为更新时调用
+ */
+bool IsSchoolingSpecies(assets::AssetId id)
+{
+    using assets::AssetId;
+    return id == AssetId::kFishNeonTetra || id == AssetId::kFishCardinalfish ||
+           id == AssetId::kFishBlueTang || id == AssetId::kFishGuppy;
+}
+
 void DrawSoftGroundShadowBuf(uint16_t* dst_buf, int dst_w, int dst_h,
                              int cx, int cy, int rx, int ry,
                              uint16_t shadow_color, uint8_t peak_alpha) {
@@ -506,6 +520,7 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     if (slot < 0) return false;
 
     auto& f = swimmers_[slot];
+    f = {};
     f.active = true;
     f.asset_id = id;
     f.is_jelly = false;
@@ -560,6 +575,7 @@ bool RealisticTank::SpawnAmbientCreature(assets::AssetId id, bool from_edge) {
     if (slot < 0) return false;
 
     auto& f = swimmers_[slot];
+    f = {};
     f.active = true;
     f.asset_id = id;
     f.is_jelly = (id == assets::AssetId::kCreatureMoonJelly ||
@@ -911,7 +927,7 @@ void RealisticTank::TriggerBiteShockwave(float bx, float by, float bz) {
         f.vx = (nx / nlen) * burst_spd;
         f.vy = (ny / nlen) * (burst_spd * 0.65f);
         f.vz = (nz / nlen) * (burst_spd * 0.70f);
-        f.panic_timer = RandF(1.35f, 2.25f);  // 持续惊吓高速逃离 1.35~2.25 秒！
+        StartSharkPanic(f, RandF(1.35f, 2.25f), 0);
         f.cur_speed_mult = 1.0f;
 
         // 在现有朝向的前方选择较远的漫游目标。
@@ -1096,6 +1112,7 @@ void RealisticTank::OnTouch(int x, int y) {
             f.vy = (-dy / d) * (spd * 0.65f);
             f.vz = RandF(-55.0f, 65.0f);  // 受惊时也会向 3D 深处或浅处四散！
             f.panic_timer = 0.9f;
+            f.panic_spread_timer = 0.0f;
             if (!f.is_jelly && !f.is_edible_fish) f.facing_right = f.vx >= 0.0f;
             PickNewSwimmerTarget(f);
         }
@@ -1130,7 +1147,7 @@ void RealisticTank::MissSharkAttack(float distance)
         auto& prey = swimmers_[shark_.prey_idx];
         if (prey.active)
         {
-            prey.panic_timer = 1.5f;
+            StartSharkPanic(prey, 1.5f, 0);
             const bool flee_up = prey.wy < 55.0f && (prey.wy >= shark_.wy || prey.wy < -35.0f);
             prey.vy = flee_up ? 160.0f : -160.0f;
         }
@@ -1384,6 +1401,96 @@ void RealisticTank::UpdateWhalePair(float dt_sec) {
     }
 }
 
+/*
+ * 函数名称：RealisticTank::StartSharkPanic
+ * 输入参数：fish，受惊鱼；duration，持续秒数；depth，已传播的跳数
+ * 返回参数：无
+ * 功能介绍：记录受惊和重新聚合的计时，限定传播为两跳
+ * 使用说明：调用者同时设置逃逸速度
+ */
+void RealisticTank::StartSharkPanic(Swimmer& fish, float duration, uint8_t depth)
+{
+    fish.panic_timer = duration;
+    fish.regroup_timer = 1.8f;
+    fish.panic_depth = depth;
+    fish.panic_spread_timer = depth < 2 ? 0.15f : 0.0f;
+}
+
+/*
+ * 函数名称：RealisticTank::UpdateSharkThreats
+ * 输入参数：dt_sec，模拟时间步长（秒）
+ * 返回参数：无
+ * 功能介绍：按鲨鱼体积和运动预测触发垂直、纵深避让，延时传播给同种邻鱼
+ * 使用说明：鱼群运动积分之前集中调用一次
+ */
+void RealisticTank::UpdateSharkThreats(float dt_sec)
+{
+    const bool active = IsSharkActive();
+    const auto mouth = SharkMouthPosition();
+    const float scale = shark_.sprite_scale * (shark_.wz / kFocalLen);
+    const float half_body = kSharkSpriteHalfWidth * scale;
+    const float radius = 22.0f * scale;
+    const float min_x = shark_.wx - half_body;
+    const float max_x = shark_.wx + half_body;
+    const float predicted_x = mouth.x + shark_.vx * 0.6f;
+    const float predicted_y = mouth.y + shark_.vy * 0.6f;
+    const float predicted_z = mouth.z + shark_.vz * 0.6f;
+    for (auto& f : swimmers_)
+    {
+        if (!f.active || !f.is_edible_fish || f.being_eaten) continue;
+        if (f.panic_timer <= 0.0f) f.regroup_timer = std::max(0.0f, f.regroup_timer - dt_sec);
+        const float body_x = f.wx - std::clamp(f.wx, min_x, max_x);
+        const float body_y = f.wy - shark_.wy;
+        const float body_z = f.wz - shark_.wz;
+        const float body_dist = body_x * body_x + body_y * body_y + body_z * body_z;
+        const float px = f.wx - predicted_x;
+        const float py = f.wy - predicted_y;
+        const float pz = f.wz - predicted_z;
+        const float ahead_dist = px * px + py * py + pz * pz;
+        const bool alert = active && (body_dist < (radius + 45.0f) * (radius + 45.0f) ||
+                                      ahead_dist < 68.0f * 68.0f);
+        f.shark_alert = std::clamp(f.shark_alert + (alert ? 6.0f : -2.5f) * dt_sec, 0.0f, 1.0f);
+        if (!active || f.panic_timer > 0.25f) continue;
+        const bool body_danger = body_dist < radius * radius;
+        const float mouth_gap = (f.wx - mouth.x) * shark_.turn_side;
+        const bool imminent = mouth_gap > 0.0f && mouth_gap < 52.0f &&
+                              ahead_dist < 50.0f * 50.0f;
+        if (!body_danger && !imminent) continue;
+
+        // 选择远离鲨鱼的一侧，并给沿上下或纵深的方向最小分量。
+        const float away_y = f.wy > 64.0f ? -1.0f : (f.wy < -43.0f || body_y >= 0.0f ? 1.0f : -1.0f);
+        const float away_z = f.wz > 442.0f ? -1.0f : (f.wz < 210.0f || body_z >= 0.0f ? 1.0f : -1.0f);
+        const float direction = f.facing_right ? 1.0f : -1.0f;
+        f.vx = direction * std::max(f.vx * direction, f.cruise_speed * 1.18f);
+        const float urgency = body_danger ? 1.0f : 0.48f;
+        f.vy = away_y * urgency * (60.0f + std::min(40.0f, std::fabs(body_y)) * 0.45f);
+        f.vz = away_z * urgency * (45.0f + std::min(38.0f, std::fabs(body_z)) * 0.45f);
+        StartSharkPanic(f, 0.85f, 0);
+    }
+
+    for (auto& source : swimmers_)
+    {
+        if (!source.active || source.being_eaten || source.panic_timer <= 0.0f ||
+            source.panic_spread_timer <= 0.0f) continue;
+        source.panic_spread_timer -= dt_sec;
+        if (source.panic_spread_timer > 0.0f) continue;
+        for (auto& peer : swimmers_)
+        {
+            if (!peer.active || peer.being_eaten || !peer.is_edible_fish || peer.panic_timer > 0.0f ||
+                peer.asset_id != source.asset_id) continue;
+            const float x = peer.wx - source.wx;
+            const float y = peer.wy - source.wy;
+            const float z = peer.wz - source.wz;
+            if (x * x + y * y + z * z >= 50.0f * 50.0f) continue;
+            peer.vx = (peer.facing_right ? 1.0f : -1.0f) *
+                      std::max(peer.cruise_speed, std::fabs(source.vx) * 0.6f);
+            peer.vy = source.vy * 0.6f;
+            peer.vz = source.vz * 0.6f;
+            StartSharkPanic(peer, 0.55f, source.panic_depth + 1);
+        }
+    }
+}
+
 void RealisticTank::Update(float dt_sec) {
     elapsed_sec_ += dt_sec;
 
@@ -1421,7 +1528,12 @@ void RealisticTank::Update(float dt_sec) {
     UpdateBenthic(dt_sec);
 
     // 3. 更新 3D 鱼群与水母游动物理
+    UpdateSharkThreats(dt_sec);
     const bool shark_present = IsSharkActive();
+    const float panic_drag_fast = std::powf(0.985f, dt_sec * 30.0f);
+    const float panic_drag_slow = std::powf(0.955f, dt_sec * 30.0f);
+    const float panic_drag_y = std::powf(0.94f, dt_sec * 30.0f);
+    const float panic_drag_z = std::powf(0.95f, dt_sec * 30.0f);
 
     for (int i = 0; i < kMaxSwimmers; ++i) {
         auto& f = swimmers_[i];
@@ -1433,28 +1545,9 @@ void RealisticTank::Update(float dt_sec) {
         // 惊吓逃离阶段：高速滑行逃出一段距离，前 0.9s 保持强爆发冲刺，随后平缓减速过渡回巡航
         if (f.panic_timer > 0.0f) {
             f.panic_timer -= dt_sec;
-            const float drag = (f.panic_timer > 0.75f) ? 0.985f : 0.955f;
-            f.vx *= std::powf(drag, dt_sec * 30.0f);
-            f.vy *= std::powf(0.94f, dt_sec * 30.0f);
-            f.vz *= std::powf(0.95f, dt_sec * 30.0f);
-        }
-
-        // 鲨鱼从身边游过时，鱼群轻微避让。咬合时才触发更大范围的冲击波。
-        if (shark_present && f.is_edible_fish && f.panic_timer < 0.25f) {
-            constexpr float kSenseRadius = 58.0f;
-            constexpr float kFleeSpeed = 76.0f;
-            const float sdx = f.wx - shark_.wx;
-            const float sdy = f.wy - shark_.wy;
-            const float sdz = f.wz - shark_.wz;
-            const float sd2 = sdx * sdx + sdy * sdy + sdz * sdz;
-            if (sd2 < kSenseRadius * kSenseRadius && sd2 > 1.0f) {
-                const float sd = std::sqrt(sd2);
-                const float k = std::min(1.0f, dt_sec * 4.5f);
-                f.vx += ((sdx / sd) * kFleeSpeed - f.vx) * k;
-                f.vy += ((sdy / sd) * (kFleeSpeed * 0.6f) - f.vy) * k;
-                f.vz += ((sdz / sd) * (kFleeSpeed * 0.65f) - f.vz) * k;
-                f.panic_timer = 0.55f;
-            }
+            f.vx *= f.panic_timer > 0.75f ? panic_drag_fast : panic_drag_slow;
+            f.vy *= panic_drag_y;
+            f.vz *= panic_drag_z;
         }
 
         const float direction = f.facing_right ? 1.0f : -1.0f;
@@ -1516,7 +1609,11 @@ void RealisticTank::Update(float dt_sec) {
                     }
                 }
 
-                const float eff_speed = f.cruise_speed * f.cur_speed_mult;
+                const float eff_speed = f.cruise_speed * f.cur_speed_mult * (1.0f + f.shark_alert * 0.18f);
+                const bool behind = !shark_present || (f.wx - shark_.wx) * shark_.turn_side < 0.0f;
+                const float group_weight = IsSchoolingSpecies(f.asset_id)
+                    ? std::max(f.shark_alert * 0.12f, behind && f.regroup_timer > 0.0f ? 0.20f : 0.0f)
+                    : 0.0f;
                 const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
                 float des_vx = dx * inv_d * eff_speed;
                 float des_vy = dy * inv_d * (eff_speed * 0.50f) +
@@ -1536,6 +1633,9 @@ void RealisticTank::Update(float dt_sec) {
                         des_vy += (ry > 0 ? push : -push) * 0.45f;
                         des_vz += (rz > 0 ? push : -push) * 0.65f;
                     } else if (f.asset_id == swimmers_[j].asset_id && r2 < 85.0f * 85.0f) {
+                        des_vx -= rx * group_weight;
+                        des_vy -= ry * group_weight;
+                        des_vz -= rz * group_weight;
                         des_vx += swimmers_[j].vx * 0.08f;
                         des_vy += swimmers_[j].vy * 0.05f;
                         des_vz += swimmers_[j].vz * 0.07f;

@@ -106,6 +106,10 @@ private:
         float wave_phase = 0.0f;
         float wander_timer = 0.0f;
         float panic_timer = 0.0f;
+        float shark_alert = 0.0f;
+        float regroup_timer = 0.0f;
+        float panic_spread_timer = 0.0f;
+        uint8_t panic_depth = 2;
         float bubble_timer = 6.0f;
     };
 
@@ -260,6 +264,8 @@ private:
     int FindSharkTarget(const WorldPoint& mouth) const;
     void SetSharkState(SharkState state, float distance = 0.0f);
     void MissSharkAttack(float distance);
+    void UpdateSharkThreats(float dt_sec);
+    void StartSharkPanic(Swimmer& fish, float duration, uint8_t depth);
     float SharkCooldown() const;
     void TriggerBiteShockwave(float bx, float by, float bz);
 

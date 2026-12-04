@@ -1606,7 +1606,7 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                                         proj.sx, proj.sy, f.wave_phase, 3.2f, inten, sc);
             } else if (a->alpha && f.is_edible_fish) {
                 const float side = f.facing_right ? 1.0f : -1.0f;
-                const float tail_amp = a->width * 0.067f * f.tail_drive * sc;
+                const float tail_amp = a->width * 0.03f * f.tail_drive * sc;
                 // 近处保留鱼身颜色，雾化随深度逐渐增加。
                 constexpr float kFishHazeStartZ = 245.0f;
                 const float haze_depth = std::clamp((f.wz - kFishHazeStartZ) / (kFarZ - kFishHazeStartZ), 0.0f, 1.0f);
@@ -1616,7 +1616,8 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                                 proj.subpixel_x, proj.subpixel_y, side,
                                 f.wave_phase, tail_amp, sc * f.yaw_squash, sc,
                                 water_haze_color_, fish_haze, f.pitch_slope * side,
-                                texture.alpha_blocks, texture.expanded_colors);
+                                texture.alpha_blocks, texture.expanded_colors,
+                                tuning::kTailSwishAmp * f.tail_drive);
             } else if (a->alpha) {
                 const float glide_mod = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 1.45f + it.index * 2.1f);
                 const float wave_amp = (f.panic_timer > 0.0f ? 2.6f : (1.55f * glide_mod)) * sc;

@@ -453,11 +453,20 @@ void Canvas::BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int 
     }
 }
 
+/*
+ * 函数名称：Canvas::BlitFish
+ * 输入参数：鱼体纹理、投影位置、朝向、摆尾参数、雾色及可选纹理缓存
+ * 返回参数：无
+ * 功能介绍：以水平收放与轻微纵弯绘制侧视鱼体，掉头时插值两面
+ * 使用说明：在软件渲染任务中调用，tail_swish_amp 为纹理长度的比例
+ */
 void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                       float center_x, float center_y, float turn_side,
                       float wave_phase, float wave_amp, float scale_x, float scale_y,
                       uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
-                      const uint32_t* alpha_blocks, const uint32_t* expanded_colors) {
+                      const uint32_t* alpha_blocks, const uint32_t* expanded_colors,
+                      float tail_swish_amp)
+{
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
 
     constexpr int kMaxColumns = 320;
@@ -465,7 +474,12 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
     // 掉头最窄时让两个侧面逐渐交接，避免单帧镜像跳变。
     const float side_weight = std::min(1.0f, std::fabs(turn_side) / 0.40f);
     const auto reverse_mix = static_cast<uint8_t>((1.0f - side_weight) * 128.0f + 0.5f);
-    wave_amp *= side_weight;
+    constexpr float kHalfPi = 1.5707963f;
+    const float swish = (0.5f - 0.5f * SampleSineTable(wave_phase * 2.0f + kHalfPi)) *
+                        tail_swish_amp * side_weight * (sw - 1);
+    const float head_recoil = -0.25f * SampleSineTable(wave_phase) * side_weight;
+    center_x += turn_side < 0.0f ? -head_recoil : head_recoil;
+    wave_amp *= 0.30f * side_weight;
     const float source_cx = (sw - 1) * 0.5f;
     const float source_cy = (sh - 1) * 0.5f;
     const float half_width = (source_cx + 1.0f) * scale_x;
@@ -483,11 +497,11 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
     const float inv_scale_y = kYUnit / scale_y;
     const int y_step = static_cast<int>(inv_scale_y + 0.5f);
     const float inv_tail_length = 1.0f / static_cast<float>(std::max(1, sw - 1));
-    for (int x = x0; x < x1; ++x) {
-        const float local_x = x - center_x;
-        const float sx = source_cx + local_x * inv_scale_x;
+    const auto make_column = [&](float local_x, float source_x) {
+        const float tail_weight = std::max(0.0f, 1.0f - 2.0f * source_x * inv_tail_length);
+        const float sx = source_x - swish * tail_weight * tail_weight;
         const int sx_fp = std::clamp(static_cast<int>((sx + 1.0f) * 256.0f + 0.5f) - 256,
-                                     -255, sw * 256 - 1);
+                                     -256, sw * 256 - 1);
         const float toward_tail = 1.0f - std::clamp(sx * inv_tail_length, 0.0f, 1.0f);
         const float tail_flex = std::max(0.0f, (toward_tail - 0.30f) / 0.70f);
         const float bend = SampleSineTable(wave_phase - toward_tail * 4.2f) *
@@ -495,23 +509,23 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
         const float dy = local_x * screen_pitch + bend;
         const int texel = sx_fp >> 8;
         const int fx = sx_fp & 255;
-        columns[x - x0] = {static_cast<int>(-dy * inv_scale_y),
-                           static_cast<uint16_t>(texel + 1),
-                           static_cast<uint16_t>(std::max(texel, 0)),
-                           static_cast<uint16_t>(std::min(texel + 1, sw - 1)),
-                           static_cast<uint16_t>(fx)};
-    }
+        return FishColumn{static_cast<int>(-dy * inv_scale_y),
+                          static_cast<uint16_t>(texel + 1),
+                          static_cast<uint16_t>(std::max(texel, 0)),
+                          static_cast<uint16_t>(std::min(texel + 1, sw - 1)),
+                          static_cast<uint16_t>(fx)};
+    };
 
     // 在插值、雾化和写屏混合之间保持每个 RGB565 通道展开，最后才压回 16 位。
     const uint32_t haze_weight = (haze_amount + 4) >> 3;
     const uint32_t tint = detail::ExpandRgb565(haze_color) * haze_weight;
     const uint32_t fish_weight = 32 - haze_weight;
     // 每条鱼只选择一次缓存和掉头路径，避免在内循环判断。
-    const auto draw = [&]<bool kCached, bool kTurning>(const auto* colors) {
+    const auto draw = [&]<bool kCached, bool kTurning>(const auto* colors, int draw_x, int count) {
         int row_source_y = static_cast<int>(source_cy * kYUnit + (y0 - center_y) * inv_scale_y);
         for (int y = y0; y < y1; ++y, row_source_y += y_step) {
-            uint16_t* dst = pixels_ + y * width_ + x0;
-            for (int x = 0; x < x1 - x0; ++x) {
+            uint16_t* dst = pixels_ + y * width_ + draw_x;
+            for (int x = 0; x < count; ++x) {
                 const FishColumn& col = columns[x];
                 const int sy_fp = row_source_y + col.y_offset;
                 const int sy = sy_fp >> kYPrecision;
@@ -522,11 +536,7 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                 const uint32_t packed = kCached ? blocks[col.block_x] : ReadFishAlpha(alpha, sw, sh, col, sy);
                 FishSample sample = SampleFish<kTurning>(colors, packed, sw, col, sy, fy);
                 if constexpr (kTurning) {
-                    const FishColumn mirrored = {col.y_offset,
-                                                 static_cast<uint16_t>(sw - col.block_x),
-                                                 static_cast<uint16_t>(sw - 1 - col.right),
-                                                 static_cast<uint16_t>(sw - 1 - col.left),
-                                                 static_cast<uint16_t>(256 - col.fraction)};
+                    const FishColumn& mirrored = columns[count + x];
                     const uint32_t opposite = kCached ? blocks[mirrored.block_x]
                                                       : ReadFishAlpha(alpha, sw, sh, mirrored, sy);
                     sample = FilterFishSamples(sample, SampleFish<true>(colors, opposite, sw, mirrored, sy, fy),
@@ -542,12 +552,28 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
             }
         }
     };
-    if (alpha_blocks && expanded_colors) {
-        if (reverse_mix != 0) draw.template operator()<true, true>(expanded_colors);
-        else draw.template operator()<true, false>(expanded_colors);
-    } else {
-        if (reverse_mix != 0) draw.template operator()<false, true>(rgb);
-        else draw.template operator()<false, false>(rgb);
+    // 掉头时每段并排存储两个面的列参数，维持原来的栈缓冲尺寸。
+    const int chunk_width = reverse_mix ? kMaxColumns / 2 : kMaxColumns;
+    for (int left = x0; left < x1; left += chunk_width) {
+        const int count = std::min(chunk_width, x1 - left);
+        for (int x = 0; x < count; ++x) {
+            const float local_x = left + x - center_x;
+            const float source_span = local_x * inv_scale_x;
+            columns[x] = make_column(local_x, source_cx + source_span);
+        }
+        if (reverse_mix) {
+            for (int x = 0; x < count; ++x) {
+                const float local_x = left + x - center_x;
+                columns[count + x] = make_column(local_x, source_cx - local_x * inv_scale_x);
+            }
+        }
+        if (alpha_blocks && expanded_colors) {
+            if (reverse_mix) draw.template operator()<true, true>(expanded_colors, left, count);
+            else draw.template operator()<true, false>(expanded_colors, left, count);
+        } else {
+            if (reverse_mix) draw.template operator()<false, true>(rgb, left, count);
+            else draw.template operator()<false, false>(rgb, left, count);
+        }
     }
 }
 

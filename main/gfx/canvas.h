@@ -10,6 +10,9 @@ constexpr uint16_t Rgb565(uint8_t r, uint8_t g, uint8_t b) {
 
 uint16_t HsvToRgb565(uint16_t h, uint8_t s, uint8_t v);
 
+// 快速正弦查表，角度单位为弧度。
+float FastSin(float rad);
+
 // 缓存展开的 RGB565 颜色和相邻 2×2 的 Alpha，纹理周围补一圈透明边。
 void BuildFishTextureCache(uint32_t* alpha_blocks, uint32_t* expanded_colors,
                            const uint16_t* rgb, const uint8_t* alpha, int width, int height);

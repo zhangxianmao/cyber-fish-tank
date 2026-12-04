@@ -1,4 +1,5 @@
 #include "realistic_tank.h"
+#include "tank_tuning.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,18 @@ constexpr const char* kTag = "RealTank3D";
 constexpr float kSharkSpriteHalfWidth = 56.0f;
 constexpr float kMinFishForwardSpeed = 2.4f;
 constexpr float kSpriteProjectionScale = 1.12f;
+
+/*
+ * 函数名称：QuantizeEffectTime
+ * 输入参数：elapsed_sec，模拟时间；update_hz，效果更新频率
+ * 返回参数：当前更新周期的起点时间（秒）
+ * 功能介绍：让同一个周期内的背景效果产生相同像素
+ * 使用说明：绘制前对每种效果计算一次
+ */
+float QuantizeEffectTime(float elapsed_sec, float update_hz)
+{
+    return std::floor(elapsed_sec * update_hz) / update_hz;
+}
 
 std::span<const assets::AssetId> EdibleFishSpecies(BiomeMode biome) {
     using assets::AssetId;
@@ -1414,10 +1427,14 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
     const uint16_t ray_col = (biome_ == BiomeMode::kFreshwaterPlanted)
                                  ? gfx::Rgb565(180, 245, 225)
                                  : gfx::Rgb565(145, 225, 255);
+    const float t_ray = QuantizeEffectTime(elapsed_sec_, tuning::kRayUpdateHz);
+    const float t_glint = QuantizeEffectTime(elapsed_sec_, tuning::kGlintUpdateHz);
+    const float t_caustic = QuantizeEffectTime(elapsed_sec_, tuning::kCausticUpdateHz);
     uint16_t* fb = canvas.data();
     for (int r = 0; r < 3; ++r) {
-        const float base_x = 64.0f + r * 96.0f + std::sinf(elapsed_sec_ * 0.42f + r * 2.1f) * 16.0f;
-        const float breath = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 0.75f + r * 1.7f);
+        const float base_x = std::round(64.0f + r * 96.0f +
+                                        std::sinf(t_ray * 0.42f + r * 2.1f) * 16.0f);
+        const float breath = 0.65f + 0.35f * std::sinf(t_ray * 0.75f + r * 1.7f);
         for (int y = 14; y < 142; y += 2) {
             const float prog = static_cast<float>(y - 14) / 128.0f;
             const int cx = static_cast<int>(base_x + prog * 24.0f);
@@ -1436,9 +1453,10 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
     }
 
     const uint16_t glint_col = gfx::Rgb565(180, 240, 255);
+    constexpr float kHalfPi = 1.5707963f;
     for (int x = 0; x < width_; x += 2) {
-        const float wv = std::sinf(x * 0.045f + elapsed_sec_ * 2.4f) +
-                         std::cosf(x * 0.09f - elapsed_sec_ * 1.7f);
+        const float wv = gfx::FastSin(x * 0.045f + t_glint * 2.4f) +
+                         gfx::FastSin(x * 0.09f - t_glint * 1.7f + kHalfPi);
         if (wv > 0.85f) {
             const int wy = 8 + static_cast<int>(wv * 4.0f);
             canvas.AddPixel(x, wy, glint_col, 70);
@@ -1450,8 +1468,8 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
     for (int c = 0; c < 8; ++c) {
         const int cy = 190 + (c * 5) % 34;
         const int cx = static_cast<int>(48.0f + c * 31.0f +
-                                        std::sinf(elapsed_sec_ * 1.15f + c * 1.3f) * 14.0f);
-        const float pulse = 0.5f + 0.5f * std::sinf(elapsed_sec_ * 2.1f + c * 1.9f);
+                                        std::sinf(t_caustic * 1.15f + c * 1.3f) * 14.0f);
+        const float pulse = 0.5f + 0.5f * std::sinf(t_caustic * 2.1f + c * 1.9f);
         const uint8_t ca = static_cast<uint8_t>(28.0f * pulse);
         if (ca > 4) {
             canvas.DrawHLine(cx - 8, cy, 16, ray_col, ca);

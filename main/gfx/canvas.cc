@@ -22,7 +22,15 @@ struct SinLut {
     }
 };
 
-inline float FastSin(float rad) {
+/*
+ * 函数名称：SampleSineTable
+ * 输入参数：rad，弧度角
+ * 返回参数：线性插值的正弦值
+ * 功能介绍：从 256 项周期表采样
+ * 使用说明：供画布热路径及水体效果共用
+ */
+inline float SampleSineTable(float rad)
+{
     static const SinLut kLut;
     constexpr float kScale = 256.0f / 6.2831853f;
     const float pos = rad * kScale;
@@ -145,6 +153,18 @@ inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
     const unsigned fraction = same_alpha ? fx : (right << 8) / sum;
     return {SampleFishColor(rgb_row, col, fraction), coverage};
 }
+}
+
+/*
+ * 函数名称：FastSin
+ * 输入参数：rad，弧度角
+ * 返回参数：线性插值的正弦值
+ * 功能介绍：对画布外的渲染路径公开正弦查表
+ * 使用说明：用于实时水体效果
+ */
+float FastSin(float rad)
+{
+    return SampleSineTable(rad);
 }
 
 void BuildFishTextureCache(uint32_t* alpha_blocks, uint32_t* expanded_colors,
@@ -470,7 +490,8 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                                      -255, sw * 256 - 1);
         const float toward_tail = 1.0f - std::clamp(sx * inv_tail_length, 0.0f, 1.0f);
         const float tail_flex = std::max(0.0f, (toward_tail - 0.30f) / 0.70f);
-        const float bend = FastSin(wave_phase - toward_tail * 4.2f) * wave_amp * tail_flex * tail_flex;
+        const float bend = SampleSineTable(wave_phase - toward_tail * 4.2f) *
+                           wave_amp * tail_flex * tail_flex;
         const float dy = local_x * screen_pitch + bend;
         const int texel = sx_fp >> 8;
         const int fx = sx_fp & 255;
@@ -563,7 +584,7 @@ void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int
     const bool has_pitch = (std::fabs(pitch_slope) > 0.005f);
 
     // 尾鳍水平呼吸微伸缩（模拟真鱼尾鳍向镜头内外左右划水的侧面透视感，幅度柔和 ~7%）
-    const float tail_swish = has_wave ? (0.5f - 0.5f * FastSin(wave_phase * 2.0f)) * 0.085f : 0.0f;
+    const float tail_swish = has_wave ? (0.5f - 0.5f * SampleSineTable(wave_phase * 2.0f)) * 0.085f : 0.0f;
 
     for (int ox = cx0; ox < cx1; ++ox) {
         // 归一化屏幕列 u_norm (0=左 .. 1=右)，转换到鱼身局部坐标 u_head (0=鱼头 .. 1=鱼尾)
@@ -584,11 +605,11 @@ void Canvas::BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int
         if (has_wave) {
             if (full_body_wave) {
                 const float env = 0.22f + 0.78f * u_tail;
-                dy_f += FastSin(wave_phase - u_tail * 3.1f) * wave_amp * env;
+                dy_f += SampleSineTable(wave_phase - u_tail * 3.1f) * wave_amp * env;
             } else {
                 // 细腻柔和的鱼尾 S 型波浪（从躯干中后部平滑起波，幅度细腻不僵硬）
                 const float env = u_tail * u_tail * u_tail;
-                dy_f += FastSin(wave_phase - u_tail * 4.8f) * wave_amp * env;
+                dy_f += SampleSineTable(wave_phase - u_tail * 4.8f) * wave_amp * env;
             }
         }
         if (has_pitch) {
@@ -662,7 +683,7 @@ void Canvas::BlitPlantSway(const uint16_t* rgb, const uint8_t* alpha, int sw, in
     for (int sy = y0; sy < y1; ++sy) {
         // 底部固定 (frac=0)，顶部以柔和单弧曲线随水流亚像素平滑摆动 (frac=1)
         const float frac = 1.0f - static_cast<float>(sy) * inv_sh;
-        const float shift_f = FastSin(sway_phase - frac * 0.95f) * sway_amp * (frac * frac);
+        const float shift_f = SampleSineTable(sway_phase - frac * 0.95f) * sway_amp * (frac * frac);
         const int ix = static_cast<int>(std::floorf(shift_f));
         const uint32_t w_prev = static_cast<uint32_t>((shift_f - static_cast<float>(ix)) * 256.0f);
         const uint32_t w_cur = 256U - w_prev;
@@ -725,7 +746,7 @@ void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
     if (!rgb || sw <= 0 || sh <= 0 || intensity == 0 || scale <= 0.1f) return;
 
     // 水母伞盖自然呼吸舒张（收缩推进时略窄高、舒展漂浮时略宽扁）
-    const float pulse = FastSin(wave_phase);
+    const float pulse = SampleSineTable(wave_phase);
     const float sx_scale = scale * (1.0f - pulse * 0.075f);
     const float sy_scale = scale * (1.0f + pulse * 0.045f);
 
@@ -747,7 +768,7 @@ void Canvas::BlitAdditiveWave(const uint16_t* rgb, int sw, int sh,
         float shift_f = 0.0f;
         if (frac > 0.28f) {
             const float tf = (frac - 0.28f) / 0.72f;
-            shift_f = FastSin(wave_phase - tf * 2.4f) * wave_amp * (tf * tf);
+            shift_f = SampleSineTable(wave_phase - tf * 2.4f) * wave_amp * (tf * tf);
         }
 
         const int ix = static_cast<int>(std::floorf(shift_f));

@@ -41,6 +41,7 @@ public:
     bool IsSharkActive() const { return shark_.state != SharkState::kHidden; }
     bool IsWhalePairActive() const { return whale_pair_.active; }
     const char* CurrentBiomeName() const;
+    uint32_t RenderWorkerStackFreeBytes() const;
 
 private:
     enum class SharkState : uint8_t {

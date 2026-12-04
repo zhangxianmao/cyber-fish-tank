@@ -4,12 +4,13 @@
 #include <esp_err.h>
 #include <esp_async_memcpy.h>
 #include <driver/i2c_master.h>
+#include <esp_attr.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
-#include <esp_lcd_touch.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 
 namespace bsp {
 
@@ -47,11 +48,14 @@ public:
 
     // 预取下一帧底图；返回 false 时由 Render 执行同步拷贝。
     bool StartBackgroundCopy(uint16_t* dst, const uint16_t* src);
-    // CPU0 绘制前等待本帧底图和仍在读取画布的提交操作。
-    void FinishBackgroundCopy(bool started);
+    // CPU0 绘制前等待本帧底图和仍在读取画布的提交操作；返回底图是否已就绪。
+    bool FinishBackgroundCopy(bool started);
 
     // 取出并清零 CPU1 已处理帧的统计。
     FlushStats TakeFlushStats();
+
+    // 查询后台刷屏与触摸任务的最小剩余栈空间（字节），用于运行期健康监测。
+    void GetTaskStackWatermarks(uint32_t& flush_free_bytes, uint32_t& touch_free_bytes) const;
 
     // 读取当前触摸状态（返回后台中断任务缓存的最新状态，不阻塞 I2C）
     TouchPoint ReadTouch();
@@ -79,17 +83,18 @@ private:
                                            void* user_ctx);
     static void FlushWorkerTask(void* arg);
     static void TouchWorkerTask(void* arg);
-    static void IRAM_ATTR OnTouchInterrupt(esp_lcd_touch_handle_t tp);
-    static bool OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
-    static bool OnSubmitCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
+    static void IRAM_ATTR OnTouchInterrupt(void* arg);
+    static bool IRAM_ATTR OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
+    static bool IRAM_ATTR OnSubmitCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
     void InitFrameCopy();
+    bool ReadTouchHardware(TouchPoint& out, bool& i2c_ok);
 
     static constexpr int kStripLines = 15;  // 240 / 15 = 16 条细粒度脏区条带
 
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
+    i2c_master_dev_handle_t touch_i2c_dev_ = nullptr;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
-    esp_lcd_touch_handle_t touch_ = nullptr;
 
     SemaphoreHandle_t dma_done_sem_ = nullptr;
     uint16_t* dma_strip_buf_[2] = {nullptr, nullptr};
@@ -106,6 +111,8 @@ private:
     bool submit_copy_pending_ = false;
     SemaphoreHandle_t tx_idle_sem_ = nullptr;
     SemaphoreHandle_t tx_ready_sem_ = nullptr;
+    TaskHandle_t flush_task_ = nullptr;
+    TaskHandle_t touch_task_ = nullptr;
     portMUX_TYPE flush_stats_lock_ = portMUX_INITIALIZER_UNLOCKED;
     FlushStats flush_stats_ = {};
     SemaphoreHandle_t touch_int_sem_ = nullptr;

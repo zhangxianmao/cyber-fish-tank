@@ -6,6 +6,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_task_wdt.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -99,6 +100,13 @@ void TankApp::RunLoop()
     static_assert(kPeriodTicks > 0);
     TickType_t remainder = 0;
 
+    // 注册主渲染循环到 Task Watchdog（10 s 超时自动复位恢复，防止任何异常死锁导致画面永久定格）。
+    const esp_err_t wdt_err = esp_task_wdt_add(nullptr);
+    if (wdt_err != ESP_OK && wdt_err != ESP_ERR_INVALID_ARG)
+    {
+        ESP_LOGW(kTag, "esp_task_wdt_add failed: %s", esp_err_to_name(wdt_err));
+    }
+
     while (true)
     {
         const int64_t now_us = esp_timer_get_time();
@@ -110,10 +118,10 @@ void TankApp::RunLoop()
         }
 
         HandleButtons(dt_sec);
-        const bool background_ready = board.StartBackgroundCopy(canvas_.data(), tank_.BackgroundPixels());
+        const bool bg_started = board.StartBackgroundCopy(canvas_.data(), tank_.BackgroundPixels());
         Update(dt_sec);
         const int64_t after_update_us = esp_timer_get_time();
-        board.FinishBackgroundCopy(background_ready);
+        const bool background_ready = board.FinishBackgroundCopy(bg_started);
         const int64_t draw_start_us = esp_timer_get_time();
         Render(background_ready);
         const int64_t after_render_us = esp_timer_get_time();
@@ -124,6 +132,7 @@ void TankApp::RunLoop()
         int64_t submit_wait_us = 0;
         board.SubmitFrameAsync(canvas_.data(), canvas_.width(), canvas_.height(), &submit_wait_us);
         submit_wait_accum_us += submit_wait_us;
+        esp_task_wdt_reset();
 
         ++frame_count;
         shark_frame_count += tank_.IsSharkActive();
@@ -139,11 +148,14 @@ void TankApp::RunLoop()
                 ? 100.0f * static_cast<float>(flush.dirty_px) /
                       (flush.frames * static_cast<float>(BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT))
                 : 0.0f;
+            uint32_t flush_stk = 0;
+            uint32_t touch_stk = 0;
+            board.GetTaskStackWatermarks(flush_stk, touch_stk);
             ESP_LOGI(kTag,
                      "FPS %.1f | CPU0 upd=%.2f draw=%.2f wait=%.2f bg_wait=%.2f ms "
                      "| CPU1 total=%.2f diff=%.2f pack=%.2f dma_wait=%.2f ms frames=%u "
                      "| dirty=%.1f%% | Biome:%s Fish:%d/50 Benthic:%d Shark:%s (%u/%u frames) "
-                     "Replenish:%s | internal_free=%u B",
+                     "Replenish:%s | internal_free=%u B | stk(r1/fl/tc)=%u/%u/%u B",
                      fps, update_accum_us * cpu0_ms, draw_accum_us * cpu0_ms,
                      submit_wait_accum_us * cpu0_ms, background_wait_accum_us * cpu0_ms,
                      flush.total_us * cpu1_ms,
@@ -153,7 +165,10 @@ void TankApp::RunLoop()
                      tank_.IsSharkActive() ? "HUNT" : "idle",
                      static_cast<unsigned>(shark_frame_count), static_cast<unsigned>(frame_count),
                      tank_.IsReplenishing() ? "ON" : "off",
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(tank_.RenderWorkerStackFreeBytes()),
+                     static_cast<unsigned>(flush_stk),
+                     static_cast<unsigned>(touch_stk));
             frame_count = 0;
             shark_frame_count = 0;
             update_accum_us = 0;

@@ -8,7 +8,6 @@
 #include <driver/spi_master.h>
 #include <esp_heap_caps.h>
 #include <esp_lcd_ili9341.h>
-#include <esp_lcd_touch_ft5x06.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/task.h>
@@ -222,7 +221,7 @@ esp_err_t Board::InitSpiDisplay() {
     force_full_refresh_ = true;
     dma_buf_idx_ = 0;
     if (async_tx_buf_ && prev_tx_buf_ && tx_idle_sem_ && tx_ready_sem_ &&
-        xTaskCreatePinnedToCore(FlushWorkerTask, "lcd_flush", 4096, this, 5, nullptr, 1) == pdPASS)
+        xTaskCreatePinnedToCore(FlushWorkerTask, "lcd_flush", 4096, this, 5, &flush_task_, 1) == pdPASS)
     {
         async_flush_ready_ = true;
         xSemaphoreGive(tx_idle_sem_);
@@ -279,7 +278,7 @@ void Board::InitFrameCopy()
  * 功能介绍：通知 CPU0 底图可供绘制
  * 使用说明：GDMA 中断上下文调用
  */
-bool Board::OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg)
+bool IRAM_ATTR Board::OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg)
 {
     BaseType_t wake = pdFALSE;
     xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(arg), &wake);
@@ -293,7 +292,7 @@ bool Board::OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, v
  * 功能介绍：通知 CPU1 发送数据已就绪，同时释放 CPU0 画布读租用
  * 使用说明：GDMA 中断上下文调用，驱动已同步目标缓存
  */
-bool Board::OnSubmitCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg)
+bool IRAM_ATTR Board::OnSubmitCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg)
 {
     auto* self = static_cast<Board*>(arg);
     BaseType_t wake = pdFALSE;
@@ -318,21 +317,28 @@ bool Board::StartBackgroundCopy(uint16_t* dst, const uint16_t* src)
 /*
  * 函数名称：Board::FinishBackgroundCopy
  * 输入参数：started，本帧底图是否交给 GDMA
- * 返回参数：无
- * 功能介绍：等待底图写入和上一帧的画布读取都结束
+ * 返回参数：底图是否已就绪（false 时调用方回退 CPU 同步拷贝）
+ * 功能介绍：等待底图写入和上一帧的画布读取都结束，带超时保护防死锁
  * 使用说明：模拟更新后、开始绘制前调用，回退 CPU 拷贝时也须调用
  */
-void Board::FinishBackgroundCopy(bool started)
+bool Board::FinishBackgroundCopy(bool started)
 {
-    if (started)
+    constexpr TickType_t kCopyTimeoutTicks = pdMS_TO_TICKS(500);
+    bool bg_ready = started;
+    if (started && xSemaphoreTake(background_copy_done_, kCopyTimeoutTicks) != pdTRUE)
     {
-        xSemaphoreTake(background_copy_done_, portMAX_DELAY);
+        ESP_LOGE(kTag, "GDMA background copy timeout (500 ms), falling back to CPU copy");
+        bg_ready = false;
     }
     if (submit_copy_pending_)
     {
-        xSemaphoreTake(submit_copy_done_, portMAX_DELAY);
+        if (xSemaphoreTake(submit_copy_done_, kCopyTimeoutTicks) != pdTRUE)
+        {
+            ESP_LOGE(kTag, "GDMA submit copy timeout (500 ms)");
+        }
         submit_copy_pending_ = false;
     }
+    return bg_ready;
 }
 
 /*
@@ -448,7 +454,13 @@ void Board::FlushWorkerTask(void* arg)
 
                     const int64_t dma_wait_start_us = esp_timer_get_time();
                     frame_stats.pack_us += dma_wait_start_us - pack_start_us;
-                    xSemaphoreTake(self->dma_done_sem_, portMAX_DELAY);
+                    if (xSemaphoreTake(self->dma_done_sem_, pdMS_TO_TICKS(500)) != pdTRUE)
+                    {
+                        ESP_LOGE(kTag, "LCD SPI DMA wait timeout (500 ms), resetting strip sync");
+                        self->force_full_refresh_ = true;
+                        xSemaphoreGive(self->dma_done_sem_);
+                        break;
+                    }
                     frame_stats.dma_wait_us += esp_timer_get_time() - dma_wait_start_us;
                     const esp_err_t err = esp_lcd_panel_draw_bitmap(
                         self->panel_, min_x, y, min_x + dirty_w, y + lines,
@@ -508,7 +520,11 @@ esp_err_t Board::SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int hei
         return ESP_ERR_INVALID_ARG;
     }
     const int64_t wait_start_us = wait_us ? esp_timer_get_time() : 0;
-    xSemaphoreTake(tx_idle_sem_, portMAX_DELAY);
+    if (xSemaphoreTake(tx_idle_sem_, pdMS_TO_TICKS(500)) != pdTRUE)
+    {
+        ESP_LOGW(kTag, "SubmitFrameAsync tx_idle_sem timeout (500 ms), dropping frame");
+        return ESP_ERR_TIMEOUT;
+    }
     if (wait_us)
     {
         *wait_us = esp_timer_get_time() - wait_start_us;
@@ -540,14 +556,42 @@ FlushStats Board::TakeFlushStats()
     return stats;
 }
 
+void Board::GetTaskStackWatermarks(uint32_t& flush_free_bytes, uint32_t& touch_free_bytes) const
+{
+    flush_free_bytes = flush_task_ ? static_cast<uint32_t>(uxTaskGetStackHighWaterMark(flush_task_)) : 0;
+    touch_free_bytes = touch_task_ ? static_cast<uint32_t>(uxTaskGetStackHighWaterMark(touch_task_)) : 0;
+}
+
 esp_err_t Board::InitTouch() {
-    if (i2c_master_probe(i2c_bus_, ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS, 30) != ESP_OK) {
-        ESP_LOGW(kTag, "Touch FT6336/DFT6336G not found at 0x%02X",
-                 ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS);
+    constexpr uint8_t kFt6336Addr = 0x38;
+    if (i2c_master_probe(i2c_bus_, kFt6336Addr, 30) != ESP_OK) {
+        ESP_LOGW(kTag, "Touch FT6336/DFT6336G not found at 0x%02X", kFt6336Addr);
         return ESP_ERR_NOT_FOUND;
     }
 
-    // 安装共享 GPIO ISR 服务（若其他驱动已安装则返回 ESP_ERR_INVALID_STATE，直接忽略）。
+    i2c_device_config_t dev_cfg = {};
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.device_address = kFt6336Addr;
+    dev_cfg.scl_speed_hz = BOARD_I2C_FREQ_HZ;
+    esp_err_t err = i2c_master_bus_add_device(i2c_bus_, &dev_cfg, &touch_i2c_dev_);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "Failed to add FT6336 I2C device: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    // 写入灵敏度阈值（严格 30 ms 超时），避免默认阈值偏钝。
+    const uint8_t init_regs[][2] = {
+        {0x80, 28},  // THGROUP
+        {0x81, 40},  // THPEAK
+        {0x82, 16},  // THCAL
+        {0x86, 1},   // CTRL (active)
+        {0x88, 12},  // PERIODACTIVE
+    };
+    for (const auto& kv : init_regs) {
+        i2c_master_transmit(touch_i2c_dev_, kv, 2, 30);
+    }
+
+    // 安装共享 GPIO ISR 服务（若已安装则忽略 ESP_ERR_INVALID_STATE）。
     const esp_err_t isr_err = gpio_install_isr_service(0);
     if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(kTag, "gpio_install_isr_service failed: %s", esp_err_to_name(isr_err));
@@ -556,89 +600,114 @@ esp_err_t Board::InitTouch() {
     touch_int_sem_ = xSemaphoreCreateBinary();
     touch_tap_queue_ = xQueueCreate(8, sizeof(TouchPoint));
 
-    esp_lcd_panel_io_handle_t touch_io = nullptr;
-    esp_lcd_panel_io_i2c_config_t touch_io_cfg = {};
-    touch_io_cfg.dev_addr = ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS;
-    touch_io_cfg.control_phase_bytes = 1;
-    touch_io_cfg.dc_bit_offset = 0;
-    touch_io_cfg.lcd_cmd_bits = 8;
-    touch_io_cfg.lcd_param_bits = 0;
-    touch_io_cfg.flags.disable_control_phase = 1;
-    touch_io_cfg.scl_speed_hz = BOARD_I2C_FREQ_HZ;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus_, &touch_io_cfg, &touch_io));
+    gpio_config_t int_cfg = {};
+    int_cfg.pin_bit_mask = (1ULL << BOARD_TOUCH_INT_PIN);
+    int_cfg.mode = GPIO_MODE_INPUT;
+    int_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    int_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    int_cfg.intr_type = GPIO_INTR_NEGEDGE;
+    gpio_config(&int_cfg);
+    gpio_isr_handler_add(BOARD_TOUCH_INT_PIN, OnTouchInterrupt, this);
 
-    esp_lcd_touch_config_t touch_cfg = {};
-    touch_cfg.x_max = BOARD_LCD_HEIGHT;  // 物理 240
-    touch_cfg.y_max = BOARD_LCD_WIDTH;   // 物理 320
-    touch_cfg.rst_gpio_num = BOARD_TOUCH_RST_PIN;
-    touch_cfg.int_gpio_num = BOARD_TOUCH_INT_PIN;
-    touch_cfg.levels.reset = 0;
-    touch_cfg.levels.interrupt = 0;
-    touch_cfg.flags.swap_xy = BOARD_LCD_SWAP_XY;
-    touch_cfg.flags.mirror_x = BOARD_LCD_MIRROR_X;
-    touch_cfg.flags.mirror_y = BOARD_LCD_MIRROR_Y;
-    touch_cfg.interrupt_callback = OnTouchInterrupt;
+    // 独立触摸任务放 CPU1：栈扩至 4096 B 防日志/I2C 溢出；优先级 3 低于刷屏(5)与分带渲染(4)，
+    // 手指高频触碰绝不抢占渲染与 SPI DMA 管线。
+    xTaskCreatePinnedToCore(TouchWorkerTask, "touch_irq", 4096, this, 3, &touch_task_, 1);
 
-    esp_err_t err = esp_lcd_touch_new_i2c_ft5x06(touch_io, &touch_cfg, &touch_);
-    if (err == ESP_OK) {
-        // 确保 INT 引脚具有上拉，避免悬空干扰。
-        gpio_set_pull_mode(BOARD_TOUCH_INT_PIN, GPIO_PULLUP_ONLY);
-
-        // esp_lcd_touch_ft5x06 默认把 THGROUP 写到 70，对小屏 FT6336 偏钝；调低到 28 提升轻点灵敏度。
-        const uint8_t th_group = 28;
-        const uint8_t th_peak = 40;
-        esp_lcd_panel_io_tx_param(touch_io, 0x80, &th_group, 1);
-        esp_lcd_panel_io_tx_param(touch_io, 0x81, &th_peak, 1);
-
-        // 启动独立高响应触摸任务（放 CPU1，不阻塞 CPU0 渲染，确保快速轻点零漏点）。
-        xTaskCreatePinnedToCore(TouchWorkerTask, "touch_irq", 2560, this, 6, nullptr, 1);
-
-        ESP_LOGI(kTag, "DFT6336G/FT6336 touch initialized at 0x%02X (GPIO%d IRQ + queue)",
-                 ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS, static_cast<int>(BOARD_TOUCH_INT_PIN));
-    }
-    return err;
+    ESP_LOGI(kTag, "DFT6336G/FT6336 touch initialized at 0x%02X (GPIO%d IRQ + 25ms I2C timeout)",
+             kFt6336Addr, static_cast<int>(BOARD_TOUCH_INT_PIN));
+    return ESP_OK;
 }
 
-void IRAM_ATTR Board::OnTouchInterrupt(esp_lcd_touch_handle_t /*tp*/) {
-    auto& self = Board::GetInstance();
-    if (!self.touch_int_sem_) return;
+void IRAM_ATTR Board::OnTouchInterrupt(void* arg) {
+    auto* self = static_cast<Board*>(arg);
+    if (!self || !self->touch_int_sem_) return;
     BaseType_t hp_task_woken = pdFALSE;
-    xSemaphoreGiveFromISR(self.touch_int_sem_, &hp_task_woken);
-    if (hp_task_woken == pdTRUE) {
-        portYIELD_FROM_ISR();
+    xSemaphoreGiveFromISR(self->touch_int_sem_, &hp_task_woken);
+    portYIELD_FROM_ISR(hp_task_woken);
+}
+
+bool Board::ReadTouchHardware(TouchPoint& out, bool& i2c_ok) {
+    out = {};
+    i2c_ok = false;
+    if (!touch_i2c_dev_) return false;
+
+    // 一次读取寄存器 0x02..0x06（TD_STATUS + 首点 XH/XL/YH/YL），严格 25 ms 超时绝不死等。
+    const uint8_t reg = 0x02;
+    uint8_t buf[5] = {};
+    const esp_err_t err = i2c_master_transmit_receive(touch_i2c_dev_, &reg, 1, buf, sizeof(buf), 25);
+    if (err != ESP_OK) {
+        return false;
     }
+    i2c_ok = true;
+
+    const uint8_t points = buf[0] & 0x0FU;
+    if (points == 0 || points > 5) {
+        return true;
+    }
+
+    uint16_t rx = static_cast<uint16_t>(((buf[1] & 0x0FU) << 8) | buf[2]);
+    uint16_t ry = static_cast<uint16_t>(((buf[3] & 0x0FU) << 8) | buf[4]);
+    if constexpr (BOARD_LCD_MIRROR_X) {
+        rx = (rx <= BOARD_LCD_HEIGHT) ? static_cast<uint16_t>(BOARD_LCD_HEIGHT - rx) : 0;
+    }
+    if constexpr (BOARD_LCD_MIRROR_Y) {
+        ry = (ry <= BOARD_LCD_WIDTH) ? static_cast<uint16_t>(BOARD_LCD_WIDTH - ry) : 0;
+    }
+    if constexpr (BOARD_LCD_SWAP_XY) {
+        std::swap(rx, ry);
+    }
+    if (rx >= BOARD_LCD_WIDTH) rx = BOARD_LCD_WIDTH - 1;
+    if (ry >= BOARD_LCD_HEIGHT) ry = BOARD_LCD_HEIGHT - 1;
+
+    out.pressed = true;
+    out.x = rx;
+    out.y = ry;
+    return true;
 }
 
 void Board::TouchWorkerTask(void* arg) {
     auto* self = static_cast<Board*>(arg);
     bool was_pressed = false;
     int64_t last_tap_us = 0;
+    int64_t last_poll_us = 0;
+    int consecutive_i2c_errors = 0;
 
     while (true) {
-        // 未按下时等待 INT 下降沿中断唤醒（25 ms 兜底防漏），按住时 12 ms 跟踪抬手边沿。
-        const TickType_t wait_ticks = pdMS_TO_TICKS(was_pressed ? 12 : 25);
+        // 未按下时等待 INT 下降沿中断唤醒（30 ms 兜底），按住时 14 ms 跟踪抬手边沿。
+        const TickType_t wait_ticks = pdMS_TO_TICKS(was_pressed ? 14 : 30);
         xSemaphoreTake(self->touch_int_sem_, wait_ticks);
 
-        TouchPoint pt{};
-        if (self->touch_ && esp_lcd_touch_read_data(self->touch_) == ESP_OK) {
-            esp_lcd_touch_point_data_t data[1] = {};
-            uint8_t count = 0;
-            if (esp_lcd_touch_get_data(self->touch_, data, &count, 1) == ESP_OK && count > 0) {
-                pt.pressed = true;
-                pt.x = data[0].x;
-                pt.y = data[0].y;
-            }
+        // 节流保护：手指快速滑动或电容抖动触发高频 INT 时，保持 >= 8 ms 最小 I2C 间隔。
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_poll_us < 8000) {
+            vTaskDelay(pdMS_TO_TICKS(8));
         }
+        last_poll_us = esp_timer_get_time();
+
+        TouchPoint pt{};
+        bool i2c_ok = false;
+        self->ReadTouchHardware(pt, i2c_ok);
+        if (!i2c_ok) {
+            ++consecutive_i2c_errors;
+            if (consecutive_i2c_errors == 5) {
+                ESP_LOGW(kTag, "FT6336 I2C errors x5, resetting I2C0 bus");
+                i2c_master_bus_reset(self->i2c_bus_);
+                consecutive_i2c_errors = 0;
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            continue;
+        }
+        consecutive_i2c_errors = 0;
 
         portENTER_CRITICAL(&self->touch_state_lock_);
         self->latest_touch_ = pt;
         portEXIT_CRITICAL(&self->touch_state_lock_);
 
         if (pt.pressed && !was_pressed) {
-            const int64_t now_us = esp_timer_get_time();
+            const int64_t tap_us = esp_timer_get_time();
             // 50 ms 去抖，防止单次电容抖动误触发两次，同时支持快速连点。
-            if (now_us - last_tap_us >= 50000) {
-                last_tap_us = now_us;
+            if (tap_us - last_tap_us >= 50000) {
+                last_tap_us = tap_us;
                 if (self->touch_tap_queue_) {
                     if (xQueueSend(self->touch_tap_queue_, &pt, 0) != pdTRUE) {
                         TouchPoint dropped{};

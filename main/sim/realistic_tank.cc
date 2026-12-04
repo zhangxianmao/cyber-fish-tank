@@ -304,9 +304,9 @@ bool RealisticTank::Init(int width, int height) {
     worker_start_sem_ = xSemaphoreCreateBinary();
     worker_done_sem_ = xSemaphoreCreateBinary();
     if (worker_start_sem_ && worker_done_sem_) {
-        // BlitFish 栈上分配 FishColumn[320] (~3.84 KB)，工作线程栈需 >= 6 KB；
-        // 优先级 4 低于 CPU1 刷屏任务 (5)，在 SPI DMA 等待间隙无缝接管上半屏渲染。
-        constexpr uint32_t kRenderWorkerStackBytes = 6144;
+        // BlitFish 调用链约占用 ~4.7 KB 栈空间，工作线程栈设 8 KB 留足 3 KB+ 给中断嵌套余量；
+        // 优先级 4 低于 CPU1 刷屏任务 (5)、高于触摸任务 (3)，在 SPI DMA 等待间隙无缝接管上半屏渲染。
+        constexpr uint32_t kRenderWorkerStackBytes = 8192;
         constexpr UBaseType_t kRenderWorkerPriority = 4;
         if (xTaskCreatePinnedToCore(RenderWorkerTask, "tank_render1",
                                     kRenderWorkerStackBytes, this,
@@ -330,6 +330,10 @@ bool RealisticTank::Init(int width, int height) {
 
 const char* RealisticTank::CurrentBiomeName() const {
     return biome_ == BiomeMode::kMarineReef ? "MarineCoralReef3D" : "FreshwaterPlanted3D";
+}
+
+uint32_t RealisticTank::RenderWorkerStackFreeBytes() const {
+    return render_worker_task_ ? static_cast<uint32_t>(uxTaskGetStackHighWaterMark(render_worker_task_)) : 0;
 }
 
 void RealisticTank::NextBiome() {
@@ -1451,7 +1455,7 @@ void RealisticTank::OnTouch(int x, int y) {
             b.action_timer = RandF(3.0f, 5.5f);
         }
     }
-    ESP_LOGI(kTag, "Fed pellets at (%d,%d)", x, y);
+    ESP_LOGD(kTag, "Fed pellets at (%d,%d)", x, y);
 }
 
 /*
@@ -2316,7 +2320,9 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
     if (render_worker_task_ && worker_start_sem_ && worker_done_sem_) {
         xSemaphoreGive(worker_start_sem_);
         RenderBand(job, job.split_y, height_);
-        xSemaphoreTake(worker_done_sem_, portMAX_DELAY);
+        if (xSemaphoreTake(worker_done_sem_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            ESP_LOGE(kTag, "Dual-core render worker timeout (1000 ms)");
+        }
     } else {
         RenderBand(job, 0, height_);
     }

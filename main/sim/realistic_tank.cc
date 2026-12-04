@@ -918,13 +918,26 @@ void RealisticTank::UpdateBenthic(float dt_sec) {
             continue;
         }
 
-        // 螃蟹若感知到大白鲨低空掠过，机警横向快跑躲开（鲨鱼不吃螃蟹）
-        if (b.kind == BenthicKind::kCrab && shark_.state != SharkState::kHidden && shark_.wy < -15.0f) {
+        // 螃蟹若感知到大白鲨贴底掠过或其地面阴影覆盖过来，机警横向快跑躲开（鲨鱼不吃螃蟹）
+        if (b.kind == BenthicKind::kCrab && shark_.state != SharkState::kHidden) {
             const float dx = b.wx - shark_.wx;
             const float dz = b.wz - shark_.wz;
-            if (dx * dx + dz * dz < 110.0f * 110.0f) {
+            bool threatened = (shark_.wy < -12.0f && dx * dx + dz * dz < 120.0f * 120.0f);
+            if (!threatened) {
+                const auto crab_p = Project3D(b.wx, -80.0f, b.wz);
+                const int crab_sy = SandFloorScreenY(b.wz);
+                const auto shark_p = Project3D(shark_.wx, shark_.wy, shark_.wz);
+                const int shark_sy = SandFloorScreenY(shark_.wz);
+                const float alt = std::clamp((shark_.wy + 72.0f) / 145.0f, 0.0f, 1.0f);
+                const float srx = std::max(10.0f, 44.0f * shark_.sprite_scale * (1.0f + alt * 0.25f)) + 20.0f;
+                const float sry = std::max(4.0f, 9.0f * shark_.sprite_scale * (1.0f + alt * 0.20f)) + 12.0f;
+                const float nx = (static_cast<float>(crab_p.sx - shark_p.sx)) / srx;
+                const float ny = (static_cast<float>(crab_sy - shark_sy)) / sry;
+                threatened = (nx * nx + ny * ny) < 1.0f;
+            }
+            if (threatened) {
                 b.resting = false;
-                b.tx = b.wx + (dx >= 0.0f ? 90.0f : -90.0f);
+                b.tx = b.wx + (dx >= 0.0f ? 95.0f : -95.0f);
                 b.action_timer = 1.6f;
             }
         }
@@ -1261,7 +1274,8 @@ void RealisticTank::StartSharkRaid()
     shark_.facing_right = (esp_random() & 1U) == 0;
     shark_.turn_side = shark_.facing_right ? 1.0f : -1.0f;
     shark_.wave_phase = RandF(0.0f, 6.2831853f);
-    shark_.route_y = RandF(-16.0f, 44.0f);
+    // 15% 概率走贴底巡游路线，让螃蟹躲避行为可被清晰观察到。
+    shark_.route_y = ((esp_random() % 100) < 15) ? RandF(-40.0f, -25.0f) : RandF(-16.0f, 44.0f);
     shark_.wy = shark_.route_y;
     shark_.route_z = entry_roll < 30 ? RandF(206.0f, 235.0f)
         : (entry_roll >= 80 ? RandF(385.0f, 430.0f) : RandF(260.0f, 340.0f));
@@ -1468,6 +1482,7 @@ void RealisticTank::UpdateShark(float dt_sec)
                 if (RandF(0.0f, 1.0f) < tuning::kSharkBaseSuccess + s.hunger * 0.3f)
                 {
                     prey->being_eaten = true;
+                    prey->wz = std::max(prey->wz, s.wz + 0.5f);
                     s.jaw_open = 1.0f;
                     SetSharkState(SharkState::kBiting, std::sqrt(swept_sq));
                 }
@@ -1488,7 +1503,9 @@ void RealisticTank::UpdateShark(float dt_sec)
                 const float pull = std::min(1.0f, dt_sec * 24.0f);
                 prey->wx += (mouth.x - prey->wx) * pull;
                 prey->wy += (mouth.y - prey->wy) * pull;
-                prey->wz += (mouth.z - prey->wz) * pull;
+                prey->wz += ((mouth.z + 0.5f) - prey->wz) * pull;
+                // 保持猎物深度严格略大于鲨鱼，防止 Z 排序把猎物画在鲨鱼脸上。
+                prey->wz = std::max(prey->wz, s.wz + 0.5f);
                 prey->base_scale = std::max(0.30f, prey->base_scale * (1.0f - dt_sec * 4.8f));
             }
             else
@@ -2182,10 +2199,13 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
         const float sc = shark_.sprite_scale;
         const int sy = SandFloorScreenY(shark_.wz);
         const float alt = std::clamp((shark_.wy + 72.0f) / 145.0f, 0.0f, 1.0f);
-        const int rx = std::max(10, static_cast<int>(44.0f * sc));
-        const int ry = std::max(4, static_cast<int>(9.0f * sc));
-        const uint8_t alpha = static_cast<uint8_t>((1.0f - alt * 0.55f) * 95.0f);
-        canvas.DrawSoftEllipseShadow(sp.sx, sy, rx, ry, floor_shadow_color_, alpha);
+        const int rx = std::max(10, static_cast<int>(44.0f * sc * (1.0f + alt * 0.25f)));
+        const int ry = std::max(4, static_cast<int>(9.0f * sc * (1.0f + alt * 0.20f)));
+        int shadow_a = static_cast<int>((1.0f - alt * 0.55f) * 95.0f);
+        if (ray_intensity_at(sp.subpixel_x, sp.subpixel_y) > 0.25f) {
+            shadow_a = std::min(255, (shadow_a * 12) / 10);
+        }
+        canvas.DrawSoftEllipseShadow(sp.sx, sy, rx, ry, floor_shadow_color_, static_cast<uint8_t>(shadow_a));
     }
 
     // 巨型鲸鲨母子在白沙滩上投射出极具压迫感与温柔感的巨大深海投影

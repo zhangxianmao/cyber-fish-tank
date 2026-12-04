@@ -2,6 +2,7 @@
 #include "assets/asset_store.h"
 #include "board_config.h"
 #include "bsp/board.h"
+#include "sim/tank_tuning.h"
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -94,6 +95,11 @@ void TankApp::RunLoop()
     int64_t submit_wait_accum_us = 0;
     uint32_t frame_count = 0;
     uint32_t shark_frame_count = 0;
+    TickType_t last_wake = xTaskGetTickCount();
+    constexpr TickType_t kPeriodTicks = configTICK_RATE_HZ / sim::tuning::kTargetFps;
+    constexpr TickType_t kRemainder = configTICK_RATE_HZ % sim::tuning::kTargetFps;
+    static_assert(kPeriodTicks > 0);
+    TickType_t remainder = 0;
 
     while (true)
     {
@@ -150,6 +156,20 @@ void TankApp::RunLoop()
             draw_accum_us = 0;
             submit_wait_accum_us = 0;
             fps_window_start_us = window_end_us;
+        }
+
+        // 1000 Hz 下交替使用 33/34 tick，长期维持 30 FPS 的节拍。
+        remainder += kRemainder;
+        TickType_t period = kPeriodTicks;
+        if (remainder >= sim::tuning::kTargetFps)
+        {
+            remainder -= sim::tuning::kTargetFps;
+            ++period;
+        }
+        if (xTaskDelayUntil(&last_wake, period) == pdFALSE)
+        {
+            // 超时后从实际等待点重新计时，避免连续追赶错过的节拍。
+            last_wake = xTaskGetTickCount();
         }
     }
 }

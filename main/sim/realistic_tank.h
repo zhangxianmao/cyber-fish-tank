@@ -3,6 +3,7 @@
 #include "assets/asset_store.h"
 #include "gfx/canvas.h"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace sim {
@@ -215,6 +216,7 @@ private:
     void RebuildSceneBackdrop();
     void ClearFishTextureCache();
     void CacheFishTextures();
+    size_t CacheFishTexture(assets::AssetId id, uint32_t memory_caps);
     void PopulateInitialEcosystem();
     bool SpawnEdibleFish(assets::AssetId id, FishSpawn spawn);
     bool SpawnAmbientCreature(assets::AssetId id, bool from_edge);

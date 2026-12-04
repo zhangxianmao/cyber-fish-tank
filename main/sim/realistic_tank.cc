@@ -414,30 +414,61 @@ void RealisticTank::ClearFishTextureCache() {
     }
 }
 
-void RealisticTank::CacheFishTextures() {
+/*
+ * 函数名称：RealisticTank::CacheFishTexture
+ * 输入参数：id，纹理 ID；memory_caps，缓存内存能力
+ * 返回参数：成功分配的字节数，未缓存时为 0
+ * 功能介绍：为带透明度的像素构建采样缓存
+ * 使用说明：初始化或切缸时调用，调用前该 ID 尚未缓存
+ */
+size_t RealisticTank::CacheFishTexture(assets::AssetId id, uint32_t memory_caps)
+{
+    const auto* asset = assets::AssetStore::GetInstance().Get(id);
+    if (!asset || !asset->alpha || asset->width == 0 || asset->height == 0)
+    {
+        return 0;
+    }
+    const size_t block_count = static_cast<size_t>(asset->width + 1) * (asset->height + 1);
+    const size_t color_count = static_cast<size_t>(asset->width) * asset->height;
+    const size_t texture_bytes = (block_count + color_count) * sizeof(uint32_t);
+    auto* blocks = static_cast<uint32_t*>(heap_caps_malloc(texture_bytes, memory_caps | MALLOC_CAP_8BIT));
+    if (!blocks)
+    {
+        return 0;
+    }
+    uint32_t* colors = blocks + block_count;
+    gfx::BuildFishTextureCache(blocks, colors, asset->rgb565, asset->alpha, asset->width, asset->height);
+    fish_textures_[static_cast<size_t>(id)] = {blocks, colors};
+    return texture_bytes;
+}
+
+/*
+ * 函数名称：RealisticTank::CacheFishTextures
+ * 输入参数：无
+ * 返回参数：无
+ * 功能介绍：刷新本缸鱼纹理及海水缸鲨鱼纹理缓存
+ * 使用说明：初始化或切缸后、渲染前调用
+ */
+void RealisticTank::CacheFishTextures()
+{
     ClearFishTextureCache();
     const auto species = EdibleFishSpecies(biome_);
-    const auto& store = assets::AssetStore::GetInstance();
     unsigned cached_count = 0;
     size_t cached_bytes = 0;
-    for (const auto id : species) {
-        const auto* asset = store.Get(id);
-        if (!asset || !asset->alpha || asset->width == 0 || asset->height == 0) continue;
-
-        const size_t block_count = static_cast<size_t>(asset->width + 1) * (asset->height + 1);
-        const size_t color_count = static_cast<size_t>(asset->width) * asset->height;
-        const size_t texture_bytes = (block_count + color_count) * sizeof(uint32_t);
-        auto* blocks = static_cast<uint32_t*>(heap_caps_malloc(texture_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        if (!blocks) continue;
-
-        uint32_t* colors = blocks + block_count;
-        gfx::BuildFishTextureCache(blocks, colors, asset->rgb565, asset->alpha, asset->width, asset->height);
-        fish_textures_[static_cast<size_t>(id)] = {blocks, colors};
-        cached_bytes += texture_bytes;
-        ++cached_count;
+    for (const auto id : species)
+    {
+        const size_t bytes = CacheFishTexture(id, MALLOC_CAP_INTERNAL);
+        cached_count += bytes != 0;
+        cached_bytes += bytes;
     }
     ESP_LOGI(kTag, "Fish texture cache: %u/%u species in SRAM (%u B)", cached_count,
              static_cast<unsigned>(species.size()), static_cast<unsigned>(cached_bytes));
+    if (biome_ == BiomeMode::kMarineReef)
+    {
+        size_t shark_bytes = CacheFishTexture(assets::AssetId::kSharkCruise, MALLOC_CAP_SPIRAM);
+        shark_bytes += CacheFishTexture(assets::AssetId::kSharkBite, MALLOC_CAP_SPIRAM);
+        ESP_LOGI(kTag, "Shark texture cache in PSRAM: %u B", static_cast<unsigned>(shark_bytes));
+    }
 }
 
 void RealisticTank::PopulateInitialEcosystem() {
@@ -1627,14 +1658,20 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                                     f.pitch_slope);
             }
         } else if (it.kind == RenderKind::kShark) {
-            const auto* sa = store.Get(shark_.state == SharkState::kBiting ? assets::AssetId::kSharkBite
-                                                                         : assets::AssetId::kSharkCruise);
+            const bool biting = shark_.state == SharkState::kBiting;
+            const auto id = biting ? assets::AssetId::kSharkBite : assets::AssetId::kSharkCruise;
+            const auto* sa = store.Get(id);
             if (sa && sa->rgb565 && sa->alpha) {
                 const auto proj = Project3D(shark_.wx, shark_.wy, shark_.wz);
                 const float sc = shark_.sprite_scale;
-                canvas.BlitSwimWave(sa->rgb565, sa->alpha, sa->width, sa->height,
-                                    proj.sx, proj.sy, !shark_.facing_right, shark_.wave_phase,
-                                    3.2f * sc, sc, sc, water_haze_color_, proj.haze, 0.0f);
+                const float side = shark_.facing_right ? 1.0f : -1.0f;
+                // 当前两帧为 112×40 与 112×44，咬合帧的躯干中心比巡游帧高约 2 个源像素。
+                const float center_y = proj.subpixel_y + (biting ? 2.0f * sc : 0.0f);
+                const auto& texture = fish_textures_[static_cast<size_t>(id)];
+                canvas.BlitFish(sa->rgb565, sa->alpha, sa->width, sa->height,
+                                proj.subpixel_x, center_y, side, shark_.wave_phase, 0.8f * sc,
+                                sc, sc, water_haze_color_, proj.haze, 0.0f,
+                                texture.alpha_blocks, texture.expanded_colors, 0.12f);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {
             const auto* wa = store.Get(assets::AssetId::kWhaleShark);

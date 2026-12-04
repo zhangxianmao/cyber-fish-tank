@@ -227,9 +227,14 @@ RealisticTank::Projected RealisticTank::Project3D(float wx, float wy, float wz) 
     p.sx = static_cast<int>(p.subpixel_x);
     p.sy = static_cast<int>(p.subpixel_y);
     p.scale = persp * kSpriteProjectionScale;  // z=175 -> 1.66x, z=300 -> 0.97x, z=480 -> 0.61x
-    const float depth_t = std::clamp((z - 210.0f) / (kFarZ - 210.0f), 0.0f, 1.0f);
-    p.haze = static_cast<uint8_t>(depth_t * 112.0f);
+    p.haze = DepthHaze(z);
     return p;
+}
+
+uint8_t RealisticTank::DepthHaze(float wz) const {
+    constexpr float kHazeStartZ = 245.0f;
+    const float t = std::clamp((wz - kHazeStartZ) / (kFarZ - kHazeStartZ), 0.0f, 1.0f);
+    return static_cast<uint8_t>(t * 68.0f);
 }
 
 int RealisticTank::SandFloorScreenY(float wz) const {
@@ -2000,10 +2005,14 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
     const float ray_r5 = static_cast<float>((ray_col >> 11) & 0x1F) * (1.0f / 255.0f);
     const float ray_g6 = static_cast<float>((ray_col >> 5) & 0x3F) * (1.0f / 255.0f);
     const float ray_b5 = static_cast<float>(ray_col & 0x1F) * (1.0f / 255.0f);
+    float ray_base_x[3];
+    float ray_breath[3];
     for (int r = 0; r < 3; ++r) {
         const float base_x = std::round(64.0f + r * 96.0f +
                                         std::sinf(t_ray * 0.42f + r * 2.1f) * 16.0f);
         const float breath = 0.65f + 0.35f * std::sinf(t_ray * 0.75f + r * 1.7f);
+        ray_base_x[r] = base_x;
+        ray_breath[r] = breath;
         for (int y = 14; y < 142; ++y) {
             const float prog = static_cast<float>(y - 14) * (1.0f / 128.0f);
             const float base_alpha = 11.0f * breath * (1.0f - prog);
@@ -2066,6 +2075,22 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
         }
     }
 
+    // 计算屏幕点受 3 道体积光束的照射强度（0..1），用于实体增亮和地面阴影增强。
+    const auto ray_intensity_at = [&](float sx, float sy) {
+        const float prog = std::clamp((sy - 14.0f) * (1.0f / 128.0f), 0.0f, 1.0f);
+        const float hw = 10.0f + prog * 18.0f + 10.0f;
+        const float vert = 1.0f - prog * 0.45f;
+        float best = 0.0f;
+        for (int r = 0; r < 3; ++r) {
+            const float cx = ray_base_x[r] + prog * 24.0f;
+            const float dist = std::fabs(sx - cx);
+            if (dist < hw) {
+                best = std::max(best, ray_breath[r] * (1.0f - dist / hw) * vert);
+            }
+        }
+        return std::min(1.0f, best);
+    };
+
     // 3. 在 3D 白沙滩上实时投射鱼群、鲨鱼与底栖生物的柔和阴影（强化立体空间感）
     for (int i = 0; i < kMaxSwimmers; ++i) {
         const auto& f = swimmers_[i];
@@ -2078,8 +2103,11 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
         const int sy = SandFloorScreenY(f.wz);
         const int rx = std::max(4, static_cast<int>(13.0f * proj.scale * f.yaw_squash * (1.0f + alt * 0.4f)));
         const int ry = std::max(2, static_cast<int>(3.5f * proj.scale));
-        const uint8_t alpha = static_cast<uint8_t>((1.0f - alt) * 72.0f);
-        canvas.DrawSoftEllipseShadow(proj.sx, sy, rx, ry, floor_shadow_color_, alpha);
+        int shadow_a = static_cast<int>((1.0f - alt) * 72.0f);
+        if (ray_intensity_at(proj.subpixel_x, proj.subpixel_y) > 0.25f) {
+            shadow_a = std::min(255, (shadow_a * 12) / 10);
+        }
+        canvas.DrawSoftEllipseShadow(proj.sx, sy, rx, ry, floor_shadow_color_, static_cast<uint8_t>(shadow_a));
     }
 
     if (shark_.state != SharkState::kHidden) {
@@ -2176,8 +2204,8 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 const int sry = std::max(2, static_cast<int>(3.5f * b_scale));
                 canvas.DrawSoftEllipseShadow(proj.sx, sy + 2, srx, sry, floor_shadow_color_, 120);
 
-                // 绘制在沙床上，轻微水体雾化
-                const uint8_t haze = static_cast<uint8_t>(std::min(90, proj.haze + 20));
+                // 绘制在沙床上，与全场景共用统一深度雾化曲线
+                const uint8_t haze = DepthHaze(b.wz);
                 const int center_y = sy - static_cast<int>(a->height * b_scale * 0.36f);
                 canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,
                                     proj.sx, center_y, flip, 0.0f, 0.0f,
@@ -2197,10 +2225,14 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
             } else if (a->alpha && f.is_edible_fish) {
                 const float side = f.turn_side;
                 const float tail_amp = a->width * 0.03f * f.tail_drive * sc;
-                // 近处保留鱼身颜色，雾化随深度逐渐增加。
-                constexpr float kFishHazeStartZ = 245.0f;
-                const float haze_depth = std::clamp((f.wz - kFishHazeStartZ) / (kFarZ - kFishHazeStartZ), 0.0f, 1.0f);
-                const auto fish_haze = static_cast<uint8_t>(haze_depth * 68.0f);
+                const uint8_t fish_haze = DepthHaze(f.wz);
+                const float top_t = std::clamp((f.wy + 56.0f) * (1.0f / 134.0f), 0.0f, 1.0f);
+                const float ray_t = ray_intensity_at(proj.subpixel_x, proj.subpixel_y);
+                const auto light = static_cast<uint8_t>(std::clamp(128.0f + top_t * 40.0f + ray_t * 25.0f,
+                                                                   96.0f, 220.0f));
+                const float depth_t = std::clamp((f.wz - kNearZ) * (1.0f / (kFarZ - kNearZ)), 0.0f, 1.0f);
+                const auto red_gain = static_cast<uint8_t>(std::clamp(128.0f * (1.0f - depth_t * 0.35f),
+                                                                      72.0f, 128.0f));
                 const size_t asset_idx = static_cast<size_t>(f.asset_id);
                 const auto* hires = f.use_hires ? store.GetHiRes(f.asset_id) : nullptr;
                 const auto* src = (hires && hires->rgb565 && hires->alpha) ? hires : a;
@@ -2218,13 +2250,13 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                                 water_haze_color_, fish_haze, f.pitch_slope * side,
                                 texture.alpha_blocks, texture.expanded_colors,
                                 GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive,
-                                f.fin_phase, f.fin_amp);
+                                f.fin_phase, f.fin_amp, light, red_gain);
             } else if (a->alpha) {
                 const float glide_mod = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 1.45f + it.index * 2.1f);
                 const float wave_amp = (f.panic_timer > 0.0f ? 2.6f : (1.55f * glide_mod)) * sc;
                 canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,
                                     proj.sx, proj.sy, !f.facing_right, f.wave_phase, wave_amp,
-                                    sc * f.yaw_squash, sc, water_haze_color_, proj.haze,
+                                    sc * f.yaw_squash, sc, water_haze_color_, DepthHaze(f.wz),
                                     f.pitch_slope);
             }
         } else if (it.kind == RenderKind::kShark) {
@@ -2241,10 +2273,18 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                 float tail_amp = 0.8f;
                 if (shark_.state == SharkState::kShaking) tail_amp *= 2.5f;
                 if (shark_.state == SharkState::kSated) tail_amp *= 0.65f;
+                const float top_t = std::clamp((shark_.wy + 56.0f) * (1.0f / 134.0f), 0.0f, 1.0f);
+                const float ray_t = ray_intensity_at(proj.subpixel_x, center_y);
+                const auto light = static_cast<uint8_t>(std::clamp(128.0f + top_t * 40.0f + ray_t * 25.0f,
+                                                                   96.0f, 220.0f));
+                const float depth_t = std::clamp((shark_.wz - kNearZ) * (1.0f / (kFarZ - kNearZ)), 0.0f, 1.0f);
+                const auto red_gain = static_cast<uint8_t>(std::clamp(128.0f * (1.0f - depth_t * 0.35f),
+                                                                      72.0f, 128.0f));
                 canvas.BlitFish(sa->rgb565, sa->alpha, sa->width, sa->height,
                                 proj.subpixel_x, center_y, side, shark_.wave_phase, tail_amp * sc,
-                                sc, sc, water_haze_color_, proj.haze, shark_.pitch * side,
-                                texture.alpha_blocks, texture.expanded_colors, 0.12f);
+                                sc, sc, water_haze_color_, DepthHaze(shark_.wz), shark_.pitch * side,
+                                texture.alpha_blocks, texture.expanded_colors, 0.12f,
+                                0.0f, 0.0f, light, red_gain);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {
             const auto* wa = store.Get(assets::AssetId::kWhaleShark);

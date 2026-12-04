@@ -101,7 +101,8 @@ public:
                   float wave_phase, float wave_amp, float scale_x, float scale_y,
                   uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
                   const uint32_t* alpha_blocks = nullptr, const uint32_t* expanded_colors = nullptr,
-                  float tail_swish_amp = 0.14f, float fin_phase = 0.0f, float fin_amp = 0.0f);
+                  float tail_swish_amp = 0.14f, float fin_phase = 0.0f, float fin_amp = 0.0f,
+                  uint8_t light = 128, uint8_t red_gain = 128);
 
     // 写实鱼类真 3D 透视 + 脊椎 S 型摆尾渲染（full_body_wave=true 时用于鲸鲨全身优雅波浪游动）
     void BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,

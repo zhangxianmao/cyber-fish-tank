@@ -466,7 +466,8 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                       float wave_phase, float wave_amp, float scale_x, float scale_y,
                       uint16_t haze_color, uint8_t haze_amount, float screen_pitch,
                       const uint32_t* alpha_blocks, const uint32_t* expanded_colors,
-                      float tail_swish_amp, float fin_phase, float fin_amp)
+                      float tail_swish_amp, float fin_phase, float fin_amp,
+                      uint8_t light, uint8_t red_gain)
 {
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
 
@@ -523,9 +524,15 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
     const uint32_t haze_weight = (haze_amount + 4) >> 3;
     const uint32_t tint = detail::ExpandRgb565(haze_color) * haze_weight;
     const uint32_t fish_weight = 32 - haze_weight;
-    // 每条鱼只选择一次缓存和掉头路径，避免在内循环判断。
-    const auto draw = [&]<bool kCached, bool kTurning>(const auto* colors, int draw_x, int count,
-                                                               int first_row, int end_row) {
+    const bool lit = (light != 128) || (red_gain != 128);
+    const uint32_t gb_mul = (fish_weight * light + 64U) >> 7;
+    const uint32_t r_mul = (fish_weight * light * red_gain + 8192U) >> 14;
+    const uint32_t tint_r = ((haze_color >> 11) & 0x1FU) * haze_weight;
+    const uint32_t tint_g = ((haze_color >> 5) & 0x3FU) * haze_weight;
+    const uint32_t tint_b = (haze_color & 0x1FU) * haze_weight;
+    // 每条鱼只选择一次缓存、掉头与水下光照路径，避免在内循环增加分支。
+    const auto draw = [&]<bool kCached, bool kTurning, bool kLit>(const auto* colors, int draw_x, int count,
+                                                                   int first_row, int end_row) {
         int row_source_y = static_cast<int>(source_cy * kYUnit + (first_row - center_y) * inv_scale_y);
         for (int y = first_row; y < end_row; ++y, row_source_y += y_step) {
             uint16_t* dst = pixels_ + y * width_ + draw_x;
@@ -547,7 +554,18 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                                                reverse_mix);
                 }
                 if (sample.alpha < 4) continue;
-                const uint32_t color = ((sample.color * fish_weight + tint) >> 5) & detail::kRgb565BlendMask;
+                uint32_t color;
+                if constexpr (kLit) {
+                    uint32_t cr = (((sample.color >> 11) & 0x1FU) * r_mul + tint_r) >> 5;
+                    uint32_t cg = (((sample.color >> 21) & 0x3FU) * gb_mul + tint_g) >> 5;
+                    uint32_t cb = ((sample.color & 0x1FU) * gb_mul + tint_b) >> 5;
+                    if (cr > 0x1FU) cr = 0x1FU;
+                    if (cg > 0x3FU) cg = 0x3FU;
+                    if (cb > 0x1FU) cb = 0x1FU;
+                    color = (cg << 21) | (cr << 11) | cb;
+                } else {
+                    color = ((sample.color * fish_weight + tint) >> 5) & detail::kRgb565BlendMask;
+                }
                 const uint32_t mixed = sample.alpha >= 252
                                            ? color
                                            : detail::BlendExpandedRgb565(detail::ExpandRgb565(dst[x]), color,
@@ -580,13 +598,23 @@ void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
             }
             if (alpha_blocks && expanded_colors)
             {
-                if (reverse_mix) draw.template operator()<true, true>(expanded_colors, left, count, first_row, end_row);
-                else draw.template operator()<true, false>(expanded_colors, left, count, first_row, end_row);
+                if (lit) {
+                    if (reverse_mix) draw.template operator()<true, true, true>(expanded_colors, left, count, first_row, end_row);
+                    else draw.template operator()<true, false, true>(expanded_colors, left, count, first_row, end_row);
+                } else {
+                    if (reverse_mix) draw.template operator()<true, true, false>(expanded_colors, left, count, first_row, end_row);
+                    else draw.template operator()<true, false, false>(expanded_colors, left, count, first_row, end_row);
+                }
             }
             else
             {
-                if (reverse_mix) draw.template operator()<false, true>(rgb, left, count, first_row, end_row);
-                else draw.template operator()<false, false>(rgb, left, count, first_row, end_row);
+                if (lit) {
+                    if (reverse_mix) draw.template operator()<false, true, true>(rgb, left, count, first_row, end_row);
+                    else draw.template operator()<false, false, true>(rgb, left, count, first_row, end_row);
+                } else {
+                    if (reverse_mix) draw.template operator()<false, true, false>(rgb, left, count, first_row, end_row);
+                    else draw.template operator()<false, false, false>(rgb, left, count, first_row, end_row);
+                }
             }
         };
         if (fin_motion != 0.0f && fin_row < y1)

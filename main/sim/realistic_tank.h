@@ -257,6 +257,7 @@ private:
 
     // 真 3D 透视投影与沙滩高度映射
     Projected Project3D(float wx, float wy, float wz) const;
+    uint8_t DepthHaze(float wz) const;
     int SandFloorScreenY(float wz) const;
 
     void RebuildSceneBackdrop();

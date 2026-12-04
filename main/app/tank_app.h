@@ -19,7 +19,6 @@ private:
     gfx::Canvas canvas_;
     sim::RealisticTank tank_;
 
-    bool prev_touch_pressed_ = false;
     bool prev_boot_pressed_ = false;
     float boot_hold_sec_ = 0.0f;
     bool boot_long_handled_ = false;

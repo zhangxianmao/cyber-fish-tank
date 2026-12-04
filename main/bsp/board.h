@@ -8,6 +8,7 @@
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_touch.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 
 namespace bsp {
@@ -52,8 +53,11 @@ public:
     // 取出并清零 CPU1 已处理帧的统计。
     FlushStats TakeFlushStats();
 
-    // 读取当前触摸状态（无触摸芯片时安全返回 pressed=false）
+    // 读取当前触摸状态（返回后台中断任务缓存的最新状态，不阻塞 I2C）
     TouchPoint ReadTouch();
+
+    // 从中断捕获队列取出一次点击事件（按下边沿锁存，防止渲染间隙漏点）
+    bool PopTouchTap(TouchPoint& out);
 
     // 读取 BOOT 物理按键状态（低电平按下 -> true）
     bool IsBootButtonPressed() const;
@@ -74,6 +78,8 @@ private:
                                            esp_lcd_panel_io_event_data_t* edata,
                                            void* user_ctx);
     static void FlushWorkerTask(void* arg);
+    static void TouchWorkerTask(void* arg);
+    static void IRAM_ATTR OnTouchInterrupt(esp_lcd_touch_handle_t tp);
     static bool OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
     static bool OnSubmitCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
     void InitFrameCopy();
@@ -102,6 +108,10 @@ private:
     SemaphoreHandle_t tx_ready_sem_ = nullptr;
     portMUX_TYPE flush_stats_lock_ = portMUX_INITIALIZER_UNLOCKED;
     FlushStats flush_stats_ = {};
+    SemaphoreHandle_t touch_int_sem_ = nullptr;
+    QueueHandle_t touch_tap_queue_ = nullptr;
+    portMUX_TYPE touch_state_lock_ = portMUX_INITIALIZER_UNLOCKED;
+    TouchPoint latest_touch_ = {};
     bool initialized_ = false;
 };
 

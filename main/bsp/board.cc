@@ -547,6 +547,15 @@ esp_err_t Board::InitTouch() {
         return ESP_ERR_NOT_FOUND;
     }
 
+    // 安装共享 GPIO ISR 服务（若其他驱动已安装则返回 ESP_ERR_INVALID_STATE，直接忽略）。
+    const esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "gpio_install_isr_service failed: %s", esp_err_to_name(isr_err));
+    }
+
+    touch_int_sem_ = xSemaphoreCreateBinary();
+    touch_tap_queue_ = xQueueCreate(8, sizeof(TouchPoint));
+
     esp_lcd_panel_io_handle_t touch_io = nullptr;
     esp_lcd_panel_io_i2c_config_t touch_io_cfg = {};
     touch_io_cfg.dev_addr = ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS;
@@ -568,13 +577,79 @@ esp_err_t Board::InitTouch() {
     touch_cfg.flags.swap_xy = BOARD_LCD_SWAP_XY;
     touch_cfg.flags.mirror_x = BOARD_LCD_MIRROR_X;
     touch_cfg.flags.mirror_y = BOARD_LCD_MIRROR_Y;
+    touch_cfg.interrupt_callback = OnTouchInterrupt;
 
     esp_err_t err = esp_lcd_touch_new_i2c_ft5x06(touch_io, &touch_cfg, &touch_);
     if (err == ESP_OK) {
-        ESP_LOGI(kTag, "DFT6336G/FT6336 touch initialized at 0x%02X",
-                 ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS);
+        // 确保 INT 引脚具有上拉，避免悬空干扰。
+        gpio_set_pull_mode(BOARD_TOUCH_INT_PIN, GPIO_PULLUP_ONLY);
+
+        // esp_lcd_touch_ft5x06 默认把 THGROUP 写到 70，对小屏 FT6336 偏钝；调低到 28 提升轻点灵敏度。
+        const uint8_t th_group = 28;
+        const uint8_t th_peak = 40;
+        esp_lcd_panel_io_tx_param(touch_io, 0x80, &th_group, 1);
+        esp_lcd_panel_io_tx_param(touch_io, 0x81, &th_peak, 1);
+
+        // 启动独立高响应触摸任务（放 CPU1，不阻塞 CPU0 渲染，确保快速轻点零漏点）。
+        xTaskCreatePinnedToCore(TouchWorkerTask, "touch_irq", 2560, this, 6, nullptr, 1);
+
+        ESP_LOGI(kTag, "DFT6336G/FT6336 touch initialized at 0x%02X (GPIO%d IRQ + queue)",
+                 ESP_LCD_TOUCH_IO_I2C_FT5x06_ADDRESS, static_cast<int>(BOARD_TOUCH_INT_PIN));
     }
     return err;
+}
+
+void IRAM_ATTR Board::OnTouchInterrupt(esp_lcd_touch_handle_t /*tp*/) {
+    auto& self = Board::GetInstance();
+    if (!self.touch_int_sem_) return;
+    BaseType_t hp_task_woken = pdFALSE;
+    xSemaphoreGiveFromISR(self.touch_int_sem_, &hp_task_woken);
+    if (hp_task_woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+void Board::TouchWorkerTask(void* arg) {
+    auto* self = static_cast<Board*>(arg);
+    bool was_pressed = false;
+    int64_t last_tap_us = 0;
+
+    while (true) {
+        // 未按下时等待 INT 下降沿中断唤醒（25 ms 兜底防漏），按住时 12 ms 跟踪抬手边沿。
+        const TickType_t wait_ticks = pdMS_TO_TICKS(was_pressed ? 12 : 25);
+        xSemaphoreTake(self->touch_int_sem_, wait_ticks);
+
+        TouchPoint pt{};
+        if (self->touch_ && esp_lcd_touch_read_data(self->touch_) == ESP_OK) {
+            esp_lcd_touch_point_data_t data[1] = {};
+            uint8_t count = 0;
+            if (esp_lcd_touch_get_data(self->touch_, data, &count, 1) == ESP_OK && count > 0) {
+                pt.pressed = true;
+                pt.x = data[0].x;
+                pt.y = data[0].y;
+            }
+        }
+
+        portENTER_CRITICAL(&self->touch_state_lock_);
+        self->latest_touch_ = pt;
+        portEXIT_CRITICAL(&self->touch_state_lock_);
+
+        if (pt.pressed && !was_pressed) {
+            const int64_t now_us = esp_timer_get_time();
+            // 50 ms 去抖，防止单次电容抖动误触发两次，同时支持快速连点。
+            if (now_us - last_tap_us >= 50000) {
+                last_tap_us = now_us;
+                if (self->touch_tap_queue_) {
+                    if (xQueueSend(self->touch_tap_queue_, &pt, 0) != pdTRUE) {
+                        TouchPoint dropped{};
+                        xQueueReceive(self->touch_tap_queue_, &dropped, 0);
+                        xQueueSend(self->touch_tap_queue_, &pt, 0);
+                    }
+                }
+            }
+        }
+        was_pressed = pt.pressed;
+    }
 }
 
 esp_err_t Board::InitBootButton() {
@@ -620,21 +695,17 @@ esp_err_t Board::FlushFrame(const uint16_t* rgb565_buf, int width, int height) {
 }
 
 TouchPoint Board::ReadTouch() {
-    TouchPoint pt{};
-    if (!touch_) {
-        return pt;
-    }
-    if (esp_lcd_touch_read_data(touch_) != ESP_OK) {
-        return pt;
-    }
-    esp_lcd_touch_point_data_t data[1] = {};
-    uint8_t count = 0;
-    if (esp_lcd_touch_get_data(touch_, data, &count, 1) == ESP_OK && count > 0) {
-        pt.pressed = true;
-        pt.x = data[0].x;
-        pt.y = data[0].y;
-    }
+    portENTER_CRITICAL(&touch_state_lock_);
+    const TouchPoint pt = latest_touch_;
+    portEXIT_CRITICAL(&touch_state_lock_);
     return pt;
+}
+
+bool Board::PopTouchTap(TouchPoint& out) {
+    if (!touch_tap_queue_) {
+        return false;
+    }
+    return xQueueReceive(touch_tap_queue_, &out, 0) == pdTRUE;
 }
 
 bool Board::IsBootButtonPressed() const {

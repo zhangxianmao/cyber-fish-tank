@@ -63,11 +63,10 @@ void TankApp::HandleButtons(float dt_sec) {
 }
 
 void TankApp::Update(float dt_sec) {
-    const auto touch = bsp::Board::GetInstance().ReadTouch();
-    if (touch.pressed && !prev_touch_pressed_) {
-        tank_.OnTouch(static_cast<int>(touch.x), static_cast<int>(touch.y));
+    bsp::TouchPoint tap{};
+    while (bsp::Board::GetInstance().PopTouchTap(tap)) {
+        tank_.OnTouch(static_cast<int>(tap.x), static_cast<int>(tap.y));
     }
-    prev_touch_pressed_ = touch.pressed;
 
     tank_.Update(dt_sec);
 }

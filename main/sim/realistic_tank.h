@@ -109,6 +109,8 @@ private:
         float bob_phase = 0.0f;
         bool gliding = false;
         bool use_hires = false;
+        bool seeking_food = false;
+        float food_aim_pitch = 0.0f;
         float turn_side = 1.0f;
         float turn_origin = 1.0f;
         float turn_timer = 0.0f;

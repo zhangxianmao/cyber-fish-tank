@@ -805,8 +805,18 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
     const float target_width = 0.45f + 0.55f * cos_yaw;
     if (f.turn_timer > 0.0f) f.yaw_squash = 0.35f + 0.65f * std::fabs(f.turn_side);
     else f.yaw_squash += (target_width - f.yaw_squash) * pose_blend;
-    const float pitch = std::clamp(-f.vy * 0.30f / std::max(22.0f, horizontal_speed), -0.19f, 0.19f);
-    f.pitch_slope += (pitch - f.pitch_slope) * pose_blend;
+
+    float target_pitch = 0.0f;
+    float pitch_blend = pose_blend;
+    if (f.seeking_food && f.turn_timer <= 0.0f) {
+        // 抢食时融合速度仰角与鱼头指向鱼食的角度，放宽至约 ±32° 并加快抬头响应。
+        const float vel_pitch = std::clamp(-f.vy * 0.72f / std::max(18.0f, horizontal_speed), -0.62f, 0.62f);
+        target_pitch = std::clamp(f.food_aim_pitch * 0.65f + vel_pitch * 0.35f, -0.62f, 0.62f);
+        pitch_blend = std::min(1.0f, dt_sec * 10.0f);
+    } else {
+        target_pitch = std::clamp(-f.vy * 0.55f / std::max(20.0f, horizontal_speed), -0.32f, 0.32f);
+    }
+    f.pitch_slope += (target_pitch - f.pitch_slope) * pitch_blend;
 }
 
 void RealisticTank::PopulateInitialBenthic() {
@@ -1875,6 +1885,7 @@ void RealisticTank::Update(float dt_sec) {
         f.turn_cooldown -= dt_sec;
         // 惊吓逃离阶段：高速滑行逃出一段距离，前 0.9s 保持强爆发冲刺，随后平缓减速过渡回巡航
         if (f.panic_timer > 0.0f) {
+            f.seeking_food = false;
             f.panic_timer -= dt_sec;
             f.vx *= f.panic_timer > 0.75f ? panic_drag_fast : panic_drag_slow;
             f.vy *= panic_drag_y;
@@ -1944,8 +1955,10 @@ void RealisticTank::Update(float dt_sec) {
                 const auto traits = GetSpeciesTraits(f.asset_id);
                 // 若场上有活跃鱼食且未受鲨鱼惊吓，搜索附近最合适的鱼食颗粒聚集抢食。
                 int food_idx = -1;
+                f.seeking_food = false;
+                f.food_aim_pitch = 0.0f;
                 if (has_food && f.shark_alert < 0.55f) {
-                    float best_score = 210.0f * 210.0f;
+                    float best_score = 220.0f * 220.0f;
                     const float mouth_x = f.wx + direction * 10.0f;
                     for (int p_idx = 0; p_idx < kMaxFoodPellets; ++p_idx) {
                         const auto& p = food_[p_idx];
@@ -1974,17 +1987,22 @@ void RealisticTank::Update(float dt_sec) {
                         dx = target_food.wx - f.wx;
                         dy = target_food.wy - f.wy;
                         dz = target_food.wz - f.wz;
+                        if (dx * direction > -10.0f) {
+                            f.seeking_food = true;
+                            const float horiz_to_food = std::max(16.0f, std::fabs(dx));
+                            f.food_aim_pitch = std::clamp(-dy / horiz_to_food, -0.62f, 0.62f);
+                        }
                         if (f.cur_speed_mult < 1.25f) {
-                            f.cur_speed_mult = 1.32f;
+                            f.cur_speed_mult = 1.35f;
                             f.mood_timer = std::max(f.mood_timer, 1.5f);
                         }
-                        if (may_turn && dx * direction < -22.0f) {
+                        if (may_turn && dx * direction < -18.0f) {
                             turn_requested = true;
                         }
                     }
                 }
                 const float requested_speed = f.cruise_speed * f.cur_speed_mult *
-                                              (1.0f + f.shark_alert * 0.18f + (food_idx >= 0 ? 0.25f : 0.0f));
+                                              (1.0f + f.shark_alert * 0.18f + (food_idx >= 0 ? 0.28f : 0.0f));
                 if (f.is_edible_fish) UpdateFishPropulsion(f, requested_speed, dt_sec);
                 const float eff_speed = f.is_edible_fish ? f.propulsion_speed : requested_speed;
                 const bool behind = !shark_present || (f.wx - shark_.wx) * shark_.turn_side < 0.0f;
@@ -1994,9 +2012,14 @@ void RealisticTank::Update(float dt_sec) {
                     : 0.0f;
                 const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
                 float des_vx = dx * inv_d * eff_speed;
-                float des_vy = dy * inv_d * (eff_speed * (food_idx >= 0 ? 0.78f : 0.50f)) +
-                               gfx::FastSin(elapsed_sec_ * f.bob_freq + f.bob_phase) * 3.5f;
+                float des_vy = dy * inv_d * (eff_speed * (food_idx >= 0 ? 0.88f : 0.50f)) +
+                               gfx::FastSin(elapsed_sec_ * f.bob_freq + f.bob_phase) * (food_idx >= 0 ? 1.0f : 3.5f);
                 float des_vz = dz * inv_d * (eff_speed * (food_idx >= 0 ? 0.95f : 0.85f));
+                if (food_idx >= 0 && f.is_edible_fish) {
+                    // 避免垂直直上直下像电梯：保持足够的斜线前进分量，让鱼斜着扑向食物。
+                    const float min_diag_x = std::max(eff_speed * 0.58f, std::fabs(des_vy) * 1.15f);
+                    des_vx = direction * std::max(min_diag_x, des_vx * direction);
+                }
 
                 // 8 格分桶 Boids：全品种平滑分离，群游品种按半径 70/90 对齐与聚合，独游品种仅分离。
                 constexpr float kMaxNeighborR = 90.0f;
@@ -2474,10 +2497,12 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
                                               : 1.0f;
                 const auto& texture = (src == hires) ? fish_hires_textures_[asset_idx]
                                                      : fish_textures_[asset_idx];
+                // 大仰角/俯冲时用 cos(pitch) 补偿水平宽度，防止剪切导致鱼身拉长变形。
+                const float cos_pitch = 1.0f / std::sqrt(1.0f + f.pitch_slope * f.pitch_slope);
                 canvas.BlitFish(src->rgb565, src->alpha, src->width, src->height,
                                 proj.subpixel_x, proj.subpixel_y, side,
-                                f.wave_phase, tail_amp, sc * mip_scale_x * f.yaw_squash, sc * mip_scale_y,
-                                water_haze_color_, fish_haze, f.pitch_slope * side,
+                                f.wave_phase, tail_amp, sc * mip_scale_x * f.yaw_squash * cos_pitch,
+                                sc * mip_scale_y, water_haze_color_, fish_haze, f.pitch_slope * side,
                                 texture.alpha_blocks, texture.expanded_colors,
                                 GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive,
                                 f.fin_phase, f.fin_amp, light, red_gain);

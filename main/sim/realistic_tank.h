@@ -226,9 +226,10 @@ private:
         bool active = false;
         float x = 0.0f;
         float y = 0.0f;
+        float start_y = 224.0f;
         float vy = 25.0f;
         float phase = 0.0f;
-        int radius = 2;
+        float base_radius = 1.5f;
         bool ambient = false;
     };
 
@@ -249,6 +250,15 @@ private:
         int y = 0;
         float radius = 0.0f;
     };
+
+    struct BubbleSprite {
+        int size = 0;
+        uint16_t rgb[9 * 9] = {};
+        uint8_t alpha[9 * 9] = {};
+    };
+
+    void BuildBubbleSprites();
+    void RenderSmallElements(gfx::Canvas& canvas) const;
 
     struct CachedFishTexture {
         uint32_t* alpha_blocks = nullptr;
@@ -338,6 +348,7 @@ private:
     float replenish_timer_ = 0.0f;
 
     Bubble bubbles_[kMaxBubbles] = {};
+    BubbleSprite bubble_sprites_[4] = {};
     FlashParticle flashes_[kMaxFlashes] = {};
     MarineDust dust_[kMaxDust] = {};
     Ripple ripple_ = {};

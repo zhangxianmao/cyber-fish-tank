@@ -263,15 +263,17 @@ bool RealisticTank::Init(int width, int height) {
                 true,
                 left ? RandF(20.0f, 48.0f) : RandF(272.0f, 300.0f),
                 RandF(18.0f, static_cast<float>(height_ - 20)),
+                static_cast<float>(height_ - 16),
                 RandF(16.0f, 36.0f),
                 RandF(0.0f, 6.28f),
-                1 + static_cast<int>(esp_random() % 2),
+                RandF(1.0f, 2.1f),
                 true
             };
         } else {
             bubbles_[i].active = false;
         }
     }
+    BuildBubbleSprites();
 
     RebuildSceneBackdrop();
     PopulateInitialEcosystem();
@@ -987,10 +989,73 @@ int RealisticTank::BenthicCount() const {
     return c;
 }
 
+void RealisticTank::BuildBubbleSprites() {
+    // 4x4 超采样程序生成 r=1..4 抗锯齿气泡精灵（带通透内腔、冰蓝边缘与左上高光）。
+    for (int level = 0; level < 4; ++level) {
+        const int r = level + 1;
+        const int sz = r * 2 + 1;
+        auto& sp = bubble_sprites_[level];
+        sp.size = sz;
+        const float half = static_cast<float>(r);
+        const float hi_x = -0.35f * half;
+        const float hi_y = -0.35f * half;
+        const float hi_r = std::max(0.42f, 0.34f * half);
+        for (int py = 0; py < sz; ++py) {
+            for (int px = 0; px < sz; ++px) {
+                float sum_a = 0.0f, sum_r = 0.0f, sum_g = 0.0f, sum_b = 0.0f;
+                for (int sy = 0; sy < 4; ++sy) {
+                    const float dy = (py + (sy + 0.5f) * 0.25f) - (half + 0.5f);
+                    for (int sx = 0; sx < 4; ++sx) {
+                        const float dx = (px + (sx + 0.5f) * 0.25f) - (half + 0.5f);
+                        const float dist = std::sqrt(dx * dx + dy * dy);
+                        const float rn = dist / (half + 0.15f);
+                        if (rn > 1.05f) continue;
+
+                        const float edge_aa = std::clamp((1.05f - rn) / 0.22f, 0.0f, 1.0f);
+                        const float rim = std::clamp((rn - 0.55f) / 0.40f, 0.0f, 1.0f);
+                        float a = (0.12f + 0.54f * rim * rim) * edge_aa;
+                        float cr = 175.0f + 35.0f * rim;
+                        float cg = 232.0f + 18.0f * rim;
+                        float cb = 255.0f;
+
+                        const float hdx = dx - hi_x;
+                        const float hdy = dy - hi_y;
+                        const float hd = std::sqrt(hdx * hdx + hdy * hdy) / hi_r;
+                        if (hd < 1.0f) {
+                            const float h = (1.0f - hd) * (1.0f - hd);
+                            a = std::min(0.95f, a + 0.78f * h);
+                            cr = cr + (255.0f - cr) * h;
+                            cg = cg + (255.0f - cg) * h;
+                            cb = 255.0f;
+                        }
+                        sum_a += a;
+                        sum_r += cr * a;
+                        sum_g += cg * a;
+                        sum_b += cb * a;
+                    }
+                }
+                const int idx = py * sz + px;
+                const float avg_a = sum_a * (1.0f / 16.0f);
+                if (avg_a < 0.02f) {
+                    sp.rgb[idx] = 0;
+                    sp.alpha[idx] = 0;
+                } else {
+                    const uint8_t ur = static_cast<uint8_t>(std::clamp(sum_r / sum_a, 0.0f, 255.0f));
+                    const uint8_t ug = static_cast<uint8_t>(std::clamp(sum_g / sum_a, 0.0f, 255.0f));
+                    const uint8_t ub = static_cast<uint8_t>(std::clamp(sum_b / sum_a, 0.0f, 255.0f));
+                    sp.rgb[idx] = gfx::Rgb565(ur, ug, ub);
+                    sp.alpha[idx] = static_cast<uint8_t>(std::clamp(avg_a * 255.0f, 0.0f, 255.0f));
+                }
+            }
+        }
+    }
+}
+
 void RealisticTank::EmitBubble(float x, float y, int radius) {
     for (int i = 16; i < kMaxBubbles; ++i) {
         if (!bubbles_[i].active) {
-            bubbles_[i] = {true, x, y, RandF(22.0f, 42.0f), RandF(0.0f, 6.28f), radius, false};
+            bubbles_[i] = {true, x, y, y, RandF(22.0f, 42.0f), RandF(0.0f, 6.28f),
+                           static_cast<float>(std::clamp(radius, 1, 3)), false};
             return;
         }
     }
@@ -1948,6 +2013,8 @@ void RealisticTank::Update(float dt_sec) {
                 const bool left = b.x < (width_ * 0.5f);
                 b.x = left ? RandF(20.0f, 48.0f) : RandF(272.0f, 300.0f);
                 b.y = static_cast<float>(height_ - 16);
+                b.start_y = b.y;
+                b.base_radius = RandF(1.0f, 2.1f);
                 b.vy = RandF(16.0f, 36.0f);
             } else {
                 b.active = false;
@@ -2314,35 +2381,95 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
         }
     }
 
-    // 5.5 3D 浮游阳光微尘（增强立体水体通透感）
+    // 5.5 ~ 8. 浮游微尘、咬合碎片、抗锯齿水泡与轻触波纹
+    RenderSmallElements(canvas);
+}
+
+void RealisticTank::RenderSmallElements(gfx::Canvas& canvas) const {
+    uint16_t* fb = canvas.data();
+
+    // 5.5 3D 浮游阳光微尘（2x2 双线性亚像素 splat，直接内联写帧缓冲）
     const uint16_t dust_col = gfx::Rgb565(215, 245, 255);
+    const auto splat_add = [&](float sx, float sy, uint16_t col, float alpha_f) {
+        const int x0 = static_cast<int>(std::floor(sx));
+        const int y0 = static_cast<int>(std::floor(sy));
+        if (x0 < 0 || x0 + 1 >= width_ || y0 < 0 || y0 + 1 >= height_) return;
+        const float fx = sx - static_cast<float>(x0);
+        const float fy = sy - static_cast<float>(y0);
+        const float inv_fx = 1.0f - fx;
+        const float inv_fy = 1.0f - fy;
+        const auto a00 = static_cast<uint8_t>(alpha_f * inv_fx * inv_fy);
+        const auto a10 = static_cast<uint8_t>(alpha_f * fx * inv_fy);
+        const auto a01 = static_cast<uint8_t>(alpha_f * inv_fx * fy);
+        const auto a11 = static_cast<uint8_t>(alpha_f * fx * fy);
+        uint16_t* r0 = fb + y0 * width_ + x0;
+        uint16_t* r1 = r0 + width_;
+        if (a00 > 2) r0[0] = gfx::AddRgb565(r0[0], col, a00);
+        if (a10 > 2) r0[1] = gfx::AddRgb565(r0[1], col, a10);
+        if (a01 > 2) r1[0] = gfx::AddRgb565(r1[0], col, a01);
+        if (a11 > 2) r1[1] = gfx::AddRgb565(r1[1], col, a11);
+    };
     for (const auto& d : dust_) {
         const auto dp = Project3D(d.wx, d.wy, d.wz);
-        if (dp.sx < 0 || dp.sx >= width_ || dp.sy < 14 || dp.sy >= height_ - 14) continue;
-        const float tw = std::max(0.0f, 0.45f + 0.55f * std::sinf(elapsed_sec_ * 1.9f + d.phase));
-        const uint8_t a = static_cast<uint8_t>((130 - std::min<int>(90, dp.haze)) * tw);
-        if (a > 12) canvas.AddPixel(dp.sx, dp.sy, dust_col, a);
+        if (dp.subpixel_x < 0.0f || dp.subpixel_x >= static_cast<float>(width_ - 1) ||
+            dp.subpixel_y < 14.0f || dp.subpixel_y >= static_cast<float>(height_ - 14)) continue;
+        const float tw = std::max(0.0f, 0.45f + 0.55f * gfx::FastSin(elapsed_sec_ * 1.9f + d.phase));
+        const float a = (130.0f - static_cast<float>(std::min<int>(90, dp.haze))) * tw;
+        if (a > 12.0f) splat_add(dp.subpixel_x, dp.subpixel_y, dust_col, a);
     }
 
-    // 6. 咬合闪光鳞片粒子
+    // 6. 咬合闪光鳞片粒子（2x2 亚像素 splat + 1 px 速度方向拖尾）
+    const auto splat_blend = [&](float sx, float sy, uint16_t col, float alpha_f) {
+        const int x0 = static_cast<int>(std::floor(sx));
+        const int y0 = static_cast<int>(std::floor(sy));
+        if (x0 < 0 || x0 + 1 >= width_ || y0 < 0 || y0 + 1 >= height_) return;
+        const float fx = sx - static_cast<float>(x0);
+        const float fy = sy - static_cast<float>(y0);
+        const float inv_fx = 1.0f - fx;
+        const float inv_fy = 1.0f - fy;
+        const auto a00 = static_cast<uint8_t>(alpha_f * inv_fx * inv_fy);
+        const auto a10 = static_cast<uint8_t>(alpha_f * fx * inv_fy);
+        const auto a01 = static_cast<uint8_t>(alpha_f * inv_fx * fy);
+        const auto a11 = static_cast<uint8_t>(alpha_f * fx * fy);
+        uint16_t* r0 = fb + y0 * width_ + x0;
+        uint16_t* r1 = r0 + width_;
+        if (a00 > 2) r0[0] = gfx::BlendRgb565(r0[0], col, a00);
+        if (a10 > 2) r0[1] = gfx::BlendRgb565(r0[1], col, a10);
+        if (a01 > 2) r1[0] = gfx::BlendRgb565(r1[0], col, a01);
+        if (a11 > 2) r1[1] = gfx::BlendRgb565(r1[1], col, a11);
+    };
     for (const auto& p : flashes_) {
         if (!p.active) continue;
-        const uint8_t a = static_cast<uint8_t>(220.0f * (p.life / p.max_life));
-        canvas.FillRect(static_cast<int>(p.x), static_cast<int>(p.y), 2, 2, p.color, a);
+        const float a = 225.0f * (p.life / p.max_life);
+        const float spd = std::sqrt(p.vx * p.vx + p.vy * p.vy);
+        if (spd > 4.0f) {
+            const float inv_spd = 1.0f / spd;
+            splat_blend(p.x - p.vx * inv_spd, p.y - p.vy * inv_spd, p.color, a * 0.45f);
+        }
+        splat_blend(p.x, p.y, p.color, a);
     }
 
-    // 7. 通透水泡
-    const uint16_t b_rim = gfx::Rgb565(195, 240, 255);
-    const uint16_t b_hi = gfx::Rgb565(250, 255, 255);
+    // 7. 抗锯齿通透水泡（4 档预生成精灵，随上升缓慢膨胀）
     for (const auto& b : bubbles_) {
         if (!b.active) continue;
-        const int bx = static_cast<int>(b.x);
-        const int by = static_cast<int>(b.y);
-        if (b.radius <= 1) {
-            canvas.BlendPixel(bx, by, b_rim, 140);
-        } else {
-            canvas.DrawCircle(bx, by, b.radius, b_rim, 130);
-            canvas.PutPixel(bx - 1, by - 1, b_hi);
+        const float rise = std::max(0.0f, b.start_y - b.y) / std::max(40.0f, b.start_y);
+        const float radius = b.base_radius * (1.0f + rise * 0.40f);
+        const int level = std::clamp(static_cast<int>(radius + 0.5f) - 1, 0, 3);
+        const auto& sp = bubble_sprites_[level];
+        const int half = sp.size >> 1;
+        const int bx = static_cast<int>(b.x + 0.5f) - half;
+        const int by = static_cast<int>(b.y + 0.5f) - half;
+        const int sy0 = std::max(0, -by);
+        const int sy1 = std::min(sp.size, height_ - by);
+        const int sx0 = std::max(0, -bx);
+        const int sx1 = std::min(sp.size, width_ - bx);
+        for (int sy = sy0; sy < sy1; ++sy) {
+            uint16_t* dst = fb + (by + sy) * width_ + bx;
+            const int row_off = sy * sp.size;
+            for (int sx = sx0; sx < sx1; ++sx) {
+                const uint8_t a = sp.alpha[row_off + sx];
+                if (a > 0) dst[sx] = gfx::BlendRgb565(dst[sx], sp.rgb[row_off + sx], a);
+            }
         }
     }
 

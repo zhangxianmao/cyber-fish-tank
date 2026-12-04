@@ -105,6 +105,8 @@ private:
         float propulsion_timer = 0.0f;
         float fin_phase = 0.0f;
         float fin_amp = 0.0f;
+        float bob_freq = 2.0f;
+        float bob_phase = 0.0f;
         bool gliding = false;
         float turn_side = 1.0f;
         float turn_origin = 1.0f;

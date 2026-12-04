@@ -547,6 +547,8 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     f.tail_drive = 1.0f;
     f.being_eaten = false;
     f.wave_phase = RandF(0.0f, 6.28f);
+    f.bob_freq = RandF(1.2f, 2.6f);
+    f.bob_phase = RandF(0.0f, 6.2831853f);
     f.panic_timer = 0.0f;
     f.bubble_timer = RandF(5.0f, 15.0f);
     PickNewSwimmerTarget(f);
@@ -585,6 +587,8 @@ bool RealisticTank::SpawnAmbientCreature(assets::AssetId id, bool from_edge) {
     f.yaw_squash = 1.0f;
     f.being_eaten = false;
     f.wave_phase = RandF(0.0f, 6.28f);
+    f.bob_freq = RandF(1.2f, 2.6f);
+    f.bob_phase = RandF(0.0f, 6.2831853f);
     f.panic_timer = 0.0f;
     f.bubble_timer = 10.0f;
     PickNewSwimmerTarget(f);
@@ -1630,6 +1634,26 @@ void RealisticTank::Update(float dt_sec) {
     const float panic_drag_y = std::powf(0.94f, dt_sec * 30.0f);
     const float panic_drag_z = std::powf(0.95f, dt_sec * 30.0f);
 
+    // 按世界 X 坐标分 8 格（每格宽 90 单位，刚好等于最大群游半径），只遍历相邻桶以减少邻居扫描。
+    constexpr int kBoidBuckets = 8;
+    constexpr float kBucketMinX = -360.0f;
+    constexpr float kBucketInvWidth = 1.0f / 90.0f;
+    int8_t bucket_head[kBoidBuckets];
+    int8_t bucket_next[kMaxSwimmers];
+    int8_t swimmer_bucket[kMaxSwimmers];
+    for (int b = 0; b < kBoidBuckets; ++b) bucket_head[b] = -1;
+    for (int i = 0; i < kMaxSwimmers; ++i) {
+        if (!swimmers_[i].active || swimmers_[i].being_eaten) {
+            swimmer_bucket[i] = -1;
+            continue;
+        }
+        const int b = std::clamp(static_cast<int>((swimmers_[i].wx - kBucketMinX) * kBucketInvWidth),
+                                 0, kBoidBuckets - 1);
+        swimmer_bucket[i] = static_cast<int8_t>(b);
+        bucket_next[i] = bucket_head[b];
+        bucket_head[b] = static_cast<int8_t>(i);
+    }
+
     for (int i = 0; i < kMaxSwimmers; ++i) {
         auto& f = swimmers_[i];
         if (!f.active) continue;
@@ -1706,46 +1730,105 @@ void RealisticTank::Update(float dt_sec) {
                     }
                 }
 
+                const auto traits = GetSpeciesTraits(f.asset_id);
                 const float requested_speed = f.cruise_speed * f.cur_speed_mult * (1.0f + f.shark_alert * 0.18f);
                 if (f.is_edible_fish) UpdateFishPropulsion(f, requested_speed, dt_sec);
                 const float eff_speed = f.is_edible_fish ? f.propulsion_speed : requested_speed;
                 const bool behind = !shark_present || (f.wx - shark_.wx) * shark_.turn_side < 0.0f;
-                const float group_weight = GetSpeciesTraits(f.asset_id).school == 2
+                const uint8_t school = f.is_edible_fish ? traits.school : 0;
+                const float extra_cohesion = school == 2
                     ? std::max(f.shark_alert * 0.12f, behind && f.regroup_timer > 0.0f ? 0.20f : 0.0f)
                     : 0.0f;
                 const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
                 float des_vx = dx * inv_d * eff_speed;
                 float des_vy = dy * inv_d * (eff_speed * 0.50f) +
-                               std::sinf(elapsed_sec_ * 2.0f + i * 1.7f) * 3.5f;
+                               gfx::FastSin(elapsed_sec_ * f.bob_freq + f.bob_phase) * 3.5f;
                 float des_vz = dz * inv_d * (eff_speed * 0.85f);
 
-                // 3D 防重叠与同种鱼轻度群游
-                for (int j = 0; j < kMaxSwimmers; ++j) {
-                    if (i == j || !swimmers_[j].active) continue;
-                    const float rx = f.wx - swimmers_[j].wx;
-                    const float ry = f.wy - swimmers_[j].wy;
-                    const float rz = f.wz - swimmers_[j].wz;
-                    const float r2 = rx * rx + ry * ry + rz * rz;
-                    if (may_turn && !turn_requested && swimmers_[j].is_edible_fish &&
-                        !swimmers_[j].being_eaten && f.facing_right != swimmers_[j].facing_right)
-                    {
-                        const float ahead = -rx * direction;
-                        turn_requested = ahead > 0.0f && ahead < 40.0f &&
-                                         std::fabs(ry) < 15.0f && std::fabs(rz) < 18.0f;
+                // 8 格分桶 Boids：全品种平滑分离，群游品种按半径 70/90 对齐与聚合，独游品种仅分离。
+                constexpr float kMaxNeighborR = 90.0f;
+                constexpr float kMaxNeighborR2 = kMaxNeighborR * kMaxNeighborR;
+                constexpr float kAlignR2 = 70.0f * 70.0f;
+                float align_vx = 0.0f, align_vy = 0.0f, align_vz = 0.0f;
+                int align_cnt = 0;
+                float coh_x = 0.0f, coh_y = 0.0f, coh_z = 0.0f;
+                int coh_cnt = 0;
+                const int my_bucket = swimmer_bucket[i];
+                const int b_start = std::max(0, my_bucket - 1);
+                const int b_end = std::min(kBoidBuckets - 1, my_bucket + 1);
+                for (int b = b_start; b <= b_end; ++b) {
+                    for (int j = bucket_head[b]; j >= 0; j = bucket_next[j]) {
+                        if (i == j) continue;
+                        const auto& other = swimmers_[j];
+                        const float rx = f.wx - other.wx;
+                        if (std::fabs(rx) > kMaxNeighborR) continue;
+                        const float ry = f.wy - other.wy;
+                        const float rz = f.wz - other.wz;
+                        const float r2 = rx * rx + ry * ry + rz * rz;
+                        if (r2 > kMaxNeighborR2) continue;
+
+                        if (may_turn && !turn_requested && other.is_edible_fish &&
+                            f.facing_right != other.facing_right)
+                        {
+                            const float ahead = -rx * direction;
+                            turn_requested = ahead > 0.0f && ahead < 40.0f &&
+                                             std::fabs(ry) < 15.0f && std::fabs(rz) < 18.0f;
+                        }
+
+                        const float sep_r = 14.0f * (f.base_scale + other.base_scale);
+                        if (r2 > 0.25f && r2 < sep_r * sep_r) {
+                            const float dist = std::sqrt(r2);
+                            const float inv_dist = 1.0f / dist;
+                            const float push = ((sep_r - dist) / sep_r) * 38.0f;
+                            des_vx += rx * inv_dist * push;
+                            des_vy += ry * inv_dist * (push * 0.55f);
+                            des_vz += rz * inv_dist * (push * 0.75f);
+                        } else if (school > 0 && f.asset_id == other.asset_id) {
+                            coh_x += other.wx;
+                            coh_y += other.wy;
+                            coh_z += other.wz;
+                            ++coh_cnt;
+                            if (r2 < kAlignR2) {
+                                align_vx += other.vx;
+                                align_vy += other.vy;
+                                align_vz += other.vz;
+                                ++align_cnt;
+                            }
+                        }
                     }
-                    if (r2 > 1.0f && r2 < 32.0f * 32.0f) {
-                        const float push = (32.0f - std::sqrt(r2)) * 0.55f;
-                        des_vx += (rx > 0 ? push : -push);
-                        des_vy += (ry > 0 ? push : -push) * 0.45f;
-                        des_vz += (rz > 0 ? push : -push) * 0.65f;
-                    } else if (f.asset_id == swimmers_[j].asset_id && r2 < 85.0f * 85.0f) {
-                        des_vx -= rx * group_weight;
-                        des_vy -= ry * group_weight;
-                        des_vz -= rz * group_weight;
-                        des_vx += swimmers_[j].vx * 0.08f;
-                        des_vy += swimmers_[j].vy * 0.05f;
-                        des_vz += swimmers_[j].vz * 0.07f;
+                }
+
+                if (align_cnt > 0) {
+                    const float inv_n = 1.0f / static_cast<float>(align_cnt);
+                    const float avg_vx = align_vx * inv_n;
+                    const float avg_vy = align_vy * inv_n;
+                    const float avg_vz = align_vz * inv_n;
+                    const float align_w = (school == 2) ? 0.25f : 0.08f;
+                    if (f.is_edible_fish && avg_vx * direction < -eff_speed * 0.35f) {
+                        if (school == 2 && may_turn && !turn_requested && (esp_random() % 8 == 0)) {
+                            turn_requested = true;
+                        }
+                        des_vy += (avg_vy - des_vy) * (align_w * 0.5f);
+                        des_vz += (avg_vz - des_vz) * (align_w * 0.5f);
+                    } else {
+                        des_vx += (avg_vx - des_vx) * align_w;
+                        des_vy += (avg_vy - des_vy) * align_w;
+                        des_vz += (avg_vz - des_vz) * align_w;
                     }
+                }
+                if (coh_cnt > 0) {
+                    const float inv_n = 1.0f / static_cast<float>(coh_cnt);
+                    const float cx = coh_x * inv_n - f.wx;
+                    const float cy = coh_y * inv_n - f.wy;
+                    const float cz = coh_z * inv_n - f.wz;
+                    const float c_dist = std::sqrt(cx * cx + cy * cy + cz * cz) + 0.001f;
+                    const float coh_w = ((school == 2) ? 0.15f : 0.04f) + extra_cohesion;
+                    const float pull = std::min(1.0f, c_dist / 45.0f) * eff_speed * coh_w;
+                    if (!f.is_edible_fish || cx * direction > 0.0f) {
+                        des_vx += (cx / c_dist) * pull;
+                    }
+                    des_vy += (cy / c_dist) * (pull * 0.70f);
+                    des_vz += (cz / c_dist) * (pull * 0.85f);
                 }
 
                 const float steer = std::min(1.0f, dt_sec * 2.4f);

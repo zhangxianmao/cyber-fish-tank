@@ -251,96 +251,117 @@ void Board::FlushWorkerTask(void* arg)
             {
                 const int64_t diff_start_us = esp_timer_get_time();
                 const int lines = std::min(kStripLines, BOARD_LCD_HEIGHT - y);
-                int min_x = BOARD_LCD_WIDTH;
-                int max_x = -1;
-
+                constexpr int kColBlocks = 5;
+                constexpr int kWordsPerRow = BOARD_LCD_WIDTH / 2;
+                constexpr int kWordsPerBlock = kWordsPerRow / kColBlocks;
+                constexpr int kMergeGapPx = 32;
+                static_assert(BOARD_LCD_WIDTH % (2 * kColBlocks) == 0);
+                struct Span {
+                    int first = BOARD_LCD_WIDTH;
+                    int last = -1;
+                };
+                Span blocks[kColBlocks];
                 if (full)
                 {
-                    min_x = 0;
-                    max_x = BOARD_LCD_WIDTH - 1;
+                    blocks[0] = {0, BOARD_LCD_WIDTH - 1};
                 }
                 else
                 {
-                    // 32-bit 步进快速扫描本条带的脏列边界 [min_x, max_x]
-                    constexpr int kWordsPerRow = BOARD_LCD_WIDTH >> 1;
                     for (int row = 0; row < lines; ++row)
                     {
-                        const uint32_t* cur32 = reinterpret_cast<const uint32_t*>(
+                        const auto* cur32 = reinterpret_cast<const uint32_t*>(
                             self->async_tx_buf_ + (y + row) * BOARD_LCD_WIDTH);
-                        const uint32_t* prev32 = reinterpret_cast<const uint32_t*>(
+                        const auto* prev32 = reinterpret_cast<const uint32_t*>(
                             self->prev_tx_buf_ + (y + row) * BOARD_LCD_WIDTH);
-                        for (int w = 0; w < kWordsPerRow; ++w)
+                        for (int block = 0; block < kColBlocks; ++block)
                         {
-                            if (cur32[w] != prev32[w])
+                            auto& span = blocks[block];
+                            const int end = (block + 1) * kWordsPerBlock;
+                            for (int w = block * kWordsPerBlock; w < end; ++w)
                             {
-                                const int x0 = w << 1;
-                                const int x1 = x0 + 1;
-                                if (x0 < min_x)
+                                if (cur32[w] != prev32[w])
                                 {
-                                    min_x = x0;
-                                }
-                                if (x1 > max_x)
-                                {
-                                    max_x = x1;
+                                    // 一个 32 位字含两个像素，传输起点和宽度天然对齐。
+                                    span.first = std::min(span.first, w * 2);
+                                    span.last = std::max(span.last, w * 2 + 1);
                                 }
                             }
                         }
                     }
                 }
-                const int64_t diff_end_us = esp_timer_get_time();
-                frame_stats.diff_us += diff_end_us - diff_start_us;
 
-                // 无变化条带直接跳过，节省大量 SPI 带宽
-                if (min_x > max_x)
+                Span segments[kColBlocks];
+                int segment_count = 0;
+                int previous_block = -2;
+                for (int block = 0; block < kColBlocks; ++block)
                 {
-                    continue;
-                }
-
-                // 对齐到偶数起止像素，便于 32-bit 向量化字节序交换
-                min_x &= ~1;
-                max_x |= 1;
-                if (max_x >= BOARD_LCD_WIDTH)
-                {
-                    max_x = BOARD_LCD_WIDTH - 1;
-                }
-                const int dirty_w = max_x - min_x + 1;
-                const int dirty_words = dirty_w >> 1;
-
-                const int cur_buf = self->dma_buf_idx_;
-                uint32_t* dst32 = reinterpret_cast<uint32_t*>(self->dma_strip_buf_[cur_buf]);
-
-                // 仅拷贝并交换脏矩形像素到内部 DMA 缓冲，同时更新 prev_tx_buf_
-                for (int row = 0; row < lines; ++row)
-                {
-                    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(
-                        self->async_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
-                    uint32_t* prev32 = reinterpret_cast<uint32_t*>(
-                        self->prev_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
-                    for (int w = 0; w < dirty_words; ++w)
+                    const auto& span = blocks[block];
+                    if (span.first > span.last)
                     {
-                        const uint32_t v = src32[w];
-                        prev32[w] = v;
-                        *dst32++ = ((v & 0x00FF00FFU) << 8) | ((v & 0xFF00FF00U) >> 8);
+                        continue;
                     }
+                    if (segment_count && (block == previous_block + 1 ||
+                        span.first - segments[segment_count - 1].last - 1 < kMergeGapPx))
+                    {
+                        segments[segment_count - 1].last = span.last;
+                    }
+                    else
+                    {
+                        segments[segment_count++] = span;
+                    }
+                    previous_block = block;
                 }
+                int64_t pack_start_us = esp_timer_get_time();
+                frame_stats.diff_us += pack_start_us - diff_start_us;
 
-                const int64_t dma_wait_start_us = esp_timer_get_time();
-                frame_stats.pack_us += dma_wait_start_us - diff_end_us;
-                xSemaphoreTake(self->dma_done_sem_, portMAX_DELAY);
-                frame_stats.dma_wait_us += esp_timer_get_time() - dma_wait_start_us;
-                const esp_err_t err = esp_lcd_panel_draw_bitmap(
-                    self->panel_, min_x, y, min_x + dirty_w, y + lines,
-                    self->dma_strip_buf_[cur_buf]);
-                if (err != ESP_OK)
+                for (int segment = 0; segment < segment_count; ++segment)
                 {
-                    // prev_tx_buf_ 已写入，下一帧全刷才能重新与面板同步。
-                    self->force_full_refresh_ = true;
-                    xSemaphoreGive(self->dma_done_sem_);
-                    ESP_LOGE(kTag, "LCD strip submit failed: %s", esp_err_to_name(err));
+                    const int min_x = segments[segment].first;
+                    const int max_x = segments[segment].last;
+                    const int dirty_w = max_x - min_x + 1;
+                    const int dirty_words = dirty_w >> 1;
+
+                    const int cur_buf = self->dma_buf_idx_;
+                    uint32_t* dst32 = reinterpret_cast<uint32_t*>(self->dma_strip_buf_[cur_buf]);
+
+                    // 仅拷贝并交换脏矩形像素到内部 DMA 缓冲，同时更新 prev_tx_buf_
+                    for (int row = 0; row < lines; ++row)
+                    {
+                        const uint32_t* src32 = reinterpret_cast<const uint32_t*>(
+                            self->async_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
+                        uint32_t* prev32 = reinterpret_cast<uint32_t*>(
+                            self->prev_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
+                        for (int w = 0; w < dirty_words; ++w)
+                        {
+                            const uint32_t v = src32[w];
+                            prev32[w] = v;
+                            *dst32++ = ((v & 0x00FF00FFU) << 8) | ((v & 0xFF00FF00U) >> 8);
+                        }
+                    }
+
+                    const int64_t dma_wait_start_us = esp_timer_get_time();
+                    frame_stats.pack_us += dma_wait_start_us - pack_start_us;
+                    xSemaphoreTake(self->dma_done_sem_, portMAX_DELAY);
+                    frame_stats.dma_wait_us += esp_timer_get_time() - dma_wait_start_us;
+                    const esp_err_t err = esp_lcd_panel_draw_bitmap(
+                        self->panel_, min_x, y, min_x + dirty_w, y + lines,
+                        self->dma_strip_buf_[cur_buf]);
+                    if (err != ESP_OK)
+                    {
+                        // prev_tx_buf_ 已写入，下一帧全刷才能重新与面板同步。
+                        self->force_full_refresh_ = true;
+                        xSemaphoreGive(self->dma_done_sem_);
+                        ESP_LOGE(kTag, "LCD strip submit failed: %s", esp_err_to_name(err));
+                        break;
+                    }
+                    frame_stats.dirty_px += dirty_w * lines;
+                    self->dma_buf_idx_ ^= 1;
+                    pack_start_us = esp_timer_get_time();
+                }
+                if (self->force_full_refresh_)
+                {
                     break;
                 }
-                frame_stats.dirty_px += dirty_w * lines;
-                self->dma_buf_idx_ ^= 1;
             }
             frame_stats.total_us = esp_timer_get_time() - frame_start_us;
             portENTER_CRITICAL(&self->flush_stats_lock_);

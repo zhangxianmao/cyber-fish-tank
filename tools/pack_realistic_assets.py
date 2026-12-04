@@ -129,12 +129,53 @@ def resize_rgb_cover(rgb: np.ndarray, target_w: int, target_h: int) -> np.ndarra
     return np.frombuffer(out, dtype=np.uint8).reshape((target_h, target_w, 3))
 
 
+def bleed_edge_colors(rgba: np.ndarray, solid_thresh: int = 235, iters: int = 4) -> np.ndarray:
+    """用可靠不透明内部像素颜色向外回填半透明边缘与透明背景 RGB，消除缩放与双线性采样白边。"""
+    out = rgba.copy()
+    rgb = out[:, :, :3].astype(np.float32)
+    alpha = out[:, :, 3]
+    valid = alpha >= solid_thresh
+    if not np.any(valid):
+        return out
+
+    filled_rgb = np.where(valid[:, :, None], rgb, 0.0)
+    filled_mask = valid.copy()
+    for _ in range(iters):
+        need = ~filled_mask
+        if not np.any(need):
+            break
+        acc = np.zeros_like(filled_rgb)
+        cnt = np.zeros(alpha.shape, dtype=np.float32)
+        p_rgb = np.pad(filled_rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        p_msk = np.pad(filled_mask.astype(np.float32), ((1, 1), (1, 1)), mode="constant")
+        h, w = alpha.shape
+        for dy in range(3):
+            for dx in range(3):
+                if dy == 1 and dx == 1:
+                    continue
+                w_dir = 1.0 if (dy == 1 or dx == 1) else 0.7071
+                m = p_msk[dy:dy + h, dx:dx + w] * w_dir
+                acc += p_rgb[dy:dy + h, dx:dx + w] * m[:, :, None]
+                cnt += m
+        upd = need & (cnt > 0.0)
+        if not np.any(upd):
+            break
+        filled_rgb[upd] = acc[upd] / cnt[upd, None]
+        filled_mask[upd] = True
+
+    # 对低/中半透明像素和透明像素全面替换为回填色，杜绝白底残留。
+    replace = (~valid) & filled_mask
+    out[:, :, :3][replace] = np.clip(np.rint(filled_rgb[replace]), 0, 255).astype(np.uint8)
+    return out
+
+
 def cutout_white_bg(cell_rgb: np.ndarray, white_thresh: int = 232, sat_thresh: int = 24,
-                    remove_interior_white: bool = False) -> np.ndarray:
+                    remove_interior_white: bool = False, erode_px: int = 0,
+                    fringe_px: int = 2, bleed_rgb: bool = False) -> np.ndarray:
     """
     从四周边缘向内 BFS 泛洪消除纯白背景，保护鱼体内部的白色花纹/腹部（如鲨鱼白腹、小丑鱼白条纹）。
     对枝叶/沉木等镂空物体可开启 remove_interior_white 同步抠除内部封闭纯白洞口。
-    并对交界处 2px 做柔化去白边（color decontamination）。
+    并对交界处做柔化去白边（color decontamination）与可选的边缘色回填。
     """
     h, w, _ = cell_rgb.shape
     r = cell_rgb[:, :, 0].astype(np.int16)
@@ -169,11 +210,19 @@ def cutout_white_bg(cell_rgb: np.ndarray, white_thresh: int = 232, sat_thresh: i
     if remove_interior_white:
         visited = visited | ((lum >= 240) & (sat <= 14))
 
+    # 对高分辨率 JPEG 白底原图可轻微腐蚀 1~2px，切掉压缩产生的亮白外沿振铃。
+    for _ in range(erode_px):
+        up = np.pad(visited[:-1, :], ((1, 0), (0, 0)), constant_values=True)
+        dn = np.pad(visited[1:, :], ((0, 1), (0, 0)), constant_values=True)
+        lt = np.pad(visited[:, :-1], ((0, 0), (1, 0)), constant_values=True)
+        rt = np.pad(visited[:, 1:], ((0, 0), (0, 1)), constant_values=True)
+        visited = visited | up | dn | lt | rt
+
     alpha = np.where(visited, 0, 255).astype(np.uint8)
 
-    # 寻找紧贴背景的 1~2px 过渡边缘，抑制残留白边
+    # 寻找紧贴背景的过渡边缘，抑制残留白边
     bg_dilated = visited.copy()
-    for _ in range(2):
+    for _ in range(fringe_px):
         up = np.pad(bg_dilated[:-1, :], ((1, 0), (0, 0)), constant_values=True)
         dn = np.pad(bg_dilated[1:, :], ((0, 1), (0, 0)), constant_values=True)
         lt = np.pad(bg_dilated[:, :-1], ((0, 0), (1, 0)), constant_values=True)
@@ -196,7 +245,10 @@ def cutout_white_bg(cell_rgb: np.ndarray, white_thresh: int = 232, sat_thresh: i
         )
 
     rgba = np.dstack([out_rgb.astype(np.uint8), alpha])
-    return trim_rgba(rgba)
+    rgba = trim_rgba(rgba)
+    if bleed_rgb:
+        rgba = bleed_edge_colors(rgba, solid_thresh=240, iters=max(4, fringe_px + 2))
+    return rgba
 
 
 def cutout_black_bg(cell_rgb: np.ndarray, black_thresh: int = 20) -> np.ndarray:
@@ -323,9 +375,11 @@ def main():
 
     def add_sprite_rgba(aid: int, name: str, rgba: np.ndarray, max_w: int, max_h: int,
                         *, native_alpha: bool = False, sharpen: bool = False,
-                        mip_level: int = 0, dither: bool = False):
+                        mip_level: int = 0, dither: bool = False, bleed_after: bool = False):
         tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
         scaled = resize_rgba_lanczos(rgba, tw, th, native_alpha=native_alpha)
+        if bleed_after:
+            scaled = bleed_edge_colors(scaled, solid_thresh=232, iters=3)
         if sharpen:
             scaled = sharpen_fish_details(scaled)
         payload = to_rgb565_bytes(scaled[:, :, :3], dither=dither) + scaled[:, :, 3].tobytes()
@@ -394,10 +448,15 @@ def main():
     add_sprite_additive(15, "CREATURE_SEA_NETTLE", glow_cells[1], 28, 48)
     add_sprite_black(16, "CREATURE_RED_SHRIMP", glow_cells[2], 24, 16)
 
-    # 17-18: 掠食鲨鱼双姿态 (巡航 + 扑咬)
+    # 17-18: 掠食鲨鱼双姿态 (巡航 + 扑咬)：高分 JPEG 轻微去振铃 + native_alpha + 边缘色回填，彻底去白边
     shark_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "shark_sheet.jpg")), 2, 1)
-    add_sprite_white(17, "SHARK_CRUISE", shark_cells[0], 112, 46, white_thresh=235, sat_thresh=18)
-    add_sprite_white(18, "SHARK_BITE", shark_cells[1], 112, 48, white_thresh=235, sat_thresh=18)
+    for aid, name, cell, mw, mh in (
+        (17, "SHARK_CRUISE", shark_cells[0], 112, 46),
+        (18, "SHARK_BITE", shark_cells[1], 112, 48),
+    ):
+        rgba = cutout_white_bg(cell, white_thresh=228, sat_thresh=24,
+                               erode_px=2, fringe_px=4, bleed_rgb=True)
+        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True, sharpen=False, bleed_after=True)
 
     # 19-24: 水草与海葵 (6)
     plant_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "plants_sheet.jpg")), 2, 3)

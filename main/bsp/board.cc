@@ -10,6 +10,7 @@
 #include <esp_lcd_ili9341.h>
 #include <esp_lcd_touch_ft5x06.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/task.h>
 
 namespace bsp {
@@ -227,49 +228,81 @@ esp_err_t Board::InitSpiDisplay() {
     return ESP_OK;
 }
 
-void Board::FlushWorkerTask(void* arg) {
+/*
+ * 函数名称：Board::FlushWorkerTask
+ * 输入参数：arg，Board 实例
+ * 返回参数：无
+ * 功能介绍：扫描并发送脏区，累计实际排入 SPI DMA 的像素和各阶段耗时
+ * 使用说明：CPU1 刷屏任务入口，末段 DMA 可与下一帧重叠
+ */
+void Board::FlushWorkerTask(void* arg)
+{
     auto* self = static_cast<Board*>(arg);
-    while (true) {
-        if (xSemaphoreTake(self->tx_ready_sem_, portMAX_DELAY) == pdTRUE) {
+    while (true)
+    {
+        if (xSemaphoreTake(self->tx_ready_sem_, portMAX_DELAY) == pdTRUE)
+        {
+            const int64_t frame_start_us = esp_timer_get_time();
+            FlushStats frame_stats = {};
             const bool full = self->force_full_refresh_;
             self->force_full_refresh_ = false;
 
-            for (int y = 0; y < BOARD_LCD_HEIGHT; y += kStripLines) {
+            for (int y = 0; y < BOARD_LCD_HEIGHT; y += kStripLines)
+            {
+                const int64_t diff_start_us = esp_timer_get_time();
                 const int lines = std::min(kStripLines, BOARD_LCD_HEIGHT - y);
                 int min_x = BOARD_LCD_WIDTH;
                 int max_x = -1;
 
-                if (full) {
+                if (full)
+                {
                     min_x = 0;
                     max_x = BOARD_LCD_WIDTH - 1;
-                } else {
+                }
+                else
+                {
                     // 32-bit 步进快速扫描本条带的脏列边界 [min_x, max_x]
                     constexpr int kWordsPerRow = BOARD_LCD_WIDTH >> 1;
-                    for (int row = 0; row < lines; ++row) {
+                    for (int row = 0; row < lines; ++row)
+                    {
                         const uint32_t* cur32 = reinterpret_cast<const uint32_t*>(
                             self->async_tx_buf_ + (y + row) * BOARD_LCD_WIDTH);
                         const uint32_t* prev32 = reinterpret_cast<const uint32_t*>(
                             self->prev_tx_buf_ + (y + row) * BOARD_LCD_WIDTH);
-                        for (int w = 0; w < kWordsPerRow; ++w) {
-                            if (cur32[w] != prev32[w]) {
+                        for (int w = 0; w < kWordsPerRow; ++w)
+                        {
+                            if (cur32[w] != prev32[w])
+                            {
                                 const int x0 = w << 1;
                                 const int x1 = x0 + 1;
-                                if (x0 < min_x) min_x = x0;
-                                if (x1 > max_x) max_x = x1;
+                                if (x0 < min_x)
+                                {
+                                    min_x = x0;
+                                }
+                                if (x1 > max_x)
+                                {
+                                    max_x = x1;
+                                }
                             }
                         }
                     }
                 }
+                const int64_t diff_end_us = esp_timer_get_time();
+                frame_stats.diff_us += diff_end_us - diff_start_us;
 
                 // 无变化条带直接跳过，节省大量 SPI 带宽
-                if (min_x > max_x) {
+                if (min_x > max_x)
+                {
                     continue;
                 }
 
                 // 对齐到偶数起止像素，便于 32-bit 向量化字节序交换
                 min_x &= ~1;
                 max_x |= 1;
-                if (max_x >= BOARD_LCD_WIDTH) max_x = BOARD_LCD_WIDTH - 1;
+                if (max_x >= BOARD_LCD_WIDTH)
+                {
+                    max_x = BOARD_LCD_WIDTH - 1;
+                }
                 const int dirty_w = max_x - min_x + 1;
                 const int dirty_words = dirty_w >> 1;
 
@@ -277,42 +310,101 @@ void Board::FlushWorkerTask(void* arg) {
                 uint32_t* dst32 = reinterpret_cast<uint32_t*>(self->dma_strip_buf_[cur_buf]);
 
                 // 仅拷贝并交换脏矩形像素到内部 DMA 缓冲，同时更新 prev_tx_buf_
-                for (int row = 0; row < lines; ++row) {
+                for (int row = 0; row < lines; ++row)
+                {
                     const uint32_t* src32 = reinterpret_cast<const uint32_t*>(
                         self->async_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
                     uint32_t* prev32 = reinterpret_cast<uint32_t*>(
                         self->prev_tx_buf_ + (y + row) * BOARD_LCD_WIDTH + min_x);
-                    for (int w = 0; w < dirty_words; ++w) {
+                    for (int w = 0; w < dirty_words; ++w)
+                    {
                         const uint32_t v = src32[w];
                         prev32[w] = v;
                         *dst32++ = ((v & 0x00FF00FFU) << 8) | ((v & 0xFF00FF00U) >> 8);
                     }
                 }
 
+                const int64_t dma_wait_start_us = esp_timer_get_time();
+                frame_stats.pack_us += dma_wait_start_us - diff_end_us;
                 xSemaphoreTake(self->dma_done_sem_, portMAX_DELAY);
-                esp_lcd_panel_draw_bitmap(self->panel_, min_x, y,
-                                          min_x + dirty_w, y + lines,
-                                          self->dma_strip_buf_[cur_buf]);
+                frame_stats.dma_wait_us += esp_timer_get_time() - dma_wait_start_us;
+                const esp_err_t err = esp_lcd_panel_draw_bitmap(
+                    self->panel_, min_x, y, min_x + dirty_w, y + lines,
+                    self->dma_strip_buf_[cur_buf]);
+                if (err != ESP_OK)
+                {
+                    // prev_tx_buf_ 已写入，下一帧全刷才能重新与面板同步。
+                    self->force_full_refresh_ = true;
+                    xSemaphoreGive(self->dma_done_sem_);
+                    ESP_LOGE(kTag, "LCD strip submit failed: %s", esp_err_to_name(err));
+                    break;
+                }
+                frame_stats.dirty_px += dirty_w * lines;
                 self->dma_buf_idx_ ^= 1;
             }
+            frame_stats.total_us = esp_timer_get_time() - frame_start_us;
+            portENTER_CRITICAL(&self->flush_stats_lock_);
+            ++self->flush_stats_.frames;
+            self->flush_stats_.diff_us += frame_stats.diff_us;
+            self->flush_stats_.pack_us += frame_stats.pack_us;
+            self->flush_stats_.dma_wait_us += frame_stats.dma_wait_us;
+            self->flush_stats_.total_us += frame_stats.total_us;
+            self->flush_stats_.dirty_px += frame_stats.dirty_px;
+            portEXIT_CRITICAL(&self->flush_stats_lock_);
             // 所有脏区像素已脱离 async_tx_buf_，安全释放给 CPU0；且跨帧严格交替 dma_buf_idx_ 防冲突
             xSemaphoreGive(self->tx_idle_sem_);
         }
     }
 }
 
-esp_err_t Board::SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int height) {
-    if (!async_tx_buf_ || !tx_idle_sem_ || !tx_ready_sem_) {
+/*
+ * 函数名称：Board::SubmitFrameAsync
+ * 输入参数：rgb565_buf、width、height，整帧像素与尺寸；wait_us，可选的等待耗时输出
+ * 返回参数：ESP_OK 或提交错误
+ * 功能介绍：等待异步发送缓冲可用，拷贝帧后通知刷屏任务
+ * 使用说明：CPU0 渲染完成后调用，允许 wait_us 为空
+ */
+esp_err_t Board::SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int height,
+                                  int64_t* wait_us)
+{
+    if (wait_us)
+    {
+        *wait_us = 0;
+    }
+    if (!async_tx_buf_ || !tx_idle_sem_ || !tx_ready_sem_)
+    {
         return FlushFrame(rgb565_buf, width, height);
     }
-    if (!rgb565_buf || width != BOARD_LCD_WIDTH || height != BOARD_LCD_HEIGHT) {
+    if (!rgb565_buf || width != BOARD_LCD_WIDTH || height != BOARD_LCD_HEIGHT)
+    {
         return ESP_ERR_INVALID_ARG;
     }
+    const int64_t wait_start_us = wait_us ? esp_timer_get_time() : 0;
     xSemaphoreTake(tx_idle_sem_, portMAX_DELAY);
+    if (wait_us)
+    {
+        *wait_us = esp_timer_get_time() - wait_start_us;
+    }
     std::memcpy(async_tx_buf_, rgb565_buf,
                 static_cast<size_t>(width) * height * sizeof(uint16_t));
     xSemaphoreGive(tx_ready_sem_);
     return ESP_OK;
+}
+
+/*
+ * 函数名称：Board::TakeFlushStats
+ * 输入参数：无
+ * 返回参数：自上次读取以来 CPU1 已处理帧的累计统计
+ * 功能介绍：在同一临界区内读取并清零统计
+ * 使用说明：由 CPU0 在帧率日志窗口结束时调用
+ */
+FlushStats Board::TakeFlushStats()
+{
+    portENTER_CRITICAL(&flush_stats_lock_);
+    const FlushStats stats = flush_stats_;
+    flush_stats_ = {};
+    portEXIT_CRITICAL(&flush_stats_lock_);
+    return stats;
 }
 
 esp_err_t Board::InitTouch() {

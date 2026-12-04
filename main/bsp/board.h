@@ -17,6 +17,15 @@ struct TouchPoint {
     uint16_t y = 0;
 };
 
+struct FlushStats {
+    uint32_t frames = 0;
+    uint64_t diff_us = 0;
+    uint64_t pack_us = 0;
+    uint64_t dma_wait_us = 0;
+    uint64_t total_us = 0;
+    uint64_t dirty_px = 0;
+};
+
 class Board {
 public:
     static Board& GetInstance();
@@ -29,8 +38,12 @@ public:
     // 将一整帧本地字节序 RGB565 缓冲异步分条 DMA 刷屏（同步等待完成）
     esp_err_t FlushFrame(const uint16_t* rgb565_buf, int width, int height);
 
-    // 双核异步提交整帧：拷贝至 PSRAM 发送缓冲并唤醒 CPU1 并行刷屏，CPU0 立刻渲染下一帧
-    esp_err_t SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int height);
+    // 拷贝整帧到发送缓冲并唤醒 CPU1。wait_us 可接收等待缓冲的耗时，回退同步刷屏时为 0。
+    esp_err_t SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int height,
+                               int64_t* wait_us = nullptr);
+
+    // 取出并清零 CPU1 已处理帧的统计。
+    FlushStats TakeFlushStats();
 
     // 读取当前触摸状态（无触摸芯片时安全返回 pressed=false）
     TouchPoint ReadTouch();
@@ -72,6 +85,8 @@ private:
     bool force_full_refresh_ = true;
     SemaphoreHandle_t tx_idle_sem_ = nullptr;
     SemaphoreHandle_t tx_ready_sem_ = nullptr;
+    portMUX_TYPE flush_stats_lock_ = portMUX_INITIALIZER_UNLOCKED;
+    FlushStats flush_stats_ = {};
     bool initialized_ = false;
 };
 

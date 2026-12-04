@@ -473,8 +473,8 @@ def main():
     # (id, mip_level, name, width, height, fmt, payload_bytes, preview_rgba_or_rgb)
     records = []
 
-    def add_bg(aid: int, name: str, filename: str):
-        rgb = load_rgb(os.path.join(RAW_DIR, filename))
+    def add_bg(aid: int, name: str, filename: str, *, crop_top: int = 0):
+        rgb = load_rgb(os.path.join(RAW_DIR, filename))[crop_top:]
         resized = resize_rgb_cover(rgb, 320, 240)
         records.append((aid, 0, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized, dither=True), resized))
 
@@ -518,7 +518,8 @@ def main():
         records.append((aid, 0, name, tw, th, FMT_RGB565_ADD, payload, scaled_rgb))
 
     # 0-1: 背景
-    add_bg(0, "BG_PLANTED_TANK", "bg_planted_tank.jpg")
+    # 从水线下方取景，让淡水缸的水面铺满画面顶部。
+    add_bg(0, "BG_PLANTED_TANK", "bg_planted_tank.jpg", crop_top=38)
     add_bg(1, "BG_CORAL_REEF", "bg_coral_reef.jpg")
 
     # 2-7: 淡水写实鱼 (6)

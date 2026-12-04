@@ -252,6 +252,19 @@ private:
         float radius = 0.0f;
     };
 
+    struct FoodPellet {
+        bool active = false;
+        float wx = 0.0f;
+        float wy = 0.0f;
+        float wz = 270.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float phase = 0.0f;
+        float age = 0.0f;
+        bool on_sand = false;
+        uint16_t color = 0;
+    };
+
     struct BubbleSprite {
         int size = 0;
         uint16_t rgb[9 * 9] = {};
@@ -306,6 +319,9 @@ private:
 
     void EmitBubble(float x, float y, int radius);
     void EmitBiteBurst(float x, float y);
+    void DropFoodAt(int screen_x, int screen_y);
+    void UpdateFood(float dt_sec);
+    void EmitFoodNibble(float x, float y, uint16_t color);
 
     // 最多 50 条可捕食鱼（<=15 条触发每 2 秒自动补鱼至 50）+ 预留 4 个槽位给水母/水晶虾
     static constexpr int kMaxEdibleFish = 50;
@@ -320,6 +336,7 @@ private:
     static constexpr int kMaxBubbles = 36;
     static constexpr int kMaxFlashes = 28;
     static constexpr int kMaxDust = 24;
+    static constexpr int kMaxFoodPellets = 28;
 
     // 3D 透视相机常数
     static constexpr float kFocalLen = 260.0f;
@@ -353,6 +370,7 @@ private:
     BubbleSprite bubble_sprites_[4] = {};
     FlashParticle flashes_[kMaxFlashes] = {};
     MarineDust dust_[kMaxDust] = {};
+    FoodPellet food_[kMaxFoodPellets] = {};
     Ripple ripple_ = {};
 };
 

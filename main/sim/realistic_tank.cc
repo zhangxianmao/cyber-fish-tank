@@ -322,6 +322,7 @@ void RealisticTank::NextBiome() {
     shark_.cooldown_sec = SharkCooldown();
     whale_pair_ = {};
     for (auto& flash : flashes_) flash.active = false;
+    for (auto& pellet : food_) pellet.active = false;
     replenishing_ = false;
     ESP_LOGI(kTag, "Switched 3D biome -> %s (Fish=%d, Benthic=%d)",
              CurrentBiomeName(), EdibleFishCount(), BenthicCount());
@@ -1313,39 +1314,116 @@ void RealisticTank::TriggerSharkOrSpawn() {
     }
 }
 
+void RealisticTank::EmitFoodNibble(float x, float y, uint16_t color) {
+    EmitBubble(x, y - 2.0f, 1);
+    int emitted = 0;
+    for (auto& p : flashes_) {
+        if (!p.active) {
+            const float ang = RandF(0.0f, 6.283f);
+            const float spd = RandF(10.0f, 32.0f);
+            p = {true, x, y, std::cosf(ang) * spd, std::sinf(ang) * spd,
+                 RandF(0.20f, 0.40f), 0.40f, color};
+            if (++emitted >= 3) break;
+        }
+    }
+}
+
+void RealisticTank::DropFoodAt(int screen_x, int screen_y) {
+    static constexpr uint16_t kPelletColors[] = {
+        gfx::Rgb565(235, 174, 74),
+        gfx::Rgb565(248, 202, 102),
+        gfx::Rgb565(204, 138, 56),
+    };
+    const int count = 7;
+    const float base_z = RandF(232.0f, 298.0f);
+    for (int k = 0; k < count; ++k) {
+        int slot = -1;
+        float oldest_age = -1.0f;
+        int oldest_idx = 0;
+        for (int i = 0; i < kMaxFoodPellets; ++i) {
+            if (!food_[i].active) { slot = i; break; }
+            if (food_[i].age > oldest_age) {
+                oldest_age = food_[i].age;
+                oldest_idx = i;
+            }
+        }
+        if (slot < 0) slot = oldest_idx;
+
+        const float wz = std::clamp(base_z + RandF(-28.0f, 28.0f), 200.0f, 360.0f);
+        const float px = static_cast<float>(screen_x) + RandF(-14.0f, 14.0f);
+        const float py = static_cast<float>(screen_y) + RandF(-8.0f, 8.0f);
+        const float wx = (px - width_ * 0.5f) * (wz / kFocalLen);
+        const float wy = std::clamp((112.0f - py) * (wz / kFocalLen), -58.0f, 76.0f);
+        food_[slot] = {
+            true,
+            wx,
+            wy,
+            wz,
+            RandF(-14.0f, 14.0f),
+            RandF(-8.0f, -2.0f),
+            RandF(0.0f, 6.2831853f),
+            0.0f,
+            false,
+            kPelletColors[esp_random() % 3],
+        };
+    }
+    EmitBubble(static_cast<float>(screen_x) + RandF(-4.0f, 4.0f), static_cast<float>(screen_y), 1);
+    EmitBubble(static_cast<float>(screen_x) + RandF(-6.0f, 6.0f), static_cast<float>(screen_y + 2), 2);
+}
+
+void RealisticTank::UpdateFood(float dt_sec) {
+    const float drag = std::exp(-2.8f * dt_sec);
+    const float sink_blend = std::min(1.0f, dt_sec * 3.0f);
+    for (auto& p : food_) {
+        if (!p.active) continue;
+        p.age += dt_sec;
+        if (p.age > 16.0f) {
+            p.active = false;
+            continue;
+        }
+        if (!p.on_sand) {
+            p.vx *= drag;
+            p.vy += (-13.0f - p.vy) * sink_blend;
+            p.wx += (p.vx + gfx::FastSin(elapsed_sec_ * 2.4f + p.phase) * 4.0f) * dt_sec;
+            p.wy += p.vy * dt_sec;
+            if (p.wy <= -68.0f) {
+                p.wy = -68.0f;
+                p.vx = 0.0f;
+                p.vy = 0.0f;
+                p.on_sand = true;
+            }
+        }
+    }
+}
+
 void RealisticTank::OnTouch(int x, int y) {
     ripple_ = {true, x, y, 4.0f};
+    DropFoodAt(x, y);
+
+    // 投食后让附近鱼群从悬停/巡航迅速响应，错落掉头聚集抢食（若正在躲避鲨鱼则优先逃命）。
     for (auto& f : swimmers_) {
-        if (!f.active || f.being_eaten) continue;
-        const auto proj = Project3D(f.wx, f.wy, f.wz);
-        const float dx = static_cast<float>(proj.sx - x);
-        const float dy = static_cast<float>(proj.sy - y);
-        const float d2 = dx * dx + dy * dy;
-        if (d2 < 85.0f * 85.0f) {
-            const float d = std::sqrt(d2) + 1.0f;
-            const float spd = f.is_jelly ? 32.0f : 105.0f;
-            f.vx = (dx / d) * spd;
-            f.vy = (-dy / d) * (spd * 0.65f);
-            f.vz = RandF(-55.0f, 65.0f);  // 受惊时也会向 3D 深处或浅处四散！
-            f.panic_timer = 0.9f;
-            f.panic_spread_timer = 0.0f;
-            if (!f.is_jelly && !f.is_edible_fish) f.facing_right = f.vx >= 0.0f;
-            PickNewSwimmerTarget(f);
+        if (!f.active || f.being_eaten || f.is_jelly) continue;
+        if (f.panic_timer > 0.0f || f.shark_alert > 0.55f) continue;
+        if (f.cur_speed_mult < 1.15f) {
+            f.cur_speed_mult = RandF(1.20f, 1.48f);
+            f.mood_timer = RandF(2.5f, 4.5f);
+        }
+        if (f.is_edible_fish && f.turn_timer <= 0.0f) {
+            f.turn_cooldown = std::min(f.turn_cooldown, RandF(0.05f, 0.38f));
         }
     }
-    // 触摸沙滩附近惊动螃蟹横跑
+
+    // 螃蟹也会朝投食落点方向慢悠悠聚拢捡食。
+    const float food_wx = (static_cast<float>(x) - width_ * 0.5f) * (270.0f / kFocalLen);
     for (auto& b : benthic_) {
         if (!b.active || b.kind != BenthicKind::kCrab) continue;
-        const auto proj = Project3D(b.wx, -80.0f, b.wz);
-        const int sy = SandFloorScreenY(b.wz);
-        const float dx = static_cast<float>(proj.sx - x);
-        const float dy = static_cast<float>(sy - y);
-        if (dx * dx + dy * dy < 70.0f * 70.0f) {
+        if (std::fabs(b.wx - food_wx) < 120.0f) {
             b.resting = false;
-            b.tx = b.wx + (dx >= 0.0f ? 85.0f : -85.0f);
-            b.action_timer = 1.8f;
+            b.tx = std::clamp(food_wx + RandF(-24.0f, 24.0f), -130.0f, 130.0f);
+            b.action_timer = RandF(3.0f, 5.5f);
         }
     }
+    ESP_LOGI(kTag, "Fed pellets at (%d,%d)", x, y);
 }
 
 /*
@@ -1751,6 +1829,13 @@ void RealisticTank::Update(float dt_sec) {
         UpdateWhalePair(dt_sec);
     }
     UpdateBenthic(dt_sec);
+    UpdateFood(dt_sec);
+
+    // 统计场上是否有活跃鱼食，供鱼群快速判定是否进入聚集抢食模式。
+    bool has_food = false;
+    for (const auto& p : food_) {
+        if (p.active) { has_food = true; break; }
+    }
 
     // 3. 更新 3D 鱼群与水母游动物理
     UpdateSharkThreats(dt_sec);
@@ -1857,7 +1942,49 @@ void RealisticTank::Update(float dt_sec) {
                 }
 
                 const auto traits = GetSpeciesTraits(f.asset_id);
-                const float requested_speed = f.cruise_speed * f.cur_speed_mult * (1.0f + f.shark_alert * 0.18f);
+                // 若场上有活跃鱼食且未受鲨鱼惊吓，搜索附近最合适的鱼食颗粒聚集抢食。
+                int food_idx = -1;
+                if (has_food && f.shark_alert < 0.55f) {
+                    float best_score = 210.0f * 210.0f;
+                    const float mouth_x = f.wx + direction * 10.0f;
+                    for (int p_idx = 0; p_idx < kMaxFoodPellets; ++p_idx) {
+                        const auto& p = food_[p_idx];
+                        if (!p.active) continue;
+                        const float fdx = p.wx - mouth_x;
+                        const float fdy = p.wy - f.wy;
+                        const float fdz = p.wz - f.wz;
+                        const float d2 = fdx * fdx + fdy * fdy + fdz * fdz;
+                        if (d2 < 14.0f * 14.0f) {
+                            // 鱼嘴触到鱼食：吃掉颗粒并冒出小气泡和金色微屑！
+                            const auto fp = Project3D(p.wx, p.wy, p.wz);
+                            EmitFoodNibble(fp.subpixel_x, fp.subpixel_y, p.color);
+                            food_[p_idx].active = false;
+                            continue;
+                        }
+                        // 叠加轻微个体偏好，避免 50 条鱼死盯同一颗颗粒堆叠。
+                        const float pref = 1.0f + 0.18f * static_cast<float>((i + p_idx) % 3);
+                        const float score = d2 * pref;
+                        if (score < best_score) {
+                            best_score = score;
+                            food_idx = p_idx;
+                        }
+                    }
+                    if (food_idx >= 0) {
+                        const auto& target_food = food_[food_idx];
+                        dx = target_food.wx - f.wx;
+                        dy = target_food.wy - f.wy;
+                        dz = target_food.wz - f.wz;
+                        if (f.cur_speed_mult < 1.25f) {
+                            f.cur_speed_mult = 1.32f;
+                            f.mood_timer = std::max(f.mood_timer, 1.5f);
+                        }
+                        if (may_turn && dx * direction < -22.0f) {
+                            turn_requested = true;
+                        }
+                    }
+                }
+                const float requested_speed = f.cruise_speed * f.cur_speed_mult *
+                                              (1.0f + f.shark_alert * 0.18f + (food_idx >= 0 ? 0.25f : 0.0f));
                 if (f.is_edible_fish) UpdateFishPropulsion(f, requested_speed, dt_sec);
                 const float eff_speed = f.is_edible_fish ? f.propulsion_speed : requested_speed;
                 const bool behind = !shark_present || (f.wx - shark_.wx) * shark_.turn_side < 0.0f;
@@ -1867,9 +1994,9 @@ void RealisticTank::Update(float dt_sec) {
                     : 0.0f;
                 const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
                 float des_vx = dx * inv_d * eff_speed;
-                float des_vy = dy * inv_d * (eff_speed * 0.50f) +
+                float des_vy = dy * inv_d * (eff_speed * (food_idx >= 0 ? 0.78f : 0.50f)) +
                                gfx::FastSin(elapsed_sec_ * f.bob_freq + f.bob_phase) * 3.5f;
-                float des_vz = dz * inv_d * (eff_speed * 0.85f);
+                float des_vz = dz * inv_d * (eff_speed * (food_idx >= 0 ? 0.95f : 0.85f));
 
                 // 8 格分桶 Boids：全品种平滑分离，群游品种按半径 70/90 对齐与聚合，独游品种仅分离。
                 constexpr float kMaxNeighborR = 90.0f;
@@ -1957,7 +2084,7 @@ void RealisticTank::Update(float dt_sec) {
                     des_vz += (cz / c_dist) * (pull * 0.85f);
                 }
 
-                const float steer = std::min(1.0f, dt_sec * 2.4f);
+                const float steer = std::min(1.0f, dt_sec * (food_idx >= 0 ? 4.2f : 2.4f));
                 // 巨型鲸鲨母子温顺路过时，附近小鱼会轻轻伴游一小段（绝不被吃）
                 if (whale_pair_.active && f.is_edible_fish) {
                     const float wdx = whale_pair_.mom_wx - f.wx;
@@ -2442,7 +2569,28 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
 void RealisticTank::RenderSmallElements(gfx::Canvas& canvas) const {
     uint16_t* fb = canvas.data();
 
-    // 5.5 3D 浮游阳光微尘（2x2 双线性亚像素 splat，直接内联写帧缓冲）
+    // 5.5 3D 投食颗粒（暖金焦糖色抗锯齿小颗粒，随深度雾化）
+    for (const auto& p : food_) {
+        if (!p.active) continue;
+        const auto fp = Project3D(p.wx, p.wy, p.wz);
+        if (fp.sx < 2 || fp.sx >= width_ - 2 || fp.sy < 12 || fp.sy >= height_ - 4) continue;
+        const uint8_t haze = DepthHaze(p.wz);
+        const uint16_t core_col = gfx::BlendRgb565(p.color, water_haze_color_, haze);
+        const uint16_t rim_col = gfx::BlendRgb565(gfx::Rgb565(132, 82, 28), water_haze_color_, haze);
+        const int px = static_cast<int>(fp.subpixel_x + 0.5f);
+        const int py = static_cast<int>(fp.subpixel_y + 0.5f);
+        uint16_t* row = fb + py * width_;
+        row[px] = core_col;
+        row[px + 1] = gfx::BlendRgb565(row[px + 1], rim_col, 190);
+        fb[(py + 1) * width_ + px] = gfx::BlendRgb565(fb[(py + 1) * width_ + px], rim_col, 190);
+        fb[(py + 1) * width_ + px + 1] = gfx::BlendRgb565(fb[(py + 1) * width_ + px + 1], rim_col, 110);
+        if (fp.scale > 1.0f) {
+            fb[(py - 1) * width_ + px] = gfx::BlendRgb565(fb[(py - 1) * width_ + px], core_col, 130);
+            row[px - 1] = gfx::BlendRgb565(row[px - 1], rim_col, 120);
+        }
+    }
+
+    // 5.6 3D 浮游阳光微尘（2x2 双线性亚像素 splat，直接内联写帧缓冲）
     const uint16_t dust_col = gfx::Rgb565(215, 245, 255);
     const auto splat_add = [&](float sx, float sy, uint16_t col, float alpha_f) {
         const int x0 = static_cast<int>(std::floor(sx));

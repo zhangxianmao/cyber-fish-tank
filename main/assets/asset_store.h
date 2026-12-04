@@ -71,7 +71,22 @@ enum class AssetId : uint16_t {
     kFishPurpleFirefish = 42,
     kFishFlameHawkfish = 43,
 
-    kCount = 44
+    // Aligned crab gait (44..48)
+    kBenthicCrabIdle = 44,
+    kBenthicCrabStep0 = 45,
+    kBenthicCrabStep1 = 46,
+    kBenthicCrabStep2 = 47,
+    kBenthicCrabStep3 = 48,
+
+    // Aligned clam lid positions, closed to fully open (49..54)
+    kBenthicClamBreath0 = 49,
+    kBenthicClamBreath1 = 50,
+    kBenthicClamBreath2 = 51,
+    kBenthicClamBreath3 = 52,
+    kBenthicClamBreath4 = 53,
+    kBenthicClamBreath5 = 54,
+
+    kCount = 55
 };
 
 enum class PixelFormat : uint8_t {

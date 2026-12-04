@@ -171,7 +171,7 @@ def bleed_edge_colors(rgba: np.ndarray, solid_thresh: int = 235, iters: int = 4)
 
 def cutout_white_bg(cell_rgb: np.ndarray, white_thresh: int = 232, sat_thresh: int = 24,
                     remove_interior_white: bool = False, erode_px: int = 0,
-                    fringe_px: int = 2, bleed_rgb: bool = False) -> np.ndarray:
+                    fringe_px: int = 2, bleed_rgb: bool = False, *, trim: bool = True) -> np.ndarray:
     """
     从四周边缘向内 BFS 泛洪消除纯白背景，保护鱼体内部的白色花纹/腹部（如鲨鱼白腹、小丑鱼白条纹）。
     对枝叶/沉木等镂空物体可开启 remove_interior_white 同步抠除内部封闭纯白洞口。
@@ -245,7 +245,8 @@ def cutout_white_bg(cell_rgb: np.ndarray, white_thresh: int = 232, sat_thresh: i
         )
 
     rgba = np.dstack([out_rgb.astype(np.uint8), alpha])
-    rgba = trim_rgba(rgba)
+    if trim:
+        rgba = trim_rgba(rgba)
     if bleed_rgb:
         rgba = bleed_edge_colors(rgba, solid_thresh=240, iters=max(4, fringe_px + 2))
     return rgba
@@ -359,6 +360,110 @@ def split_grid(img: np.ndarray, rows: int, cols: int) -> list[np.ndarray]:
             x1 = ((c + 1) * w) // cols
             cells.append(img[y0:y1, x0:x1])
     return cells
+
+
+def crab_walk_frames(cell: np.ndarray) -> list[np.ndarray]:
+    """从同一张红礁蟹原图烘焙站姿和四个向右横移的姿势。"""
+    rgba = cutout_white_bg(cell, white_thresh=232, sat_thresh=22,
+                           remove_interior_white=True, trim=False)
+    # 坐标对应 benthic_sheet.jpg 的左上格。两侧留出腿尖横移的空间。
+    source = np.pad(rgba, ((0, 0), (13, 14), (0, 0)))
+    width, height = cell.shape[1], cell.shape[0]
+    x, y = np.meshgrid(np.arange(-13, width + 14), np.arange(height))
+
+    def cut_layer(points):
+        inside = np.zeros(x.shape, dtype=bool)
+        for (x0, y0), (x1, y1) in zip(points, points[1:] + points[:1]):
+            if y0 != y1:
+                crossing = x0 + (y - y0) * ((x1 - x0) / (y1 - y0))
+                inside ^= ((y0 > y) != (y1 > y)) & (x < crossing)
+        return np.where(inside[..., None], source, 0).astype(np.uint8)
+
+    def sample_layer(layer, source_x, source_y):
+        src_x = np.clip(np.rint(source_x + 13).astype(int), 0, source.shape[1] - 1)
+        src_y = np.clip(np.rint(source_y).astype(int), 0, height - 1)
+        return layer[src_y, src_x]
+
+    body = cut_layer(((0, 0), (421, 0), (421, 213), (329, 213), (304, 218),
+                      (274, 233), (248, 250), (172, 250), (150, 233), (120, 218),
+                      (91, 213), (0, 213)))
+    # 走动时把双钳向内收低，钳根和蟹壳留在原位；站姿沿用原图的举钳姿势。
+    claw_points = ((0, 0), (181, 0), (181, 119), (170, 129), (150, 142),
+                   (137, 158), (130, 174), (129, 187), (0, 189))
+    moving_body = body.copy()
+    tucked_claws = []
+    claw_root_y = 185
+    claw_y = claw_root_y + np.minimum(y - claw_root_y, 0) / 0.76 + np.maximum(y - claw_root_y, 0)
+    claw_shift = 22 * np.clip((claw_root_y - claw_y) / 96, 0.0, 1.0)
+    for inward in (1, -1):
+        points = claw_points if inward == 1 else tuple((width - px, py) for px, py in claw_points)
+        claw = cut_layer(points)
+        moving_body[claw[..., 3] > 0] = 0
+        tucked_claws.append(sample_layer(claw, x - inward * claw_shift, claw_y))
+    for claw in tucked_claws:
+        np.copyto(moving_body, claw, where=(moving_body[..., 3:4] == 0) & (claw[..., 3:4] > 0))
+
+    # 按远到近切出左侧三条可见的步足，右侧复用同一只蟹的腿部纹理。
+    legs = (
+        (225, 305, ((160, 219), (130, 213), (82, 213), (48, 235), (22, 265),
+                    (17, 310), (31, 311), (53, 274), (84, 238), (160, 240))),
+        (238, 342, ((171, 231), (111, 225), (74, 231), (58, 253), (45, 292),
+                    (47, 331), (60, 350), (71, 347), (66, 307), (88, 259),
+                    (122, 253), (174, 248))),
+        (239, 341, ((179, 228), (147, 229), (113, 241), (103, 250), (101, 282),
+                    (107, 310), (135, 343), (154, 347), (158, 339), (129, 310),
+                    (126, 278), (127, 260), (157, 256), (180, 242))),
+    )
+    layers = [(root_y, tip_y, cut_layer(points)) for root_y, tip_y, points in legs]
+    # 支撑脚随身体横移相对向后扫，另一组向前抬脚；两次换重都有落地帧。
+    poses = (
+        ((0, 0), (0, 0)),
+        ((27, 0), (-27, 0)),
+        ((0, 0), (0, 34)),
+        ((-27, 0), (27, 0)),
+        ((0, 34), (0, 0)),
+    )
+    frames = []
+    for index, pose in enumerate(poses):
+        frame = np.zeros_like(source)
+        for side in (0, 1):
+            for leg_index, (root_y, tip_y, layer) in enumerate(layers):
+                slide, lift = pose[(leg_index + side) % 2]
+                scale_y = 1.0 - lift / (tip_y - root_y)
+                source_y = root_y + np.where(y > root_y, (y - root_y) / scale_y, y - root_y)
+                weight = np.clip((source_y - root_y) / (tip_y - root_y), 0.0, 1.0)
+                source_x = x - slide * weight
+                if side:
+                    source_x = width - 1 - source_x
+                leg = sample_layer(layer, source_x, source_y)
+                np.copyto(frame, leg, where=leg[..., 3:4] > 0)
+        pose_body = body if index == 0 else moving_body
+        np.copyto(frame, pose_body, where=pose_body[..., 3:4] > 0)
+        # 统一 448x280 画布，缩至 32x20 时脚端靠画布底部，以底边对齐沙面。
+        frames.append(frame[70:350])
+    return frames
+
+
+def clam_breath_frames(cell: np.ndarray) -> list[np.ndarray]:
+    """从同一只张口贝壳生成六档开合，下壳始终贴在同一位置。"""
+    rgba = cutout_white_bg(cell, white_thresh=232, sat_thresh=22, trim=False)
+    x = np.arange(rgba.shape[1])
+    y = np.arange(rgba.shape[0])[:, None]
+    # benthic_sheet.jpg 中下格的上下唇走向，嘴角处收小位移。
+    lip_x = (42, 55, 82, 115, 158, 211, 262, 311, 351, 373, 380)
+    upper = np.interp(x, lip_x, (214, 211, 206, 197, 188, 177, 174, 167, 164, 165, 171))
+    lower = np.interp(x, lip_x, (215, 239, 239, 250, 249, 247, 236, 226, 210, 205, 174))
+    gap = lower - upper
+    frames = []
+    for opening in np.linspace(0.0, 1.0, 6):
+        shift = (1.0 - opening) * gap * 0.96
+        lid = upper + shift
+        # 上盖向下转，唇间随之收窄。下唇以下的像素保持原位。
+        mouth_y = upper + (y - lid) / (1.0 - 0.96 * (1.0 - opening))
+        source_y = np.where(y <= lid, y - shift, np.where(y >= lower, y, mouth_y))
+        rows = np.clip(np.rint(source_y).astype(int), 0, rgba.shape[0] - 1)
+        frames.append(rgba[rows, x][84:336, 28:392])
+    return frames
 
 
 def main():
@@ -524,6 +629,18 @@ def main():
         if is_fish:
             add_sprite_rgba(aid, f"{name}_L0", rgba, mw * 2, mh * 2,
                             native_alpha=True, sharpen=False, mip_level=1, dither=False)
+
+    crab_names = ("BENTHIC_CRAB_IDLE", "BENTHIC_CRAB_STEP_0", "BENTHIC_CRAB_STEP_1",
+                  "BENTHIC_CRAB_STEP_2", "BENTHIC_CRAB_STEP_3")
+    for aid, (name, rgba) in enumerate(zip(crab_names, crab_walk_frames(benthic_v1[0])), start=44):
+        add_sprite_rgba(aid, name, rgba, 32, 20, native_alpha=True, sharpen=True)
+        add_sprite_rgba(aid, f"{name}_L0", rgba, 64, 40, native_alpha=True, mip_level=1)
+
+    for frame, rgba in enumerate(clam_breath_frames(benthic_v1[4])):
+        aid = 49 + frame
+        name = f"BENTHIC_CLAM_BREATH_{frame}"
+        add_sprite_rgba(aid, name, rgba, 26, 18, native_alpha=True, sharpen=True)
+        add_sprite_rgba(aid, f"{name}_L0", rgba, 52, 36, native_alpha=True, mip_level=1)
 
     # 写入二进制包 aquarium.pak
     header_size = 8 + len(records) * 16

@@ -199,6 +199,8 @@ private:
         float phase;
     };
 
+    enum class ClamPhase : uint8_t { kClosed, kOpening, kOpen, kClosing };
+
     // 沙滩 3D 底栖生物（螃蟹、海螺、开合贝壳、海星，均不被鲨鱼捕食）
     struct Benthic {
         bool active = false;
@@ -212,11 +214,14 @@ private:
         bool facing_right = true;
         float move_speed = 4.0f;
         float action_timer = 3.0f;
-        float anim_phase = 0.0f;
+        float crab_gait_phase = 0.0f;
+        float crab_escape_timer = 0.0f;
         float life_sec = 0.0f;
         float max_life_sec = 60.0f;
+        ClamPhase clam_phase = ClamPhase::kClosed;
+        uint8_t clam_frame = 0;
+        bool use_hires = false;
         bool resting = false;
-        bool clam_open = false;
         bool leaving = false;
     };
 
@@ -315,7 +320,7 @@ private:
     void RenderSmallElements(gfx::Canvas& canvas) const;
     static void RenderWorkerTask(void* arg);
 
-    struct CachedFishTexture {
+    struct CachedSpriteTexture {
         uint32_t* alpha_blocks = nullptr;
         const uint32_t* expanded_colors = nullptr;
     };
@@ -326,9 +331,9 @@ private:
     int SandFloorScreenY(float wz) const;
 
     void RebuildSceneBackdrop();
-    void ClearFishTextureCache();
-    void CacheFishTextures();
-    size_t CacheFishTexture(const assets::Asset* asset, CachedFishTexture& dst, uint32_t memory_caps);
+    void ClearSpriteTextureCache();
+    void CacheSceneTextures();
+    size_t CacheSpriteTexture(const assets::Asset* asset, CachedSpriteTexture& dst, uint32_t memory_caps);
     void PopulateInitialEcosystem();
     bool SpawnEdibleFish(assets::AssetId id, FishSpawn spawn);
     bool SpawnAmbientCreature(assets::AssetId id, bool from_edge);
@@ -343,6 +348,10 @@ private:
     void PopulateInitialBenthic();
     bool SpawnBenthic(BenthicKind kind, bool from_edge);
     void UpdateBenthic(float dt_sec);
+    static float BenthicScale(float wz);
+    void UpdateClam(Benthic& clam);
+    void StartCrabEscape(Benthic& crab, float dx, float duration);
+    void UpdateCrabMotion(Benthic& crab, float dt_sec);
 
     void UpdateShark(float dt_sec);
     void StartSharkRaid();
@@ -386,8 +395,8 @@ private:
     float elapsed_sec_ = 0.0f;
 
     uint16_t* baked_bg_ = nullptr;
-    CachedFishTexture fish_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
-    CachedFishTexture fish_hires_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
+    CachedSpriteTexture sprite_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
+    CachedSpriteTexture sprite_hires_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
     uint16_t water_haze_color_ = 0;
     uint16_t floor_shadow_color_ = 0;
 

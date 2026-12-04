@@ -18,6 +18,27 @@ constexpr const char* kTag = "RealTank3D";
 constexpr float kSharkSpriteHalfWidth = 56.0f;
 constexpr float kMinFishForwardSpeed = 2.4f;
 constexpr float kSpriteProjectionScale = 1.12f;
+constexpr float kBenthicSpriteScale = 0.92f;
+constexpr assets::AssetId kCrabFrames[] = {
+    assets::AssetId::kBenthicCrabIdle,
+    assets::AssetId::kBenthicCrabStep0, assets::AssetId::kBenthicCrabStep1,
+    assets::AssetId::kBenthicCrabStep2, assets::AssetId::kBenthicCrabStep3,
+};
+constexpr assets::AssetId kClamFrames[] = {
+    assets::AssetId::kBenthicClamBreath0, assets::AssetId::kBenthicClamBreath1,
+    assets::AssetId::kBenthicClamBreath2, assets::AssetId::kBenthicClamBreath3,
+    assets::AssetId::kBenthicClamBreath4, assets::AssetId::kBenthicClamBreath5,
+};
+constexpr int kCrabStepCount = std::size(kCrabFrames) - 1;
+constexpr int kClamLastFrame = std::size(kClamFrames) - 1;
+constexpr float kCrabStride = 8.0f;
+constexpr float kCrabPatrolDepthRange = 30.0f;
+constexpr float kClamOpeningSec = 0.95f;
+constexpr float kClamClosingSec = 1.20f;
+
+bool UseHiResSprite(bool use_hires, float scale) {
+    return use_hires ? scale >= 0.95f : scale > 1.15f;
+}
 
 /*
  * 函数名称：QuantizeEffectTime
@@ -208,7 +229,7 @@ RealisticTank::~RealisticTank() {
         vSemaphoreDelete(worker_done_sem_);
         worker_done_sem_ = nullptr;
     }
-    ClearFishTextureCache();
+    ClearSpriteTextureCache();
     if (baked_bg_) {
         heap_caps_free(baked_bg_);
         baked_bg_ = nullptr;
@@ -436,25 +457,25 @@ assets::AssetId RealisticTank::PickEdibleFishAsset() const {
     return pick < species.size() ? species[pick] : bias[pick - species.size()];
 }
 
-void RealisticTank::ClearFishTextureCache() {
-    for (auto& texture : fish_textures_) {
+void RealisticTank::ClearSpriteTextureCache() {
+    for (auto& texture : sprite_textures_) {
         if (texture.alpha_blocks) heap_caps_free(texture.alpha_blocks);
         texture = {};
     }
-    for (auto& texture : fish_hires_textures_) {
+    for (auto& texture : sprite_hires_textures_) {
         if (texture.alpha_blocks) heap_caps_free(texture.alpha_blocks);
         texture = {};
     }
 }
 
 /*
- * 函数名称：RealisticTank::CacheFishTexture
+ * 函数名称：RealisticTank::CacheSpriteTexture
  * 输入参数：asset，待缓存纹理资源；dst，缓存槽位；memory_caps，缓存内存能力
  * 返回参数：成功分配的字节数，未缓存时为 0
  * 功能介绍：为带透明度的像素构建采样缓存
  * 使用说明：初始化或切缸时调用，调用前该槽位尚未缓存
  */
-size_t RealisticTank::CacheFishTexture(const assets::Asset* asset, CachedFishTexture& dst,
+size_t RealisticTank::CacheSpriteTexture(const assets::Asset* asset, CachedSpriteTexture& dst,
                                        uint32_t memory_caps)
 {
     if (!asset || !asset->alpha || asset->width == 0 || asset->height == 0)
@@ -476,15 +497,15 @@ size_t RealisticTank::CacheFishTexture(const assets::Asset* asset, CachedFishTex
 }
 
 /*
- * 函数名称：RealisticTank::CacheFishTextures
+ * 函数名称：RealisticTank::CacheSceneTextures
  * 输入参数：无
  * 返回参数：无
- * 功能介绍：刷新本缸 L1（SRAM）与 L0（PSRAM）鱼纹理及海水缸鲨鱼纹理缓存
+ * 功能介绍：刷新鱼群、鲨鱼和底栖动画的纹理采样缓存
  * 使用说明：初始化或切缸后、渲染前调用
  */
-void RealisticTank::CacheFishTextures()
+void RealisticTank::CacheSceneTextures()
 {
-    ClearFishTextureCache();
+    ClearSpriteTextureCache();
     auto& store = assets::AssetStore::GetInstance();
     const auto species = EdibleFishSpecies(biome_);
     unsigned cached_count = 0;
@@ -494,12 +515,12 @@ void RealisticTank::CacheFishTextures()
     for (const auto id : species)
     {
         const size_t idx = static_cast<size_t>(id);
-        const size_t bytes = CacheFishTexture(store.Get(id), fish_textures_[idx], MALLOC_CAP_INTERNAL);
+        const size_t bytes = CacheSpriteTexture(store.Get(id), sprite_textures_[idx], MALLOC_CAP_INTERNAL);
         cached_count += bytes != 0;
         cached_bytes += bytes;
 
         const size_t hbytes =
-            CacheFishTexture(store.GetHiRes(id), fish_hires_textures_[idx], MALLOC_CAP_SPIRAM);
+            CacheSpriteTexture(store.GetHiRes(id), sprite_hires_textures_[idx], MALLOC_CAP_SPIRAM);
         hires_count += hbytes != 0;
         hires_bytes += hbytes;
     }
@@ -508,25 +529,40 @@ void RealisticTank::CacheFishTextures()
              hires_count, static_cast<unsigned>(species.size()), static_cast<unsigned>(hires_bytes));
     if (biome_ == BiomeMode::kMarineReef)
     {
-        size_t shark_bytes = CacheFishTexture(
+        size_t shark_bytes = CacheSpriteTexture(
             store.Get(assets::AssetId::kSharkCruise),
-            fish_textures_[static_cast<size_t>(assets::AssetId::kSharkCruise)], MALLOC_CAP_SPIRAM);
-        shark_bytes += CacheFishTexture(
+            sprite_textures_[static_cast<size_t>(assets::AssetId::kSharkCruise)], MALLOC_CAP_SPIRAM);
+        shark_bytes += CacheSpriteTexture(
             store.Get(assets::AssetId::kSharkBite),
-            fish_textures_[static_cast<size_t>(assets::AssetId::kSharkBite)], MALLOC_CAP_SPIRAM);
-        size_t shark_hires_bytes = CacheFishTexture(
+            sprite_textures_[static_cast<size_t>(assets::AssetId::kSharkBite)], MALLOC_CAP_SPIRAM);
+        size_t shark_hires_bytes = CacheSpriteTexture(
             store.GetHiRes(assets::AssetId::kSharkCruise),
-            fish_hires_textures_[static_cast<size_t>(assets::AssetId::kSharkCruise)], MALLOC_CAP_SPIRAM);
-        shark_hires_bytes += CacheFishTexture(
+            sprite_hires_textures_[static_cast<size_t>(assets::AssetId::kSharkCruise)], MALLOC_CAP_SPIRAM);
+        shark_hires_bytes += CacheSpriteTexture(
             store.GetHiRes(assets::AssetId::kSharkBite),
-            fish_hires_textures_[static_cast<size_t>(assets::AssetId::kSharkBite)], MALLOC_CAP_SPIRAM);
+            sprite_hires_textures_[static_cast<size_t>(assets::AssetId::kSharkBite)], MALLOC_CAP_SPIRAM);
         ESP_LOGI(kTag, "Shark texture cache in PSRAM: L1 %u B | L0 %u B",
                  static_cast<unsigned>(shark_bytes), static_cast<unsigned>(shark_hires_bytes));
     }
+
+    // 底栖动画每个姿势都缓存两级，放入 PSRAM 以保留鱼群的内部 SRAM 预算。
+    size_t benthic_bytes = 0;
+    size_t benthic_hires_bytes = 0;
+    for (const auto frames : {std::span<const assets::AssetId>{kCrabFrames},
+                              std::span<const assets::AssetId>{kClamFrames}}) {
+        for (const auto id : frames) {
+            const auto idx = static_cast<size_t>(id);
+            benthic_bytes += CacheSpriteTexture(store.Get(id), sprite_textures_[idx], MALLOC_CAP_SPIRAM);
+            benthic_hires_bytes += CacheSpriteTexture(store.GetHiRes(id), sprite_hires_textures_[idx],
+                                                      MALLOC_CAP_SPIRAM);
+        }
+    }
+    ESP_LOGI(kTag, "Benthic texture cache in PSRAM: L1 %u B | L0 %u B",
+             static_cast<unsigned>(benthic_bytes), static_cast<unsigned>(benthic_hires_bytes));
 }
 
 void RealisticTank::PopulateInitialEcosystem() {
-    CacheFishTextures();
+    CacheSceneTextures();
     for (auto& s : swimmers_) s.active = false;
 
     // 1. 各鱼种先在画面内出现一条，其余鱼随机散布在含左右延展区的水域。
@@ -818,8 +854,7 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
     }
     // 近景使用 2x L0、远景使用 1x L1，在 [0.95, 1.15] 区间做滞回防止频繁切换。
     const float eff_scale = (kFocalLen / std::max(kNearZ, f.wz)) * f.base_scale;
-    if (!f.use_hires && eff_scale > 1.15f) f.use_hires = true;
-    else if (f.use_hires && eff_scale < 0.95f) f.use_hires = false;
+    f.use_hires = UseHiResSprite(f.use_hires, eff_scale);
     if (f.being_eaten) return;
 
     const float horizontal_speed = std::sqrt(horizontal_sq);
@@ -852,6 +887,10 @@ void RealisticTank::PopulateInitialBenthic() {
     SpawnBenthic(BenthicKind::kStarfish, false);
 }
 
+float RealisticTank::BenthicScale(float wz) {
+    return (kFocalLen / wz) * kSpriteProjectionScale * kBenthicSpriteScale;
+}
+
 bool RealisticTank::SpawnBenthic(BenthicKind kind, bool from_edge) {
     int slot = -1;
     for (int i = 0; i < kMaxBenthic; ++i) {
@@ -864,10 +903,11 @@ bool RealisticTank::SpawnBenthic(BenthicKind kind, bool from_edge) {
     b.active = true;
     b.kind = kind;
     b.wz = RandF(215.0f, 400.0f);
+    b.use_hires = BenthicScale(b.wz) > 1.05f;
     b.facing_right = (esp_random() & 1U) == 0;
     const float half_vis = (width_ * 0.5f) * (b.wz / kFocalLen);
 
-    if (from_edge) {
+    if (from_edge && kind != BenthicKind::kClam) {
         b.wx = b.facing_right ? (-half_vis - 24.0f) : (half_vis + 24.0f);
     } else {
         // 避开左右最角落的大石头，主要在中景白沙滩上活动
@@ -892,7 +932,6 @@ bool RealisticTank::SpawnBenthic(BenthicKind kind, bool from_edge) {
             b.max_life_sec = RandF(90.0f, 150.0f);
             b.action_timer = RandF(5.0f, 13.0f);
             b.resting = true;
-            b.clam_open = false;
             break;
         case BenthicKind::kStarfish:
             b.move_speed = RandF(0.8f, 1.6f);    // 海星极缓慢挪动
@@ -903,9 +942,113 @@ bool RealisticTank::SpawnBenthic(BenthicKind kind, bool from_edge) {
     }
 
     b.tx = RandF(-half_vis * 0.78f, half_vis * 0.78f);
-    b.tz = RandF(215.0f, 400.0f);
-    b.anim_phase = RandF(0.0f, 6.28f);
+    if (kind == BenthicKind::kCrab) {
+        b.tz = std::clamp(b.wz + RandF(-kCrabPatrolDepthRange, kCrabPatrolDepthRange), 210.0f, 405.0f);
+        b.facing_right = b.tx >= b.wx;
+    } else {
+        b.tz = RandF(215.0f, 400.0f);
+    }
     return true;
+}
+
+void RealisticTank::UpdateClam(Benthic& clam) {
+    if (clam.action_timer <= 0.0f) {
+        switch (clam.clam_phase) {
+            case ClamPhase::kClosed:
+                clam.clam_phase = ClamPhase::kOpening;
+                clam.action_timer += kClamOpeningSec;
+                break;
+            case ClamPhase::kOpening: {
+                clam.clam_phase = ClamPhase::kOpen;
+                clam.action_timer += RandF(2.2f, 3.6f);
+                const auto proj = Project3D(clam.wx, -80.0f, clam.wz);
+                const float mouth_y = SandFloorScreenY(clam.wz) - 8.0f * BenthicScale(clam.wz);
+                EmitBubble(proj.subpixel_x, mouth_y, 1);
+                EmitBubble(proj.subpixel_x + 2.0f, mouth_y - 3.0f, 2);
+                break;
+            }
+            case ClamPhase::kOpen:
+                clam.clam_phase = ClamPhase::kClosing;
+                clam.action_timer += kClamClosingSec;
+                break;
+            case ClamPhase::kClosing:
+                clam.clam_phase = ClamPhase::kClosed;
+                clam.action_timer += RandF(7.0f, 16.0f);
+                break;
+        }
+    }
+
+    float opening = 0.0f;
+    switch (clam.clam_phase) {
+        case ClamPhase::kClosed: break;
+        case ClamPhase::kOpening: opening = 1.0f - clam.action_timer / kClamOpeningSec; break;
+        case ClamPhase::kOpen: opening = 1.0f; break;
+        case ClamPhase::kClosing: opening = clam.action_timer / kClamClosingSec; break;
+    }
+    opening = std::clamp(opening, 0.0f, 1.0f);
+    const float eased = opening * opening * (3.0f - 2.0f * opening);
+    clam.clam_frame = static_cast<uint8_t>(eased * kClamLastFrame + 0.5f);
+}
+
+void RealisticTank::StartCrabEscape(Benthic& crab, float dx, float duration) {
+    if (crab.leaving) return;
+    const float edge = (width_ * 0.5f) * (crab.wz / kFocalLen) + 24.0f;
+    crab.tx = std::clamp(crab.wx + dx, -edge, edge);
+    crab.tz = crab.wz;
+    crab.resting = false;
+    crab.crab_escape_timer = std::max(crab.crab_escape_timer, duration);
+    crab.action_timer = crab.crab_escape_timer;
+}
+
+void RealisticTank::UpdateCrabMotion(Benthic& crab, float dt_sec) {
+    const bool escaping = crab.crab_escape_timer > 0.0f;
+    float target_vx = 0.0f;
+    float target_vz = 0.0f;
+    if (!crab.resting) {
+        const float dx = crab.tx - crab.wx;
+        const float dz = crab.tz - crab.wz;
+        const float dist = std::sqrt(dx * dx + dz * dz);
+        if (dist <= 3.0f) {
+            if (crab.leaving) {
+                crab.active = false;
+                return;
+            }
+            crab.resting = true;
+            crab.crab_escape_timer = 0.0f;
+            crab.action_timer = RandF(2.5f, 6.0f);
+        } else {
+            const float speed = std::min(crab.move_speed * (escaping ? 1.85f : 1.0f), dist * 5.0f);
+            target_vx = dx * (speed / dist);
+            target_vz = dz * (speed / dist) * 0.45f;
+        }
+    }
+
+    const float dvx = target_vx - crab.vx;
+    const float dvz = target_vz - crab.vz;
+    const float dv = std::sqrt(dvx * dvx + dvz * dvz);
+    const float accel = escaping ? 180.0f : 95.0f;
+    const float blend = dv > 0.0f ? std::min(1.0f, accel * dt_sec / dv) : 1.0f;
+    crab.vx = (blend < 1.0f) ? crab.vx + dvx * blend : target_vx;
+    crab.vz = (blend < 1.0f) ? crab.vz + dvz * blend : target_vz;
+
+    const float old_z = crab.wz;
+    const float step_x = crab.vx * dt_sec;
+    crab.wx += step_x;
+    crab.wz = std::clamp(old_z + crab.vz * dt_sec, 200.0f, 415.0f);
+    crab.use_hires = UseHiResSprite(crab.use_hires, BenthicScale(crab.wz));
+    if (std::fabs(crab.vx) > 1.0f) crab.facing_right = crab.vx > 0.0f;
+
+    // 纵深移动在屏幕上的位移较小，横向支撑脚按沙面实际位移换帧。
+    const float step_z = (crab.wz - old_z) * 0.28f;
+    const float travel = std::sqrt(step_x * step_x + step_z * step_z);
+    if (crab.vx == 0.0f && crab.vz == 0.0f) {
+        crab.crab_gait_phase = 0.0f;
+    } else {
+        crab.crab_gait_phase += travel * (kCrabStepCount / kCrabStride);
+        if (crab.crab_gait_phase >= kCrabStepCount) {
+            crab.crab_gait_phase = std::fmod(crab.crab_gait_phase, static_cast<float>(kCrabStepCount));
+        }
+    }
 }
 
 void RealisticTank::UpdateBenthic(float dt_sec) {
@@ -928,6 +1071,8 @@ void RealisticTank::UpdateBenthic(float dt_sec) {
         if (!b.active) continue;
         b.life_sec += dt_sec;
         b.action_timer -= dt_sec;
+        const bool is_crab = b.kind == BenthicKind::kCrab;
+        if (is_crab) b.crab_escape_timer = std::max(0.0f, b.crab_escape_timer - dt_sec);
 
         const float half_vis = (width_ * 0.5f) * (b.wz / kFocalLen);
 
@@ -937,31 +1082,18 @@ void RealisticTank::UpdateBenthic(float dt_sec) {
             BenthicCount() > 5) {
             b.leaving = true;
             b.resting = false;
+            b.crab_escape_timer = 0.0f;
             b.tx = (b.wx >= 0.0f) ? (half_vis + 48.0f) : (-half_vis - 48.0f);
             b.tz = b.wz;
         }
 
         if (b.kind == BenthicKind::kClam) {
-            // 贝壳周期性缓慢张开翡翠唇吐泡泡，再缓缓闭合
-            if (b.action_timer <= 0.0f) {
-                b.clam_open = !b.clam_open;
-                if (b.clam_open) {
-                    b.action_timer = RandF(2.2f, 3.6f);
-                    const auto proj = Project3D(b.wx, -80.0f, b.wz);
-                    const int sy = SandFloorScreenY(b.wz) - 6;
-                    EmitBubble(static_cast<float>(proj.sx), static_cast<float>(sy), 1);
-                    EmitBubble(static_cast<float>(proj.sx + 2), static_cast<float>(sy - 3), 2);
-                } else {
-                    b.action_timer = RandF(7.0f, 16.0f);
-                    // 极缓慢微调一点沙床位置
-                    b.wx += RandF(-4.0f, 4.0f);
-                }
-            }
+            UpdateClam(b);
             continue;
         }
 
         // 螃蟹若感知到大白鲨贴底掠过或其地面阴影覆盖过来，机警横向快跑躲开（鲨鱼不吃螃蟹）
-        if (b.kind == BenthicKind::kCrab && shark_.state != SharkState::kHidden) {
+        if (is_crab && !b.leaving && shark_.state != SharkState::kHidden) {
             const float dx = b.wx - shark_.wx;
             const float dz = b.wz - shark_.wz;
             bool threatened = (shark_.wy < -12.0f && dx * dx + dz * dz < 120.0f * 120.0f);
@@ -978,26 +1110,31 @@ void RealisticTank::UpdateBenthic(float dt_sec) {
                 threatened = (nx * nx + ny * ny) < 1.0f;
             }
             if (threatened) {
-                b.resting = false;
-                b.tx = b.wx + (dx >= 0.0f ? 95.0f : -95.0f);
-                b.action_timer = 1.6f;
+                StartCrabEscape(b, dx >= 0.0f ? 95.0f : -95.0f, 1.6f);
             }
         }
 
         if (!b.leaving && b.action_timer <= 0.0f) {
             b.resting = !b.resting;
             if (b.resting) {
-                b.action_timer = (b.kind == BenthicKind::kCrab) ? RandF(1.6f, 4.2f)
-                                                                : RandF(4.0f, 10.0f);
-                b.vx *= 0.2f;
-                b.vz *= 0.2f;
+                b.action_timer = is_crab ? RandF(1.6f, 4.2f) : RandF(4.0f, 10.0f);
+                if (!is_crab) {
+                    b.vx *= 0.2f;
+                    b.vz *= 0.2f;
+                }
             } else {
-                b.action_timer = (b.kind == BenthicKind::kCrab) ? RandF(2.0f, 4.5f)
-                                                                : RandF(6.0f, 14.0f);
-                b.tz = RandF(210.0f, 405.0f);
+                b.action_timer = is_crab ? RandF(2.0f, 4.5f) : RandF(6.0f, 14.0f);
+                b.tz = is_crab
+                    ? std::clamp(b.wz + RandF(-kCrabPatrolDepthRange, kCrabPatrolDepthRange), 210.0f, 405.0f)
+                    : RandF(210.0f, 405.0f);
                 const float hv = (width_ * 0.5f) * (b.tz / kFocalLen);
                 b.tx = RandF(-hv * 0.78f, hv * 0.78f);
             }
+        }
+
+        if (is_crab) {
+            UpdateCrabMotion(b, dt_sec);
+            continue;
         }
 
         if (!b.resting) {
@@ -1012,9 +1149,6 @@ void RealisticTank::UpdateBenthic(float dt_sec) {
                 b.wz = std::clamp(b.wz + b.vz * dt_sec, 200.0f, 415.0f);
                 if (std::fabs(b.vx) > 0.4f) {
                     b.facing_right = (b.vx > 0.0f);
-                }
-                if (b.kind == BenthicKind::kCrab) {
-                    b.anim_phase += dt_sec * 12.0f;  // 螃蟹腿部碎步交替
                 }
             } else {
                 if (b.leaving) {
@@ -1200,9 +1334,7 @@ void RealisticTank::TriggerBiteShockwave(float bx, float by, float bz) {
         const float dx = b.wx - bx;
         const float dz = b.wz - bz;
         if (dx * dx + dz * dz < 160.0f * 160.0f) {
-            b.resting = false;
-            b.tx = b.wx + (dx >= 0.0f ? 110.0f : -110.0f);
-            b.action_timer = 2.0f;
+            StartCrabEscape(b, dx >= 0.0f ? 110.0f : -110.0f, 2.0f);
         }
     }
     ESP_LOGI(kTag, "Bite shockwave startled %d nearby fish!", startled);
@@ -1449,9 +1581,11 @@ void RealisticTank::OnTouch(int x, int y) {
     const float food_wx = (static_cast<float>(x) - width_ * 0.5f) * (270.0f / kFocalLen);
     for (auto& b : benthic_) {
         if (!b.active || b.kind != BenthicKind::kCrab) continue;
+        if (b.leaving || b.crab_escape_timer > 0.0f) continue;
         if (std::fabs(b.wx - food_wx) < 120.0f) {
             b.resting = false;
             b.tx = std::clamp(food_wx + RandF(-24.0f, 24.0f), -130.0f, 130.0f);
+            b.tz = b.wz;
             b.action_timer = RandF(3.0f, 5.5f);
         }
     }
@@ -2512,22 +2646,30 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
             const int sy = SandFloorScreenY(b.wz);
 
             assets::AssetId aid = assets::AssetId::kBenthicCrab0;
+            assets::AssetId aligned_aid = assets::AssetId::kCount;
             bool flip = false;
-            float b_scale = proj.scale * 0.92f;
+            const float b_scale = proj.scale * kBenthicSpriteScale;
             if (b.kind == BenthicKind::kCrab) {
-                const bool step1 = (!b.resting) && (std::sinf(b.anim_phase) > 0.0f);
-                aid = step1 ? assets::AssetId::kBenthicCrab1 : assets::AssetId::kBenthicCrab0;
+                const bool moving = b.vx != 0.0f || b.vz != 0.0f;
+                const int step = static_cast<int>(b.crab_gait_phase);
+                aligned_aid = kCrabFrames[moving ? step + 1 : 0];
+                aid = moving && step >= kCrabStepCount / 2 ? assets::AssetId::kBenthicCrab1
+                                                           : assets::AssetId::kBenthicCrab0;
                 flip = !b.facing_right;
             } else if (b.kind == BenthicKind::kConch) {
                 aid = assets::AssetId::kBenthicConch;
                 flip = !b.facing_right;
             } else if (b.kind == BenthicKind::kClam) {
-                aid = b.clam_open ? assets::AssetId::kBenthicClamOpen : assets::AssetId::kBenthicClamClosed;
+                aligned_aid = kClamFrames[b.clam_frame];
+                aid = b.clam_frame > kClamLastFrame / 2 ? assets::AssetId::kBenthicClamOpen
+                                                       : assets::AssetId::kBenthicClamClosed;
             } else {
                 aid = assets::AssetId::kBenthicStarfish;
             }
 
-            const auto* a = store.Get(aid);
+            const auto* aligned = store.Get(aligned_aid);
+            const bool ground_aligned = aligned && aligned->alpha;
+            const auto* a = ground_aligned ? aligned : store.Get(aid);
             if (a && a->rgb565 && a->alpha) {
                 // 底栖生物紧贴沙滩的小接触阴影
                 const int srx = std::max(5, static_cast<int>(a->width * b_scale * 0.45f));
@@ -2537,11 +2679,28 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
 
                 // 绘制在沙床上，与全场景共用统一深度雾化曲线
                 const uint8_t haze = DepthHaze(b.wz);
-                const int center_y = sy - static_cast<int>(a->height * b_scale * 0.36f);
-                canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,
-                                    proj.sx, center_y, flip, 0.0f, 0.0f,
-                                    b_scale, b_scale, water_haze_color_, haze, 0.0f,
-                                    false, clip_y0, clip_y1);
+                if (ground_aligned) {
+                    const auto* hires = b.use_hires ? store.GetHiRes(aligned_aid) : nullptr;
+                    const bool use_hires = hires && hires->alpha;
+                    const auto* src = use_hires ? hires : a;
+                    const auto idx = static_cast<size_t>(aligned_aid);
+                    const auto& texture = use_hires ? sprite_hires_textures_[idx] : sprite_textures_[idx];
+                    // 以原始投影大小固定画布底边，1x/2x 与动画各帧共用同一沙面锚点。
+                    const float center_y = sy + 0.5f - a->height * b_scale * 0.5f;
+                    const float sx = b_scale * a->width / src->width;
+                    const float sy_scale = b_scale * a->height / src->height;
+                    canvas.BlitFish(src->rgb565, src->alpha, src->width, src->height,
+                                    proj.subpixel_x, center_y, flip ? -1.0f : 1.0f,
+                                    0.0f, 0.0f, sx, sy_scale, water_haze_color_, haze, 0.0f,
+                                    texture.alpha_blocks, texture.expanded_colors,
+                                    0.0f, 0.0f, 0.0f, 128, 128, clip_y0, clip_y1);
+                } else {
+                    const int center_y = sy - static_cast<int>(a->height * b_scale * 0.36f);
+                    canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,
+                                        proj.sx, center_y, flip, 0.0f, 0.0f,
+                                        b_scale, b_scale, water_haze_color_, haze, 0.0f,
+                                        false, clip_y0, clip_y1);
+                }
             }
         } else if (it.kind == RenderKind::kSwimmer) {
             const auto& f = swimmers_[it.index];
@@ -2581,8 +2740,8 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
                 const float mip_scale_y = (src == hires)
                                               ? (static_cast<float>(a->height) / static_cast<float>(hires->height))
                                               : 1.0f;
-                const auto& texture = (src == hires) ? fish_hires_textures_[asset_idx]
-                                                     : fish_textures_[asset_idx];
+                const auto& texture = (src == hires) ? sprite_hires_textures_[asset_idx]
+                                                     : sprite_textures_[asset_idx];
                 // 大仰角/俯冲时用 cos(pitch) 补偿水平宽度，防止剪切导致鱼身拉长变形。
                 const float cos_pitch = 1.0f / std::sqrt(1.0f + f.pitch_slope * f.pitch_slope);
                 canvas.BlitFish(src->rgb565, src->alpha, src->width, src->height,
@@ -2619,8 +2778,8 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
                 const float mip_scale_y = (src == hires)
                                               ? (static_cast<float>(sa->height) / static_cast<float>(hires->height))
                                               : 1.0f;
-                const auto& texture = (src == hires) ? fish_hires_textures_[asset_idx]
-                                                     : fish_textures_[asset_idx];
+                const auto& texture = (src == hires) ? sprite_hires_textures_[asset_idx]
+                                                     : sprite_textures_[asset_idx];
                 float tail_amp = 0.8f;
                 float swish_amp = 0.12f;
                 if (shark_.state == SharkState::kShaking) {

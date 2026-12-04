@@ -43,13 +43,13 @@ void TankApp::HandleButtons(float dt_sec) {
     const bool pressed = bsp::Board::GetInstance().IsBootButtonPressed();
     if (pressed) {
         boot_hold_sec_ += dt_sec;
-        // 长按 BOOT (>= 0.8s)：切换 海水礁缸 / 淡水草缸 / 全物种混养缸
+        // 长按 BOOT (>= 0.8s)：在海水礁缸和淡水草缸之间切换。
         if (!boot_long_handled_ && boot_hold_sec_ >= 0.8f) {
             boot_long_handled_ = true;
             tank_.NextBiome();
         }
     } else if (prev_boot_pressed_) {
-        // 短按 BOOT：立刻召唤一次鲨鱼突袭（若已在场则补一条鱼）
+        // 短按 BOOT：海水缸召唤鲨鱼（在场时补鱼），淡水缸补鱼。
         if (!boot_long_handled_ && boot_hold_sec_ >= 0.04f) {
             tank_.TriggerSharkOrSpawn();
         }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <span>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
@@ -12,6 +13,31 @@ namespace sim {
 namespace {
 
 constexpr const char* kTag = "RealTank3D";
+
+std::span<const assets::AssetId> EdibleFishSpecies(BiomeMode biome) {
+    using assets::AssetId;
+    static constexpr AssetId kFreshwaterFish[] = {
+        AssetId::kFishNeonTetra, AssetId::kFishAngelfish, AssetId::kFishDiscus,
+        AssetId::kFishGoldfish, AssetId::kFishGuppy, AssetId::kFishCorydoras,
+    };
+    static constexpr AssetId kMarineFish[] = {
+        AssetId::kFishClownfish, AssetId::kFishBlueTang, AssetId::kFishYellowTang,
+        AssetId::kFishButterflyfish, AssetId::kFishBoxfish, AssetId::kFishCardinalfish,
+        AssetId::kFishEmperorAngelfish, AssetId::kFishRoyalGramma,
+        AssetId::kFishPurpleFirefish, AssetId::kFishFlameHawkfish,
+    };
+    if (biome == BiomeMode::kFreshwaterPlanted) return kFreshwaterFish;
+
+    const std::span<const AssetId> marine = kMarineFish;
+    constexpr size_t kOriginalMarineCount = 6;
+    const auto added = marine.subspan(kOriginalMarineCount);
+    const auto& store = assets::AssetStore::GetInstance();
+    const bool have_added_fish = std::all_of(added.begin(), added.end(), [&](AssetId id) {
+        const auto* asset = store.Get(id);
+        return asset && asset->alpha;
+    });
+    return have_added_fish ? marine : marine.first(kOriginalMarineCount);
+}
 
 float RandF(float lo, float hi) {
     return lo + (static_cast<float>(esp_random() & 0xFFFFU) / 65535.0f) * (hi - lo);
@@ -26,15 +52,23 @@ void GetSpeciesSpeedRange(assets::AssetId id, float& out_min, float& out_max, bo
             out_min = 13.0f; out_max = 26.0f; out_hover_prone = true; break;
         case assets::AssetId::kFishCardinalfish:
             out_min = 14.0f; out_max = 29.0f; out_hover_prone = true; break;
+        case assets::AssetId::kFishFlameHawkfish:
+            out_min = 15.0f; out_max = 29.0f; out_hover_prone = true; break;
         case assets::AssetId::kFishDiscus:
             out_min = 16.0f; out_max = 31.0f; out_hover_prone = true; break;
+        case assets::AssetId::kFishPurpleFirefish:
+            out_min = 17.0f; out_max = 32.0f; out_hover_prone = true; break;
         case assets::AssetId::kFishAngelfish:
             out_min = 17.0f; out_max = 33.0f; out_hover_prone = true; break;
         case assets::AssetId::kFishGoldfish:
             out_min = 19.0f; out_max = 36.0f; break;
+        case assets::AssetId::kFishRoyalGramma:
+            out_min = 20.0f; out_max = 37.0f; out_hover_prone = true; break;
         // 中速灵动型
         case assets::AssetId::kFishClownfish:
             out_min = 23.0f; out_max = 45.0f; break;
+        case assets::AssetId::kFishEmperorAngelfish:
+            out_min = 25.0f; out_max = 44.0f; break;
         case assets::AssetId::kFishButterflyfish:
             out_min = 25.0f; out_max = 46.0f; out_hover_prone = true; break;
         case assets::AssetId::kFishCorydoras:
@@ -172,8 +206,10 @@ RealisticTank::Projected RealisticTank::Project3D(float wx, float wy, float wz) 
     const float z = std::max(115.0f, wz);
     const float persp = kFocalLen / z;
     Projected p;
-    p.sx = static_cast<int>(width_ * 0.5f + wx * persp);
-    p.sy = static_cast<int>(112.0f - wy * persp);
+    p.subpixel_x = width_ * 0.5f + wx * persp;
+    p.subpixel_y = 112.0f - wy * persp;
+    p.sx = static_cast<int>(p.subpixel_x);
+    p.sy = static_cast<int>(p.subpixel_y);
     p.scale = persp * 1.12f;  // z=175 -> 1.66x, z=300 -> 0.97x, z=480 -> 0.61x
     const float depth_t = std::clamp((z - 210.0f) / (kFarZ - 210.0f), 0.0f, 1.0f);
     p.haze = static_cast<uint8_t>(depth_t * 112.0f);
@@ -252,21 +288,17 @@ bool RealisticTank::Init(int width, int height) {
 }
 
 const char* RealisticTank::CurrentBiomeName() const {
-    switch (biome_) {
-        case BiomeMode::kMarineReef: return "MarineCoralReef3D";
-        case BiomeMode::kFreshwaterPlanted: return "FreshwaterPlanted3D";
-        case BiomeMode::kAllSpeciesMix: return "AllSpeciesMix3D";
-        default: return "Unknown";
-    }
+    return biome_ == BiomeMode::kMarineReef ? "MarineCoralReef3D" : "FreshwaterPlanted3D";
 }
 
 void RealisticTank::NextBiome() {
-    biome_ = static_cast<BiomeMode>((static_cast<int>(biome_) + 1) %
-                                    static_cast<int>(BiomeMode::kCount));
+    biome_ = biome_ == BiomeMode::kMarineReef ? BiomeMode::kFreshwaterPlanted : BiomeMode::kMarineReef;
     RebuildSceneBackdrop();
     PopulateInitialEcosystem();
-    shark_.state = SharkState::kHidden;
+    shark_ = {};
     shark_.cooldown_sec = RandF(kSharkMinCooldownSec, kSharkMaxCooldownSec);
+    whale_pair_ = {};
+    for (auto& flash : flashes_) flash.active = false;
     replenishing_ = false;
     ESP_LOGI(kTag, "Switched 3D biome -> %s (Fish=%d, Benthic=%d)",
              CurrentBiomeName(), EdibleFishCount(), BenthicCount());
@@ -286,30 +318,32 @@ void RealisticTank::RebuildSceneBackdrop() {
 
     plant_count_ = 0;
 
-    if (biome_ == BiomeMode::kMarineReef || biome_ == BiomeMode::kAllSpeciesMix) {
+    if (biome_ == BiomeMode::kMarineReef) {
         water_haze_color_ = gfx::Rgb565(12, 82, 138);
         floor_shadow_color_ = gfx::Rgb565(5, 34, 68);
 
-        // 留出宽阔明亮的 3D 中景白沙滩供螃蟹/海螺/贝壳活动，硬景自然嵌在左右两侧
-        CompositeSubmergedHardscape(baked_bg_, width_, height_,
-                                    store.Get(assets::AssetId::kRockReef),
-                                    -14, 174, false,
-                                    water_haze_color_, 58, floor_shadow_color_, 155, true);
-        CompositeSubmergedHardscape(baked_bg_, width_, height_,
-                                    store.Get(assets::AssetId::kRockArch),
-                                    254, 184, false,
-                                    water_haze_color_, 68, floor_shadow_color_, 165, true);
+        const auto place_reef = [&](assets::AssetId id, int x, int floor_y,
+                                    uint8_t tint, uint8_t shadow) {
+            const auto* asset = store.Get(id);
+            if (!asset) return;
+            CompositeSubmergedHardscape(baked_bg_, width_, height_, asset, x, floor_y - asset->height,
+                                        false, water_haze_color_, tint, floor_shadow_color_, shadow);
+        };
+
+        // 海扇、枝状珊瑚与碎礁从外侧向前景叠放，中间留作游动水域和沙滩。
+        place_reef(assets::AssetId::kCoralSeaFan, 20, 193, 45, 84);
+        place_reef(assets::AssetId::kCoralAcropora, 211, 207, 40, 95);
+        place_reef(assets::AssetId::kRockPebbles, 58, 207, 62, 122);
+        place_reef(assets::AssetId::kRockReef, -14, 223, 58, 155);
+        place_reef(assets::AssetId::kRockArch, 254, 226, 68, 165);
 
         DrawSoftGroundShadowBuf(baked_bg_, width_, height_, 292, 198, 22, 6, floor_shadow_color_, 105);
         DrawSoftGroundShadowBuf(baked_bg_, width_, height_, 38, 206, 22, 6, floor_shadow_color_, 115);
 
         // 赋予水草真实 3D 深度 wz，鱼可穿梭于水草前后！
         plants_[plant_count_++] = {assets::AssetId::kPlantVallisneria, 274, 126, 385.0f, 0.4f, 3.6f};
-        plants_[plant_count_++] = {assets::AssetId::kPlantAnemone, 12, 166, 315.0f, 1.2f, 2.4f};
-        plants_[plant_count_++] = {assets::AssetId::kPlantAnemone, 232, 190, 210.0f, 2.7f, 2.1f};
-        if (biome_ == BiomeMode::kAllSpeciesMix) {
-            plants_[plant_count_++] = {assets::AssetId::kPlantRedRotala, 54, 166, 360.0f, 0.9f, 3.0f};
-        }
+        plants_[plant_count_++] = {assets::AssetId::kPlantAnemone, 5, 177, 315.0f, 1.2f, 2.4f};
+        plants_[plant_count_++] = {assets::AssetId::kPlantAnemone, 236, 194, 210.0f, 2.7f, 2.1f};
     } else {
         water_haze_color_ = gfx::Rgb565(26, 86, 88);
         floor_shadow_color_ = gfx::Rgb565(8, 34, 34);
@@ -335,59 +369,41 @@ void RealisticTank::RebuildSceneBackdrop() {
 }
 
 assets::AssetId RealisticTank::PickEdibleFishAsset() const {
-    static const assets::AssetId kMarineFish[] = {
-        assets::AssetId::kFishClownfish,
-        assets::AssetId::kFishClownfish,
-        assets::AssetId::kFishBlueTang,
-        assets::AssetId::kFishYellowTang,
-        assets::AssetId::kFishButterflyfish,
-        assets::AssetId::kFishBoxfish,
-        assets::AssetId::kFishCardinalfish,
-    };
-    static const assets::AssetId kFreshFish[] = {
-        assets::AssetId::kFishNeonTetra,
-        assets::AssetId::kFishNeonTetra,
-        assets::AssetId::kFishAngelfish,
-        assets::AssetId::kFishDiscus,
-        assets::AssetId::kFishGoldfish,
-        assets::AssetId::kFishGuppy,
-        assets::AssetId::kFishGuppy,
-        assets::AssetId::kFishCorydoras,
-    };
-    static const assets::AssetId kAllFish[] = {
-        assets::AssetId::kFishClownfish,
-        assets::AssetId::kFishBlueTang,
-        assets::AssetId::kFishYellowTang,
-        assets::AssetId::kFishButterflyfish,
-        assets::AssetId::kFishBoxfish,
-        assets::AssetId::kFishCardinalfish,
-        assets::AssetId::kFishNeonTetra,
-        assets::AssetId::kFishAngelfish,
-        assets::AssetId::kFishDiscus,
-        assets::AssetId::kFishGoldfish,
-        assets::AssetId::kFishGuppy,
-        assets::AssetId::kFishCorydoras,
-    };
-
-    const uint32_t r = esp_random();
-    if (biome_ == BiomeMode::kMarineReef) {
-        return kMarineFish[r % (sizeof(kMarineFish) / sizeof(kMarineFish[0]))];
-    } else if (biome_ == BiomeMode::kFreshwaterPlanted) {
-        return kFreshFish[r % (sizeof(kFreshFish) / sizeof(kFreshFish[0]))];
+    using assets::AssetId;
+    const auto species = EdibleFishSpecies(biome_);
+    bool present[static_cast<size_t>(AssetId::kCount)] = {};
+    for (const auto& fish : swimmers_) {
+        if (fish.active && fish.is_edible_fish && !fish.being_eaten) {
+            present[static_cast<size_t>(fish.asset_id)] = true;
+        }
     }
-    return kAllFish[r % (sizeof(kAllFish) / sizeof(kAllFish[0]))];
+    for (const auto id : species) {
+        if (!present[static_cast<size_t>(id)]) return id;
+    }
+
+    // 品种齐全时，按各缸权重随机选鱼。
+    static constexpr AssetId kMarineBias[] = {AssetId::kFishClownfish};
+    static constexpr AssetId kFreshwaterBias[] = {AssetId::kFishNeonTetra, AssetId::kFishGuppy};
+    const auto bias = biome_ == BiomeMode::kMarineReef ? std::span<const AssetId>(kMarineBias)
+                                                       : std::span<const AssetId>(kFreshwaterBias);
+    const size_t pick = esp_random() % (species.size() + bias.size());
+    return pick < species.size() ? species[pick] : bias[pick - species.size()];
 }
 
 void RealisticTank::PopulateInitialEcosystem() {
     for (auto& s : swimmers_) s.active = false;
 
-    // 1. 开机直接铺满 50 条可捕食写实鱼，均匀分布在整个宽阔 3D 水域（含左右延展水区）
-    for (int i = 0; i < kMaxEdibleFish; ++i) {
-        SpawnEdibleFish(false);
+    // 1. 各鱼种先在画面内出现一条，其余鱼随机散布在含左右延展区的水域。
+    const auto species = EdibleFishSpecies(biome_);
+    for (const auto id : species) {
+        SpawnEdibleFish(id, FishSpawn::kVisible);
+    }
+    for (size_t i = species.size(); i < kMaxEdibleFish; ++i) {
+        SpawnEdibleFish(PickEdibleFishAsset(), FishSpawn::kScattered);
     }
 
     // 2. 独立点缀非鱼类海洋生物（鲨鱼绝不捕食！）
-    if (biome_ == BiomeMode::kMarineReef || biome_ == BiomeMode::kAllSpeciesMix) {
+    if (biome_ == BiomeMode::kMarineReef) {
         SpawnAmbientCreature(assets::AssetId::kCreatureMoonJelly, false);
         SpawnAmbientCreature(assets::AssetId::kCreatureSeaNettle, false);
     } else {
@@ -398,7 +414,7 @@ void RealisticTank::PopulateInitialEcosystem() {
     PopulateInitialBenthic();
 }
 
-bool RealisticTank::SpawnEdibleFish(bool from_edge) {
+bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     if (EdibleFishCount() >= kMaxEdibleFish) return false;
 
     int slot = -1;
@@ -409,12 +425,12 @@ bool RealisticTank::SpawnEdibleFish(bool from_edge) {
 
     auto& f = swimmers_[slot];
     f.active = true;
-    f.asset_id = PickEdibleFishAsset();
+    f.asset_id = id;
     f.is_jelly = false;
     f.is_edible_fish = true;
-    f.is_bottom = (f.asset_id == assets::AssetId::kFishCorydoras);
+    f.is_bottom = (id == assets::AssetId::kFishCorydoras || id == assets::AssetId::kFishFlameHawkfish);
 
-    f.wz = RandF(205.0f, 445.0f);
+    f.wz = spawn == FishSpawn::kVisible ? RandF(245.0f, 345.0f) : RandF(205.0f, 445.0f);
     f.base_scale = RandF(0.88f, 1.12f);
     f.facing_right = (esp_random() & 1U) == 0;
 
@@ -433,11 +449,11 @@ bool RealisticTank::SpawnEdibleFish(bool from_edge) {
     f.wy = RandF(min_wy, max_wy);
 
     const float half_vis_x = (width_ * 0.5f) * (f.wz / kFocalLen);
-    if (from_edge) {
+    if (spawn == FishSpawn::kFromEdge) {
         f.wx = f.facing_right ? (-half_vis_x - 36.0f) : (half_vis_x + 36.0f);
     } else {
-        // 50 条鱼错落分布在宽阔 3D 水域（含左右屏外延展区），避免刚开机全挤在一块
-        f.wx = RandF(-half_vis_x * 1.25f, half_vis_x * 1.25f);
+        const float extent = half_vis_x * (spawn == FishSpawn::kVisible ? 0.78f : 1.25f);
+        f.wx = RandF(-extent, extent);
     }
 
     f.vx = f.facing_right ? f.cruise_speed : -f.cruise_speed;
@@ -445,11 +461,18 @@ bool RealisticTank::SpawnEdibleFish(bool from_edge) {
     f.vz = RandF(-14.0f, 14.0f);
     f.pitch_slope = 0.0f;
     f.yaw_squash = 1.0f;
+    f.turn_side = f.facing_right ? 1.0f : -1.0f;
+    f.tail_drive = 1.0f;
     f.being_eaten = false;
     f.wave_phase = RandF(0.0f, 6.28f);
     f.panic_timer = 0.0f;
     f.bubble_timer = RandF(5.0f, 15.0f);
     PickNewSwimmerTarget(f);
+    if (spawn == FishSpawn::kFromEdge) {
+        // 补进来的鱼先游向屏内，避免刚出生就被随机目标带回屏外。
+        const float inner_x = width_ * 0.25f * (f.tz / kFocalLen);
+        f.tx = RandF(-inner_x, inner_x);
+    }
     return true;
 }
 
@@ -492,7 +515,9 @@ bool RealisticTank::SpawnAmbientCreature(assets::AssetId id, bool from_edge) {
 
 void RealisticTank::PickNewSwimmerTarget(Swimmer& f) const {
     // 真 3D 立体漫游：随机挑选新的 (tx, ty, tz)，允许横向游出屏幕边界再自然游回
-    f.tz = RandF(195.0f, 455.0f);
+    const float near_z = f.is_edible_fish ? std::clamp(f.wz - 55.0f, 195.0f, 455.0f) : 195.0f;
+    const float far_z = f.is_edible_fish ? std::clamp(f.wz + 55.0f, 195.0f, 455.0f) : 455.0f;
+    f.tz = RandF(near_z, far_z);
     const float half_vis_at_tz = (width_ * 0.5f) * (f.tz / kFocalLen);
     const float max_x = half_vis_at_tz + 85.0f;
 
@@ -513,6 +538,33 @@ void RealisticTank::PickNewSwimmerTarget(Swimmer& f) const {
     const float max_wy = f.is_bottom ? -36.0f : (f.is_jelly ? 68.0f : 76.0f);
     f.ty = RandF(min_wy, max_wy);
     f.wander_timer = RandF(3.5f, 8.0f);
+}
+
+void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
+    const float horizontal_sq = f.vx * f.vx + f.vz * f.vz;
+    const float speed = std::sqrt(horizontal_sq + f.vy * f.vy);
+    const bool fleeing = f.panic_timer > 0.0f;
+    const float drive = (fleeing || f.being_eaten) ? 1.45f : std::clamp(speed / f.cruise_speed, 0.32f, 1.20f);
+    const float pose_blend = std::min(1.0f, dt_sec * 5.0f);
+    f.tail_drive += (drive - f.tail_drive) * pose_blend;
+    f.wave_phase += dt_sec * (5.2f + 9.0f * f.tail_drive);
+    constexpr float kTau = 6.2831853f;
+    if (f.wave_phase >= kTau) f.wave_phase -= kTau;
+    if (f.being_eaten) return;
+
+    const float turn_threshold = std::max(5.0f, f.cruise_speed * 0.10f);
+    if (f.vx > turn_threshold) f.facing_right = true;
+    else if (f.vx < -turn_threshold) f.facing_right = false;
+    const float target_side = f.facing_right ? 1.0f : -1.0f;
+    const float turn_step = dt_sec * (fleeing ? 8.0f : 5.0f);
+    f.turn_side += std::clamp(target_side - f.turn_side, -turn_step, turn_step);
+
+    // 巡航偏航只做轻微透视压缩，主要的轮廓变化集中在实际掉头时。
+    const float depth_speed = std::fabs(f.vz);
+    const float target_width = 1.0f - 0.10f * depth_speed / (std::fabs(f.vx) + depth_speed + 12.0f);
+    f.yaw_squash += (target_width - f.yaw_squash) * pose_blend;
+    const float pitch = std::clamp(-f.vy * 0.30f / std::max(22.0f, std::sqrt(horizontal_sq)), -0.19f, 0.19f);
+    f.pitch_slope += (pitch - f.pitch_slope) * pose_blend;
 }
 
 void RealisticTank::PopulateInitialBenthic() {
@@ -772,7 +824,6 @@ void RealisticTank::TriggerBiteShockwave(float bx, float by, float bz) {
         f.vx = (nx / nlen) * burst_spd;
         f.vy = (ny / nlen) * (burst_spd * 0.65f);
         f.vz = (nz / nlen) * (burst_spd * 0.70f);
-        f.facing_right = (f.vx >= 0.0f);
         f.panic_timer = RandF(1.35f, 2.25f);  // 持续惊吓高速逃离 1.35~2.25 秒！
         f.cur_speed_mult = 1.0f;
 
@@ -868,12 +919,10 @@ void RealisticTank::StartSharkRaid() {
 }
 
 void RealisticTank::TriggerSharkOrSpawn() {
-    if (shark_.state == SharkState::kHidden && EdibleFishCount() > 0) {
+    if (biome_ == BiomeMode::kMarineReef && shark_.state == SharkState::kHidden && EdibleFishCount() > 0) {
         StartSharkRaid();
-    } else {
-        if (SpawnEdibleFish(true)) {
-            ESP_LOGI(kTag, "Manual spawn edible fish -> %d/%d", EdibleFishCount(), kMaxEdibleFish);
-        }
+    } else if (SpawnEdibleFish(PickEdibleFishAsset(), FishSpawn::kFromEdge)) {
+        ESP_LOGI(kTag, "Manual spawn edible fish -> %d/%d", EdibleFishCount(), kMaxEdibleFish);
     }
 }
 
@@ -892,7 +941,7 @@ void RealisticTank::OnTouch(int x, int y) {
             f.vy = (-dy / d) * (spd * 0.65f);
             f.vz = RandF(-55.0f, 65.0f);  // 受惊时也会向 3D 深处或浅处四散！
             f.panic_timer = 0.9f;
-            if (!f.is_jelly) f.facing_right = f.vx >= 0.0f;
+            if (!f.is_jelly && !f.is_edible_fish) f.facing_right = f.vx >= 0.0f;
             PickNewSwimmerTarget(f);
         }
     }
@@ -1204,7 +1253,7 @@ void RealisticTank::Update(float dt_sec) {
             replenish_timer_ -= dt_sec;
             if (replenish_timer_ <= 0.0f) {
                 replenish_timer_ += kReplenishIntervalSec;
-                if (SpawnEdibleFish(true)) {
+                if (SpawnEdibleFish(PickEdibleFishAsset(), FishSpawn::kFromEdge)) {
                     const int now_cnt = EdibleFishCount();
                     ESP_LOGI(kTag, "Replenished +1 fish (now %d/%d)", now_cnt, kMaxEdibleFish);
                     if (now_cnt >= kMaxEdibleFish) replenishing_ = false;
@@ -1214,8 +1263,10 @@ void RealisticTank::Update(float dt_sec) {
     }
 
     // 2. 更新 3D 大白鲨、巨型鲸鲨母子与沙滩底栖生物
-    UpdateShark(dt_sec);
-    UpdateWhalePair(dt_sec);
+    if (biome_ == BiomeMode::kMarineReef) {
+        UpdateShark(dt_sec);
+        UpdateWhalePair(dt_sec);
+    }
     UpdateBenthic(dt_sec);
 
     // 3. 更新 3D 鱼群与水母游动物理
@@ -1227,7 +1278,7 @@ void RealisticTank::Update(float dt_sec) {
         auto& f = swimmers_[i];
         if (!f.active) continue;
         if (f.being_eaten) {
-            f.wave_phase += dt_sec * 22.0f;
+            UpdateFishPose(f, dt_sec);
             continue;
         }
         // 惊吓逃离阶段：高速滑行逃出一段距离，前 0.9s 保持强爆发冲刺，随后平缓减速过渡回巡航
@@ -1259,14 +1310,8 @@ void RealisticTank::Update(float dt_sec) {
             }
         }
 
-        // 细腻的“摆尾推进 -> 滑行舒展”自然游动节律（惊吓逃窜时尾鳍高频狂摆！）
-        const float speed_mag = std::sqrt(f.vx * f.vx + f.vy * f.vy + f.vz * f.vz);
-        const float cadence = (f.panic_timer > 0.0f)
-                                  ? 1.75f
-                                  : (0.72f + 0.28f * std::sinf(elapsed_sec_ * 1.45f + i * 2.1f));
-        f.wave_phase += dt_sec * (f.is_jelly ? 2.5f : ((5.4f + speed_mag * 0.14f) * cadence));
-
         if (f.is_jelly) {
+            f.wave_phase += dt_sec * 2.5f;
             // 水母 3D 脉冲缓慢浮沉与深浅漂移
             const float pulse = std::sinf(f.wave_phase);
             const float des_vy = (pulse > 0.3f) ? 18.0f : -7.5f;
@@ -1280,13 +1325,23 @@ void RealisticTank::Update(float dt_sec) {
             if (f.wz < 210.0f) f.vz += 18.0f * dt_sec;
             if (f.wz > 430.0f) f.vz -= 18.0f * dt_sec;
         } else {
+            if (!f.is_edible_fish) {
+                const float speed = std::sqrt(f.vx * f.vx + f.vy * f.vy + f.vz * f.vz);
+                const float cadence = f.panic_timer > 0.0f
+                                          ? 1.75f
+                                          : (0.72f + 0.28f * std::sinf(elapsed_sec_ * 1.45f + i * 2.1f));
+                f.wave_phase += dt_sec * (5.4f + speed * 0.14f) * cadence;
+            }
+
             f.wander_timer -= dt_sec;
-            const float dx = f.tx - f.wx;
-            const float dy = f.ty - f.wy;
-            const float dz = f.tz - f.wz;
-            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (f.wander_timer <= 0.0f || dist < 24.0f) {
+            float dx = f.tx - f.wx;
+            float dy = f.ty - f.wy;
+            float dz = f.tz - f.wz;
+            if (f.wander_timer <= 0.0f || dx * dx + dy * dy + dz * dz < 24.0f * 24.0f) {
                 PickNewSwimmerTarget(f);
+                dx = f.tx - f.wx;
+                dy = f.ty - f.wy;
+                dz = f.tz - f.wz;
             }
 
             if (f.panic_timer <= 0.0f) {
@@ -1313,7 +1368,7 @@ void RealisticTank::Update(float dt_sec) {
                 }
 
                 const float eff_speed = f.cruise_speed * f.cur_speed_mult;
-                const float inv_d = 1.0f / (dist + 0.001f);
+                const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
                 float des_vx = dx * inv_d * eff_speed;
                 float des_vy = dy * inv_d * (eff_speed * 0.50f) +
                                std::sinf(elapsed_sec_ * 2.0f + i * 1.7f) * 3.5f;
@@ -1351,13 +1406,16 @@ void RealisticTank::Update(float dt_sec) {
                         des_vy = des_vy * 0.75f + (wdy * 0.15f);
                     }
                 }
+                if (f.is_edible_fish) des_vz = std::clamp(des_vz, -20.0f, 20.0f);
                 f.vx += (des_vx - f.vx) * steer;
                 f.vy += (des_vy - f.vy) * steer;
                 f.vz += (des_vz - f.vz) * steer;
             }
 
-            if (f.vx > 3.5f) f.facing_right = true;
-            else if (f.vx < -3.5f) f.facing_right = false;
+            if (!f.is_edible_fish) {
+                if (f.vx > 3.5f) f.facing_right = true;
+                else if (f.vx < -3.5f) f.facing_right = false;
+            }
 
             // 3D 空间边界柔顺折返（横向宽出屏外，深度在 185..470 之间游弋）
             const float min_wy = f.is_bottom ? -70.0f : -56.0f;
@@ -1376,8 +1434,9 @@ void RealisticTank::Update(float dt_sec) {
         f.wy += f.vy * dt_sec;
         f.wz = std::clamp(f.wz + f.vz * dt_sec, kNearZ, kFarZ);
 
-        // 实时计算 3D 偏航透视缩扁 & 俯仰倾角
-        if (!f.is_jelly) {
+        if (f.is_edible_fish) {
+            UpdateFishPose(f, dt_sec);
+        } else if (!f.is_jelly) {
             const float h_spd = std::sqrt(f.vx * f.vx + f.vz * f.vz) + 0.001f;
             const float cos_yaw = std::fabs(f.vx) / h_spd;
             const float target_sq = 0.52f + 0.48f * cos_yaw;
@@ -1393,7 +1452,9 @@ void RealisticTank::Update(float dt_sec) {
             if (!f.is_jelly) {
                 const auto proj = Project3D(f.wx, f.wy, f.wz);
                 if (proj.sx > 12 && proj.sx < width_ - 12) {
-                    EmitBubble(static_cast<float>(proj.sx + (f.facing_right ? 8 : -8)),
+                    const float mouth_offset = f.is_edible_fish ? f.turn_side * 8.0f
+                                                                : (f.facing_right ? 8.0f : -8.0f);
+                    EmitBubble(static_cast<float>(proj.sx) + mouth_offset,
                                static_cast<float>(proj.sy - 2), 1);
                 }
             }
@@ -1624,8 +1685,19 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                 const uint8_t inten = static_cast<uint8_t>(std::clamp(245 - proj.haze, 120, 245));
                 canvas.BlitAdditiveWave(a->rgb565, a->width, a->height,
                                         proj.sx, proj.sy, f.wave_phase, 3.2f, inten, sc);
+            } else if (a->alpha && f.is_edible_fish) {
+                const float side = std::fabs(f.turn_side);
+                const float turn_width = 0.38f + 0.62f * side * side * (3.0f - 2.0f * side);
+                const float tail_amp = a->width * 0.067f * f.tail_drive * sc;
+                // 近处保留鱼身颜色，雾化随深度逐渐增加。
+                constexpr float kFishHazeStartZ = 245.0f;
+                const float haze_depth = std::clamp((f.wz - kFishHazeStartZ) / (kFarZ - kFishHazeStartZ), 0.0f, 1.0f);
+                const auto fish_haze = static_cast<uint8_t>(haze_depth * 68.0f);
+                canvas.BlitFish(a->rgb565, a->alpha, a->width, a->height,
+                                proj.subpixel_x, proj.subpixel_y, f.turn_side,
+                                f.wave_phase, tail_amp, sc * f.yaw_squash * turn_width, sc,
+                                water_haze_color_, fish_haze, f.pitch_slope * f.turn_side);
             } else if (a->alpha) {
-                // 细腻柔和的尾摆幅度（配合亚像素插值 + 尾鳍水平透视收放，自然丝滑）
                 const float glide_mod = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 1.45f + it.index * 2.1f);
                 const float wave_amp = (f.panic_timer > 0.0f ? 2.6f : (1.55f * glide_mod)) * sc;
                 canvas.BlitSwimWave(a->rgb565, a->alpha, a->width, a->height,

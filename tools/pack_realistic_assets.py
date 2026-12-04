@@ -22,16 +22,17 @@ FMT_RGB565_A8 = 1
 FMT_RGB565_ADD = 2
 
 
-def load_rgb(path: str) -> np.ndarray:
-    """用 ImageMagick 读取任意图片为 (H, W, 3) uint8 RGB 数组。"""
+def load_rgb(path: str, *, include_alpha: bool = False) -> np.ndarray:
+    """用 ImageMagick 读取图片为 RGB 或 RGBA 的 uint8 数组。"""
     dims = subprocess.check_output(
         ["magick", "identify", "-format", "%w %h", path], text=True
     ).strip().split()
     w, h = int(dims[0]), int(dims[1])
+    pixel_format = "rgba" if include_alpha else "rgb"
     raw = subprocess.check_output(
-        ["magick", path, "-colorspace", "sRGB", "-depth", "8", "rgb:-"]
+        ["magick", path, "-colorspace", "sRGB", "-depth", "8", f"{pixel_format}:-"]
     )
-    return np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
+    return np.frombuffer(raw, dtype=np.uint8).reshape((h, w, len(pixel_format)))
 
 
 def save_rgb(arr: np.ndarray, path: str) -> None:
@@ -44,15 +45,19 @@ def save_rgb(arr: np.ndarray, path: str) -> None:
     proc.communicate(arr.astype(np.uint8).tobytes())
 
 
-def resize_rgba_lanczos(rgba: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
-    """用 ImageMagick Lanczos 高质量缩放 RGBA，使用预乘 alpha 避免边缘泛白/黑晕。"""
+def resize_rgba_lanczos(rgba: np.ndarray, target_w: int, target_h: int, *,
+                        native_alpha: bool = False) -> np.ndarray:
+    """缩放 RGBA。普通鱼直接用 ImageMagick 的 Alpha 加权，其余素材沿用原打包结果。"""
     h, w, _ = rgba.shape
-    # 手动预乘 alpha 后用 Lanczos 缩放再反预乘，边缘极其干净
-    rgb = rgba[:, :, :3].astype(np.float32)
-    a = rgba[:, :, 3:4].astype(np.float32) / 255.0
-    premul = np.concatenate([np.clip(rgb * a, 0, 255), rgba[:, :, 3:4]], axis=2).astype(np.uint8)
+    source = rgba
+    if not native_alpha:
+        # 保留旧资源的边缘输出。新鱼素材交给 ImageMagick 加权，避免额外反预乘抬亮半透明像素。
+        rgb = rgba[:, :, :3].astype(np.float32)
+        a = rgba[:, :, 3:4].astype(np.float32) / 255.0
+        source = rgba.copy()
+        source[:, :, :3] = (rgb * a).astype(np.uint8)
 
-    proc = subprocess.Popen(
+    result = subprocess.run(
         [
             "magick",
             "-size", f"{w}x{h}", "-depth", "8", "rgba:-",
@@ -60,18 +65,19 @@ def resize_rgba_lanczos(rgba: np.ndarray, target_w: int, target_h: int) -> np.nd
             "-resize", f"{target_w}x{target_h}!",
             "-depth", "8", "rgba:-",
         ],
-        stdin=subprocess.PIPE,
+        input=source.tobytes(),
         stdout=subprocess.PIPE,
+        check=True,
     )
-    out, _ = proc.communicate(premul.tobytes())
-    res = np.frombuffer(out, dtype=np.uint8).reshape((target_h, target_w, 4)).copy()
+    res = np.frombuffer(result.stdout, dtype=np.uint8).reshape((target_h, target_w, 4)).copy()
 
-    ra = res[:, :, 3:4].astype(np.float32) / 255.0
-    rrgb = res[:, :, :3].astype(np.float32)
-    mask = ra > (4.0 / 255.0)
-    unpremul = np.zeros_like(rrgb)
-    unpremul[mask[:, :, 0]] = np.clip(rrgb[mask[:, :, 0]] / ra[mask[:, :, 0]], 0, 255)
-    res[:, :, :3] = unpremul.astype(np.uint8)
+    if not native_alpha:
+        ra = res[:, :, 3:4].astype(np.float32) / 255.0
+        rrgb = res[:, :, :3].astype(np.float32)
+        mask = ra[:, :, 0] > (4.0 / 255.0)
+        unpremul = np.zeros_like(rrgb)
+        unpremul[mask] = np.clip(rrgb[mask] / ra[mask], 0, 255)
+        res[:, :, :3] = unpremul.astype(np.uint8)
     # 清除极低噪声 alpha
     res[res[:, :, 3] < 8, 3] = 0
     return res
@@ -261,22 +267,23 @@ def main():
         resized = resize_rgb_cover(rgb, 320, 240)
         records.append((aid, name, 320, 240, FMT_RGB565, to_rgb565_bytes(resized), resized))
 
-    def add_sprite_white(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int,
-                         white_thresh: int = 232, sat_thresh: int = 24,
-                         remove_interior_white: bool = False):
-        rgba = cutout_white_bg(cell, white_thresh=white_thresh, sat_thresh=sat_thresh,
-                               remove_interior_white=remove_interior_white)
+    def add_sprite_rgba(aid: int, name: str, rgba: np.ndarray, max_w: int, max_h: int,
+                        *, native_alpha: bool = False):
         tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
-        scaled = resize_rgba_lanczos(rgba, tw, th)
+        scaled = resize_rgba_lanczos(rgba, tw, th, native_alpha=native_alpha)
         payload = to_rgb565_bytes(scaled[:, :, :3]) + scaled[:, :, 3].tobytes()
         records.append((aid, name, tw, th, FMT_RGB565_A8, payload, scaled))
 
+    def add_sprite_white(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int,
+                         white_thresh: int = 232, sat_thresh: int = 24,
+                         remove_interior_white: bool = False, *, native_alpha: bool = False):
+        rgba = cutout_white_bg(cell, white_thresh=white_thresh, sat_thresh=sat_thresh,
+                               remove_interior_white=remove_interior_white)
+        add_sprite_rgba(aid, name, rgba, max_w, max_h, native_alpha=native_alpha)
+
     def add_sprite_black(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int):
         rgba = cutout_black_bg(cell)
-        tw, th = fit_size(rgba.shape[1], rgba.shape[0], max_w, max_h)
-        scaled = resize_rgba_lanczos(rgba, tw, th)
-        payload = to_rgb565_bytes(scaled[:, :, :3]) + scaled[:, :, 3].tobytes()
-        records.append((aid, name, tw, th, FMT_RGB565_A8, payload, scaled))
+        add_sprite_rgba(aid, name, rgba, max_w, max_h)
 
     def add_sprite_additive(aid: int, name: str, cell: np.ndarray, max_w: int, max_h: int):
         trimmed = trim_black_additive(cell, thresh=14)
@@ -303,7 +310,7 @@ def main():
         (7, "FISH_CORYDORAS", 28, 16),
     ]
     for (aid, name, mw, mh), cell in zip(fw_specs, fw_cells):
-        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22)
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22, native_alpha=True)
 
     # 8-13: 海水写实鱼 (6)
     sw_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "fish_marine_sheet.jpg")), 2, 3)
@@ -316,7 +323,7 @@ def main():
         (13, "FISH_CARDINALFISH", 32, 26),
     ]
     for (aid, name, mw, mh), cell in zip(sw_specs, sw_cells):
-        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22)
+        add_sprite_white(aid, name, cell, mw, mh, white_thresh=232, sat_thresh=22, native_alpha=True)
 
     # 14-16: 半透明发光水母 (加色) + 水晶虾 (黑底抠图)
     glow_cells = split_grid(load_rgb(os.path.join(RAW_DIR, "creatures_glow_sheet.jpg")), 1, 3)
@@ -375,6 +382,19 @@ def main():
     # 37: 巨型鲸鲨（母鲸鲨 1.15x 超大震撼比例，小鲸鲨 0.44x 跟随伴游）
     ws_img = load_rgb(os.path.join(RAW_DIR, "whale_shark.jpg"))
     add_sprite_white(37, "WHALE_SHARK", ws_img, 172, 64, white_thresh=238, sat_thresh=16)
+
+    # 38-43: 带透明底的海水礁景和新增鱼种
+    marine_rgba_specs = [
+        (38, "CORAL_SEA_FAN", "coral_sea_fan.png", 80, 64),
+        (39, "CORAL_ACROPORA", "coral_acropora.png", 66, 46),
+        (40, "FISH_EMPEROR_ANGELFISH", "fish_emperor_angelfish.png", 40, 30),
+        (41, "FISH_ROYAL_GRAMMA", "fish_royal_gramma.png", 32, 18),
+        (42, "FISH_PURPLE_FIREFISH", "fish_purple_firefish.png", 34, 20),
+        (43, "FISH_FLAME_HAWKFISH", "fish_flame_hawkfish.png", 30, 18),
+    ]
+    for aid, name, filename, mw, mh in marine_rgba_specs:
+        rgba = trim_rgba(load_rgb(os.path.join(RAW_DIR, filename), include_alpha=True))
+        add_sprite_rgba(aid, name, rgba, mw, mh, native_alpha=True)
 
     # 写入二进制包 aquarium.pak
     header_size = 8 + len(records) * 16

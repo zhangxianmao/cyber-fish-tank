@@ -32,6 +32,71 @@ inline float FastSin(float rad) {
     const int idx1 = (idx0 + 1) & 255;
     return kLut.table[idx0] + (kLut.table[idx1] - kLut.table[idx0]) * frac;
 }
+
+struct FishSample {
+    uint16_t color;
+    uint8_t alpha;
+};
+
+struct FishColumn {
+    int y_offset;
+    uint16_t left;
+    uint16_t right;
+    uint16_t left_weight;
+    uint16_t right_weight;
+};
+
+inline FishSample FilterFishSamples(FishSample a, FishSample b, unsigned fraction) {
+    if (a.alpha == b.alpha) {
+        if (a.alpha == 0 || a.color == b.color) return a;
+        return {BlendRgb565(a.color, b.color, static_cast<uint8_t>(fraction)), a.alpha};
+    }
+    const unsigned weight_a = a.alpha * (256 - fraction);
+    const unsigned weight_b = b.alpha * fraction;
+    const unsigned weight = weight_a + weight_b;
+    const auto alpha = static_cast<uint8_t>((weight + 128) >> 8);
+    if (weight_a == 0) return {b.color, alpha};
+    if (weight_b == 0 || a.color == b.color) return {a.color, alpha};
+
+    // 透明边缘的颜色按覆盖度加权，避免透明像素的黑色渗入轮廓。
+    const unsigned color_fraction = (weight_b << 8) / weight;
+    return {BlendRgb565(a.color, b.color, static_cast<uint8_t>(color_fraction)), alpha};
+}
+
+inline FishSample SampleFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                             const FishColumn& col, int sy, uint8_t fy) {
+    const int top = std::max(sy, 0) * sw;
+    const int bottom = std::min(sy + 1, sh - 1) * sw;
+    const unsigned wy0 = sy >= 0 ? 256 - fy : 0;
+    const unsigned wy1 = sy + 1 < sh ? fy : 0;
+
+    const unsigned a0 = alpha[top + col.left];
+    const unsigned a1 = alpha[top + col.right];
+    const unsigned a2 = alpha[bottom + col.left];
+    const unsigned a3 = alpha[bottom + col.right];
+    if ((a0 | a1 | a2 | a3) == 0) return {};
+    const unsigned top_left = a0 * col.left_weight;
+    const unsigned top_right = a1 * col.right_weight;
+    const unsigned bottom_left = a2 * col.left_weight;
+    const unsigned bottom_right = a3 * col.right_weight;
+    const unsigned top_coverage = (top_left + top_right) * wy0;
+    const unsigned bottom_coverage = (bottom_left + bottom_right) * wy1;
+    const auto coverage = static_cast<uint8_t>((top_coverage + bottom_coverage + 32768) >> 16);
+    if (coverage == 0) return {};
+
+    // 轮廓用双线性覆盖度，颜色取贡献最大的行，省去第二次 RGB565 插值。
+    const bool use_top = top_coverage >= bottom_coverage;
+    const int row = use_top ? top : bottom;
+    const unsigned a = use_top ? top_left : bottom_left;
+    const unsigned b = use_top ? top_right : bottom_right;
+    if (a == 0) return {rgb[row + col.right], coverage};
+    if (b == 0) return {rgb[row + col.left], coverage};
+    const bool same_alpha = use_top ? a0 == a1 : a2 == a3;
+    const unsigned color_fraction = same_alpha ? col.right_weight : (b << 8) / (a + b);
+    const uint16_t color = BlendRgb565(rgb[row + col.left], rgb[row + col.right],
+                                       static_cast<uint8_t>(color_fraction));
+    return {color, coverage};
+}
 }
 
 uint16_t HsvToRgb565(uint16_t h, uint8_t s, uint8_t v) {
@@ -297,6 +362,79 @@ void Canvas::BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int 
             uint16_t& dst = dst_row[dx + sx];
             if (a >= 248) dst = src_rgb[s_idx];
             else dst = BlendRgb565(dst, src_rgb[s_idx], a);
+        }
+    }
+}
+
+void Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                      float center_x, float center_y, float turn_side,
+                      float wave_phase, float wave_amp, float scale_x, float scale_y,
+                      uint16_t haze_color, uint8_t haze_amount, float screen_pitch) {
+    if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
+
+    constexpr int kMaxColumns = 320;
+    scale_x = std::min(scale_x, (kMaxColumns - 1) / static_cast<float>(sw + 1));
+    // 掉头最窄时让两个侧面逐渐交接，避免单帧镜像跳变。
+    const float side_weight = std::min(1.0f, std::fabs(turn_side) / 0.40f);
+    const auto reverse_mix = static_cast<uint8_t>((1.0f - side_weight) * 128.0f + 0.5f);
+    wave_amp *= side_weight;
+    const float source_cx = (sw - 1) * 0.5f;
+    const float source_cy = (sh - 1) * 0.5f;
+    const float half_width = (source_cx + 1.0f) * scale_x;
+    const float half_height = (source_cy + 1.0f) * scale_y + wave_amp + std::fabs(screen_pitch) * half_width;
+    const int x0 = std::max(0, static_cast<int>(std::ceil(center_x - half_width)));
+    const int x1 = std::min(width_, static_cast<int>(std::ceil(center_x + half_width)));
+    const int y0 = std::max(0, static_cast<int>(std::ceil(center_y - half_height)));
+    const int y1 = std::min(height_, static_cast<int>(std::ceil(center_y + half_height)));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    FishColumn columns[kMaxColumns];
+    constexpr int kYPrecision = 12;
+    constexpr int kYUnit = 1 << kYPrecision;
+    const float inv_scale_x = (turn_side < 0.0f ? -1.0f : 1.0f) / scale_x;
+    const float inv_scale_y = kYUnit / scale_y;
+    const int y_step = static_cast<int>(inv_scale_y + 0.5f);
+    const float inv_tail_length = 1.0f / static_cast<float>(std::max(1, sw - 1));
+    for (int x = x0; x < x1; ++x) {
+        const float local_x = x - center_x;
+        const float sx = source_cx + local_x * inv_scale_x;
+        const int sx_fp = std::clamp(static_cast<int>((sx + 1.0f) * 256.0f + 0.5f) - 256,
+                                     -255, sw * 256 - 1);
+        const float toward_tail = 1.0f - std::clamp(sx * inv_tail_length, 0.0f, 1.0f);
+        const float tail_flex = std::max(0.0f, (toward_tail - 0.30f) / 0.70f);
+        const float bend = FastSin(wave_phase - toward_tail * 4.2f) * wave_amp * tail_flex * tail_flex;
+        const float dy = local_x * screen_pitch + bend;
+        const int texel = sx_fp >> 8;
+        const int fx = sx_fp & 255;
+        columns[x - x0] = {static_cast<int>(-dy * inv_scale_y),
+                           static_cast<uint16_t>(std::max(texel, 0)),
+                           static_cast<uint16_t>(std::min(texel + 1, sw - 1)),
+                           static_cast<uint16_t>(texel >= 0 ? 256 - fx : 0),
+                           static_cast<uint16_t>(texel + 1 < sw ? fx : 0)};
+    }
+
+    int row_source_y = static_cast<int>(source_cy * kYUnit + (y0 - center_y) * inv_scale_y);
+    for (int y = y0; y < y1; ++y, row_source_y += y_step) {
+        uint16_t* dst = pixels_ + y * width_ + x0;
+        for (int x = 0; x < x1 - x0; ++x) {
+            const FishColumn& col = columns[x];
+            const int sy_fp = row_source_y + col.y_offset;
+            const int sy = sy_fp >> kYPrecision;
+            if (sy < -1 || sy >= sh) continue;
+            const auto fy = static_cast<uint8_t>((sy_fp >> (kYPrecision - 8)) & 255);
+            FishSample sample = SampleFish(rgb, alpha, sw, sh, col, sy, fy);
+            if (reverse_mix != 0) {
+                const FishColumn mirrored = {col.y_offset,
+                                             static_cast<uint16_t>(sw - 1 - col.right),
+                                             static_cast<uint16_t>(sw - 1 - col.left),
+                                             col.right_weight, col.left_weight};
+                sample = FilterFishSamples(sample,
+                                           SampleFish(rgb, alpha, sw, sh, mirrored, sy, fy),
+                                           reverse_mix);
+            }
+            if (sample.alpha == 0) continue;
+            const uint16_t color = BlendRgb565(sample.color, haze_color, haze_amount);
+            dst[x] = sample.alpha == 255 ? color : BlendRgb565(dst[x], color, sample.alpha);
         }
     }
 }

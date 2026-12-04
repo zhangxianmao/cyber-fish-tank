@@ -61,7 +61,17 @@ enum class AssetId : uint16_t {
     // Gentle Giant Whale Shark (37)
     kWhaleShark = 37,
 
-    kCount = 38
+    // Marine reef scenery (38..39)
+    kCoralSeaFan = 38,
+    kCoralAcropora = 39,
+
+    // Additional marine fish (40..43)
+    kFishEmperorAngelfish = 40,
+    kFishRoyalGramma = 41,
+    kFishPurpleFirefish = 42,
+    kFishFlameHawkfish = 43,
+
+    kCount = 44
 };
 
 enum class PixelFormat : uint8_t {

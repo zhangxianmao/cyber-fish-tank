@@ -10,8 +10,6 @@ namespace sim {
 enum class BiomeMode : uint8_t {
     kMarineReef = 0,       // 海水珊瑚礁 3D 缸（默认）
     kFreshwaterPlanted,    // 淡水自然水草 3D 缸
-    kAllSpeciesMix,        // 全物种大混养 3D 缸
-    kCount
 };
 
 class RealisticTank {
@@ -26,10 +24,10 @@ public:
     // 轻触屏幕：激起水波纹并惊散附近小鱼与螃蟹
     void OnTouch(int x, int y);
 
-    // BOOT 短按：立刻召唤大白鲨 3D 突袭（若已在场则补一条鱼）
+    // BOOT 短按：海水缸召唤大白鲨（在场时补鱼），淡水缸补鱼。
     void TriggerSharkOrSpawn();
 
-    // BOOT 长按：切换 海水礁缸 / 淡水草缸 / 全物种混养缸
+    // BOOT 长按：在海水礁缸和淡水草缸之间切换。
     void NextBiome();
 
     int EdibleFishCount() const;
@@ -55,10 +53,18 @@ private:
         kStarfish,
     };
 
+    enum class FishSpawn : uint8_t {
+        kVisible,
+        kScattered,
+        kFromEdge,
+    };
+
     // 3D 投影结果
     struct Projected {
         int sx;
         int sy;
+        float subpixel_x;
+        float subpixel_y;
         float scale;
         uint8_t haze;
     };
@@ -86,7 +92,9 @@ private:
         float mood_timer = 2.0f;      // 变速状态切换倒计时
         float base_scale = 1.0f;
         float pitch_slope = 0.0f;
-        float yaw_squash = 1.0f;      // 3D 转向透视水平缩扁系数 (0.50..1.0)
+        float yaw_squash = 1.0f;
+        float turn_side = 1.0f;      // -1 朝左，0 为掉头中点，+1 朝右
+        float tail_drive = 1.0f;
         bool facing_right = true;
         bool being_eaten = false;
 
@@ -210,10 +218,11 @@ private:
 
     void RebuildSceneBackdrop();
     void PopulateInitialEcosystem();
-    bool SpawnEdibleFish(bool from_edge);
+    bool SpawnEdibleFish(assets::AssetId id, FishSpawn spawn);
     bool SpawnAmbientCreature(assets::AssetId id, bool from_edge);
     assets::AssetId PickEdibleFishAsset() const;
     void PickNewSwimmerTarget(Swimmer& f) const;
+    void UpdateFishPose(Swimmer& f, float dt_sec);
 
     void PopulateInitialBenthic();
     bool SpawnBenthic(BenthicKind kind, bool from_edge);

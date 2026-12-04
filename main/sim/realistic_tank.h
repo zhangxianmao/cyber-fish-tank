@@ -100,6 +100,14 @@ private:
         float pitch_slope = 0.0f;
         float yaw_squash = 1.0f;
         float tail_drive = 1.0f;
+        float turn_side = 1.0f;
+        float turn_origin = 1.0f;
+        float turn_timer = 0.0f;
+        float turn_duration = 0.5f;
+        float turn_cooldown = 0.0f;
+        float turn_speed = 0.0f;
+        float turn_depth_velocity = 0.0f;
+        float turn_depth_direction = 1.0f;
         bool facing_right = true;
         bool being_eaten = false;
 
@@ -252,6 +260,8 @@ private:
     assets::AssetId PickEdibleFishAsset() const;
     void PickNewSwimmerTarget(Swimmer& f) const;
     void TurnFishOutsideView(Swimmer& fish) const;
+    void TryStartFishTurn(Swimmer& fish, bool shark_head_on) const;
+    void UpdateFishTurn(Swimmer& fish, float dt_sec) const;
     void UpdateFishPose(Swimmer& f, float dt_sec);
 
     void PopulateInitialBenthic();

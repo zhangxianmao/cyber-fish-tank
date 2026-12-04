@@ -530,6 +530,8 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     f.wz = spawn == FishSpawn::kVisible ? RandF(245.0f, 345.0f) : RandF(205.0f, 445.0f);
     f.base_scale = RandF(0.88f, 1.12f);
     f.facing_right = (esp_random() & 1U) == 0;
+    f.turn_side = f.facing_right ? 1.0f : -1.0f;
+    f.turn_cooldown = RandF(1.5f, 3.5f);
 
     // 分品种基础速度 + 强烈个体差异（同品种里也有慢吞吞的懒鱼和爱冲刺的快鱼！）
     float spd_min = 26.0f, spd_max = 50.0f;
@@ -646,8 +648,64 @@ void RealisticTank::TurnFishOutsideView(Swimmer& fish) const {
     if (forward_x < view_edge + half_body) return;
 
     fish.facing_right = !fish.facing_right;
+    fish.turn_side = fish.facing_right ? 1.0f : -1.0f;
     fish.vx = -fish.vx;
     PickNewSwimmerTarget(fish);
+}
+
+/*
+ * 函数名称：RealisticTank::TryStartFishTurn
+ * 输入参数：fish，候选鱼；shark_head_on，鲨鱼是否从前方接近
+ * 返回参数：无
+ * 功能介绍：在整条鱼可见且有转向空间时启动连续掉头
+ * 使用说明：普通鱼悬停结束或遇到迎面目标时调用
+ */
+void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
+{
+    if (fish.turn_timer > 0.0f || fish.turn_cooldown > 0.0f || fish.panic_timer > 0.0f) return;
+    const auto* asset = assets::AssetStore::GetInstance().Get(fish.asset_id);
+    if (!asset) return;
+    const auto p = Project3D(fish.wx, fish.wy, fish.wz);
+    const float scale = p.scale * fish.base_scale;
+    const float half_w = (asset->width + 3.0f) * scale * 0.5f;
+    const float half_h = (asset->height + 4.0f) * scale * 0.5f;
+    if (p.subpixel_x < half_w || p.subpixel_x >= width_ - half_w ||
+        p.subpixel_y < half_h || p.subpixel_y >= height_ - half_h) return;
+
+    const float size = std::clamp((asset->width * fish.base_scale - 20.0f) / 26.0f, 0.0f, 1.0f);
+    fish.turn_duration = std::lerp(tuning::kTurnMinSec, tuning::kTurnMaxSec, size);
+    fish.turn_timer = fish.turn_duration;
+    fish.turn_cooldown = fish.turn_duration + RandF(2.4f, 5.0f);
+    fish.turn_origin = fish.facing_right ? 1.0f : -1.0f;
+    fish.turn_speed = std::max(std::fabs(fish.vx), fish.cruise_speed * 0.48f);
+    fish.turn_depth_velocity = fish.vz;
+    const float split_z = shark_head_on ? shark_.wz : 320.0f;
+    fish.turn_depth_direction = (fish.wz > 425.0f || (fish.wz > 220.0f && fish.wz < split_z)) ? -1.0f : 1.0f;
+}
+
+/*
+ * 函数名称：RealisticTank::UpdateFishTurn
+ * 输入参数：fish，正在掉头的鱼；dt_sec，步长秒数
+ * 返回参数：无
+ * 功能介绍：平滑反转朝向和横向速度，同时走纵深弧线
+ * 使用说明：在运动积分之前调用
+ */
+void RealisticTank::UpdateFishTurn(Swimmer& fish, float dt_sec) const
+{
+    fish.turn_timer = std::max(0.0f, fish.turn_timer - dt_sec);
+    const float progress = 1.0f - fish.turn_timer / fish.turn_duration;
+    const float smooth = progress * progress * (3.0f - 2.0f * progress);
+    fish.turn_side = fish.turn_origin * (1.0f - 2.0f * smooth);
+    const bool facing_right = progress >= 0.5f ? fish.turn_origin < 0.0f : fish.turn_origin > 0.0f;
+    if (fish.facing_right != facing_right)
+    {
+        fish.facing_right = facing_right;
+        PickNewSwimmerTarget(fish);
+    }
+    fish.vx = fish.turn_side * fish.turn_speed;
+    if (fish.panic_timer <= 0.0f)
+        fish.vz = fish.turn_depth_velocity * 0.4f + fish.turn_depth_direction *
+                  (25.0f * gfx::FastSin(progress * 3.1415927f));
 }
 
 void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
@@ -662,11 +720,12 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
     if (f.wave_phase >= kTau) f.wave_phase -= kTau;
     if (f.being_eaten) return;
 
-    // 纵深移动保留轻微透视压缩，朝向由屏外掉头决定。
-    const float depth_speed = std::fabs(f.vz);
-    const float target_width = 1.0f - 0.10f * depth_speed / (std::fabs(f.vx) + depth_speed + 12.0f);
-    f.yaw_squash += (target_width - f.yaw_squash) * pose_blend;
-    const float pitch = std::clamp(-f.vy * 0.30f / std::max(22.0f, std::sqrt(horizontal_sq)), -0.19f, 0.19f);
+    const float horizontal_speed = std::sqrt(horizontal_sq);
+    const float cos_yaw = std::fabs(f.vx) / std::max(0.001f, horizontal_speed);
+    const float target_width = 0.45f + 0.55f * cos_yaw;
+    if (f.turn_timer > 0.0f) f.yaw_squash = 0.35f + 0.65f * std::fabs(f.turn_side);
+    else f.yaw_squash += (target_width - f.yaw_squash) * pose_blend;
+    const float pitch = std::clamp(-f.vy * 0.30f / std::max(22.0f, horizontal_speed), -0.19f, 0.19f);
     f.pitch_slope += (pitch - f.pitch_slope) * pose_blend;
 }
 
@@ -1542,6 +1601,7 @@ void RealisticTank::Update(float dt_sec) {
             UpdateFishPose(f, dt_sec);
             continue;
         }
+        f.turn_cooldown -= dt_sec;
         // 惊吓逃离阶段：高速滑行逃出一段距离，前 0.9s 保持强爆发冲刺，随后平缓减速过渡回巡航
         if (f.panic_timer > 0.0f) {
             f.panic_timer -= dt_sec;
@@ -1589,6 +1649,9 @@ void RealisticTank::Update(float dt_sec) {
             if (f.panic_timer <= 0.0f) {
                 // 每条鱼独立的随机变速心情：偶尔原地悬停观察、慢悠悠滑行、或轻快小窜一段
                 f.mood_timer -= dt_sec;
+                const bool may_turn = f.is_edible_fish && f.turn_timer <= 0.0f && f.turn_cooldown <= 0.0f;
+                bool turn_requested = may_turn && f.mood_timer <= 0.0f && f.cur_speed_mult < 0.4f &&
+                                      (esp_random() % 4 == 0);
                 if (f.mood_timer <= 0.0f) {
                     float smin = 0.0f, smax = 0.0f;
                     bool hover_prone = false;
@@ -1627,6 +1690,13 @@ void RealisticTank::Update(float dt_sec) {
                     const float ry = f.wy - swimmers_[j].wy;
                     const float rz = f.wz - swimmers_[j].wz;
                     const float r2 = rx * rx + ry * ry + rz * rz;
+                    if (may_turn && !turn_requested && swimmers_[j].is_edible_fish &&
+                        !swimmers_[j].being_eaten && f.facing_right != swimmers_[j].facing_right)
+                    {
+                        const float ahead = -rx * direction;
+                        turn_requested = ahead > 0.0f && ahead < 40.0f &&
+                                         std::fabs(ry) < 15.0f && std::fabs(rz) < 18.0f;
+                    }
                     if (r2 > 1.0f && r2 < 32.0f * 32.0f) {
                         const float push = (32.0f - std::sqrt(r2)) * 0.55f;
                         des_vx += (rx > 0 ? push : -push);
@@ -1658,7 +1728,10 @@ void RealisticTank::Update(float dt_sec) {
                 if (f.is_edible_fish) {
                     const float min_speed = std::max(kMinFishForwardSpeed, eff_speed * 0.22f);
                     des_vx = direction * std::max(min_speed, des_vx * direction);
-                    des_vz = std::clamp(des_vz, -20.0f, 20.0f);
+                    des_vz = std::clamp(des_vz, -35.0f, 35.0f);
+                    const bool shark_head_on = may_turn && shark_present && f.shark_alert > 0.5f &&
+                        f.facing_right != shark_.facing_right && (shark_.wx - f.wx) * direction > 0.0f;
+                    if (turn_requested || shark_head_on) TryStartFishTurn(f, shark_head_on);
                 }
                 f.vx += (des_vx - f.vx) * steer;
                 f.vy += (des_vy - f.vy) * steer;
@@ -1686,12 +1759,13 @@ void RealisticTank::Update(float dt_sec) {
             }
         }
 
+        if (f.turn_timer > 0.0f) UpdateFishTurn(f, dt_sec);
         f.wx += f.vx * dt_sec;
         f.wy += f.vy * dt_sec;
         f.wz = std::clamp(f.wz + f.vz * dt_sec, kNearZ, kFarZ);
 
         if (f.is_edible_fish) {
-            TurnFishOutsideView(f);
+            if (f.turn_timer <= 0.0f) TurnFishOutsideView(f);
             UpdateFishPose(f, dt_sec);
         } else if (!f.is_jelly) {
             const float h_spd = std::sqrt(f.vx * f.vx + f.vz * f.vz) + 0.001f;
@@ -1948,7 +2022,7 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                 canvas.BlitAdditiveWave(a->rgb565, a->width, a->height,
                                         proj.sx, proj.sy, f.wave_phase, 3.2f, inten, sc);
             } else if (a->alpha && f.is_edible_fish) {
-                const float side = f.facing_right ? 1.0f : -1.0f;
+                const float side = f.turn_side;
                 const float tail_amp = a->width * 0.03f * f.tail_drive * sc;
                 // 近处保留鱼身颜色，雾化随深度逐渐增加。
                 constexpr float kFishHazeStartZ = 245.0f;

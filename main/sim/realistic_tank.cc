@@ -729,7 +729,7 @@ void RealisticTank::UpdateFishTurn(Swimmer& fish, float dt_sec) const
     fish.vx = fish.turn_side * fish.turn_speed;
     if (fish.panic_timer <= 0.0f)
         fish.vz = fish.turn_depth_velocity * 0.4f + fish.turn_depth_direction *
-                  (25.0f * gfx::FastSin(progress * 3.1415927f));
+                  (12.0f * gfx::FastSin(progress * 3.1415927f));
 }
 
 /*
@@ -802,9 +802,9 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
 
     const float horizontal_speed = std::sqrt(horizontal_sq);
     const float cos_yaw = std::fabs(f.vx) / std::max(0.001f, horizontal_speed);
-    const float target_width = 0.45f + 0.55f * cos_yaw;
+    const float target_width = 0.62f + 0.38f * cos_yaw;
     if (f.turn_timer > 0.0f) f.yaw_squash = 0.35f + 0.65f * std::fabs(f.turn_side);
-    else f.yaw_squash += (target_width - f.yaw_squash) * pose_blend;
+    else f.yaw_squash += (target_width - f.yaw_squash) * std::min(1.0f, dt_sec * 4.0f);
 
     float target_pitch = 0.0f;
     float pitch_blend = pose_blend;
@@ -1151,7 +1151,7 @@ void RealisticTank::TriggerBiteShockwave(float bx, float by, float bz) {
 
         f.vx = (nx / nlen) * burst_spd;
         f.vy = (ny / nlen) * (burst_spd * 0.65f);
-        f.vz = (nz / nlen) * (burst_spd * 0.70f);
+        f.vz = std::clamp((nz / nlen) * (burst_spd * 0.32f), -42.0f, 42.0f);
         StartSharkPanic(f, RandF(1.35f, 2.25f), 0);
         f.cur_speed_mult = 1.0f;
 
@@ -1777,7 +1777,8 @@ void RealisticTank::UpdateSharkThreats(float dt_sec)
         f.vx = direction * std::max(f.vx * direction, f.cruise_speed * 1.18f);
         const float urgency = body_danger ? 1.0f : 0.48f;
         f.vy = away_y * urgency * (60.0f + std::min(40.0f, std::fabs(body_y)) * 0.45f);
-        f.vz = away_z * urgency * (45.0f + std::min(38.0f, std::fabs(body_z)) * 0.45f);
+        f.vz = std::clamp(away_z * urgency * (22.0f + std::min(24.0f, std::fabs(body_z)) * 0.30f),
+                          -34.0f, 34.0f);
         StartSharkPanic(f, 0.85f, 0);
     }
 
@@ -2014,7 +2015,7 @@ void RealisticTank::Update(float dt_sec) {
                 float des_vx = dx * inv_d * eff_speed;
                 float des_vy = dy * inv_d * (eff_speed * (food_idx >= 0 ? 0.88f : 0.50f)) +
                                gfx::FastSin(elapsed_sec_ * f.bob_freq + f.bob_phase) * (food_idx >= 0 ? 1.0f : 3.5f);
-                float des_vz = dz * inv_d * (eff_speed * (food_idx >= 0 ? 0.95f : 0.85f));
+                float des_vz = dz * inv_d * (eff_speed * (food_idx >= 0 ? 0.55f : 0.42f));
                 if (food_idx >= 0 && f.is_edible_fish) {
                     // 避免垂直直上直下像电梯：保持足够的斜线前进分量，让鱼斜着扑向食物。
                     const float min_diag_x = std::max(eff_speed * 0.58f, std::fabs(des_vy) * 1.15f);
@@ -2123,7 +2124,8 @@ void RealisticTank::Update(float dt_sec) {
                 if (f.is_edible_fish) {
                     const float min_speed = std::max(kMinFishForwardSpeed, eff_speed * 0.22f);
                     des_vx = direction * std::max(min_speed, des_vx * direction);
-                    des_vz = std::clamp(des_vz, -35.0f, 35.0f);
+                    const float max_vz = (food_idx >= 0) ? 22.0f : 18.0f;
+                    des_vz = std::clamp(des_vz, -max_vz, max_vz);
                     const bool shark_head_on = may_turn && shark_present && f.shark_alert > 0.5f &&
                         f.facing_right != shark_.facing_right && (shark_.wx - f.wx) * direction > 0.0f;
                     if (turn_requested || shark_head_on) TryStartFishTurn(f, shark_head_on);
@@ -2138,8 +2140,8 @@ void RealisticTank::Update(float dt_sec) {
             const float max_wy = f.is_bottom ? -34.0f : 78.0f;
             if (f.wy < min_wy) f.vy = std::fabs(f.vy) * 0.5f + 8.0f;
             if (f.wy > max_wy) f.vy = -std::fabs(f.vy) * 0.5f - 8.0f;
-            if (f.wz < 185.0f && f.vz < 0.0f) { f.vz = std::fabs(f.vz) * 0.6f + 10.0f; PickNewSwimmerTarget(f); }
-            if (f.wz > 468.0f && f.vz > 0.0f) { f.vz = -std::fabs(f.vz) * 0.6f - 10.0f; PickNewSwimmerTarget(f); }
+            if (f.wz < 185.0f && f.vz < 0.0f) { f.vz = std::fabs(f.vz) * 0.5f + 6.0f; PickNewSwimmerTarget(f); }
+            if (f.wz > 468.0f && f.vz > 0.0f) { f.vz = -std::fabs(f.vz) * 0.5f - 6.0f; PickNewSwimmerTarget(f); }
 
             if (f.is_edible_fish) {
                 // 惊吓和避让可以改变速度与深度，鱼身继续朝前游。
@@ -2157,7 +2159,9 @@ void RealisticTank::Update(float dt_sec) {
         if (f.turn_timer > 0.0f) UpdateFishTurn(f, dt_sec);
         f.wx += f.vx * dt_sec;
         f.wy += f.vy * dt_sec;
-        f.wz = std::clamp(f.wz + f.vz * dt_sec, kNearZ, kFarZ);
+        // 透视缩放按 1/z 反比变化，按当前深度比例缩放 dz/dt，让近远景的视觉体型变化率均匀柔和。
+        const float depth_rate = f.wz * (1.0f / 340.0f);
+        f.wz = std::clamp(f.wz + f.vz * depth_rate * dt_sec, kNearZ, kFarZ);
 
         if (f.is_edible_fish) {
             if (f.turn_timer <= 0.0f) TurnFishOutsideView(f);

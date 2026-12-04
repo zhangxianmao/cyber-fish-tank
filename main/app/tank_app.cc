@@ -63,8 +63,6 @@ void TankApp::HandleButtons(float dt_sec) {
 }
 
 void TankApp::Update(float dt_sec) {
-    HandleButtons(dt_sec);
-
     const auto touch = bsp::Board::GetInstance().ReadTouch();
     if (touch.pressed && !prev_touch_pressed_) {
         tank_.OnTouch(static_cast<int>(touch.x), static_cast<int>(touch.y));
@@ -74,8 +72,8 @@ void TankApp::Update(float dt_sec) {
     tank_.Update(dt_sec);
 }
 
-void TankApp::Render() {
-    tank_.Render(canvas_);
+void TankApp::Render(bool background_ready) {
+    tank_.Render(canvas_, background_ready);
 }
 
 /*
@@ -92,6 +90,7 @@ void TankApp::RunLoop()
     int64_t fps_window_start_us = last_us;
     int64_t update_accum_us = 0;
     int64_t draw_accum_us = 0;
+    int64_t background_wait_accum_us = 0;
     int64_t submit_wait_accum_us = 0;
     uint32_t frame_count = 0;
     uint32_t shark_frame_count = 0;
@@ -111,12 +110,17 @@ void TankApp::RunLoop()
             dt_sec = 0.1f;
         }
 
+        HandleButtons(dt_sec);
+        const bool background_ready = board.StartBackgroundCopy(canvas_.data(), tank_.BackgroundPixels());
         Update(dt_sec);
         const int64_t after_update_us = esp_timer_get_time();
-        Render();
+        board.FinishBackgroundCopy(background_ready);
+        const int64_t draw_start_us = esp_timer_get_time();
+        Render(background_ready);
         const int64_t after_render_us = esp_timer_get_time();
         update_accum_us += after_update_us - now_us;
-        draw_accum_us += after_render_us - after_update_us;
+        background_wait_accum_us += draw_start_us - after_update_us;
+        draw_accum_us += after_render_us - draw_start_us;
 
         int64_t submit_wait_us = 0;
         board.SubmitFrameAsync(canvas_.data(), canvas_.width(), canvas_.height(), &submit_wait_us);
@@ -137,12 +141,13 @@ void TankApp::RunLoop()
                       (flush.frames * static_cast<float>(BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT))
                 : 0.0f;
             ESP_LOGI(kTag,
-                     "FPS %.1f | CPU0 upd=%.2f draw=%.2f wait=%.2f ms "
+                     "FPS %.1f | CPU0 upd=%.2f draw=%.2f wait=%.2f bg_wait=%.2f ms "
                      "| CPU1 total=%.2f diff=%.2f pack=%.2f dma_wait=%.2f ms frames=%u "
                      "| dirty=%.1f%% | Biome:%s Fish:%d/50 Benthic:%d Shark:%s (%u/%u frames) "
                      "Replenish:%s | internal_free=%u B",
                      fps, update_accum_us * cpu0_ms, draw_accum_us * cpu0_ms,
-                     submit_wait_accum_us * cpu0_ms, flush.total_us * cpu1_ms,
+                     submit_wait_accum_us * cpu0_ms, background_wait_accum_us * cpu0_ms,
+                     flush.total_us * cpu1_ms,
                      flush.diff_us * cpu1_ms, flush.pack_us * cpu1_ms, flush.dma_wait_us * cpu1_ms,
                      static_cast<unsigned>(flush.frames), dirty_pct, tank_.CurrentBiomeName(),
                      tank_.EdibleFishCount(), tank_.BenthicCount(),
@@ -154,6 +159,7 @@ void TankApp::RunLoop()
             shark_frame_count = 0;
             update_accum_us = 0;
             draw_accum_us = 0;
+            background_wait_accum_us = 0;
             submit_wait_accum_us = 0;
             fps_window_start_us = window_end_us;
         }

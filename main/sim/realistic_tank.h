@@ -20,7 +20,8 @@ public:
 
     bool Init(int width, int height);
     void Update(float dt_sec);
-    void Render(gfx::Canvas& canvas) const;
+    void Render(gfx::Canvas& canvas, bool background_ready = false) const;
+    const uint16_t* BackgroundPixels() const { return baked_bg_; }
 
     // 轻触屏幕：激起水波纹并惊散附近小鱼与螃蟹
     void OnTouch(int x, int y);

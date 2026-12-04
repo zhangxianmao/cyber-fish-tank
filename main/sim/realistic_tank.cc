@@ -1,5 +1,6 @@
 #include "realistic_tank.h"
 #include "tank_tuning.h"
+#include "board_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -260,7 +261,7 @@ bool RealisticTank::Init(int width, int height) {
 
     const size_t bg_bytes = static_cast<size_t>(width_) * height_ * sizeof(uint16_t);
     baked_bg_ = static_cast<uint16_t*>(
-        heap_caps_malloc(bg_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_aligned_alloc(kFrameCopyAlignment, bg_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!baked_bg_) {
         ESP_LOGE(kTag, "Failed to alloc baked_bg in PSRAM");
         return false;
@@ -1834,11 +1835,11 @@ void RealisticTank::Update(float dt_sec) {
     }
 }
 
-void RealisticTank::Render(gfx::Canvas& canvas) const {
+void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
     auto& store = assets::AssetStore::GetInstance();
 
     // 1. 拷贝预烘焙实景底图 + 静态水下石景
-    canvas.CopyFrom(baked_bg_);
+    if (!background_ready) canvas.CopyFrom(baked_bg_);
 
     // 2. 动态水下阳光体积光束（3 道柔和摇曳斜射水束）+ 顶部水面微光 + 白沙焦散微纹
     const uint16_t ray_col = (biome_ == BiomeMode::kFreshwaterPlanted)

@@ -1,4 +1,5 @@
 #include "canvas.h"
+#include "board_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -221,7 +222,7 @@ bool Canvas::Allocate(int width, int height) {
     const size_t bytes = static_cast<size_t>(width) * height * sizeof(uint16_t);
 
     pixels_ = static_cast<uint16_t*>(
-        heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        heap_caps_aligned_alloc(kFrameCopyAlignment, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (pixels_) {
         ESP_LOGI(kTag, "Canvas %dx%d allocated in internal SRAM (%u B)",
                  width, height, static_cast<unsigned>(bytes));
@@ -229,7 +230,7 @@ bool Canvas::Allocate(int width, int height) {
     }
 
     pixels_ = static_cast<uint16_t*>(
-        heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_aligned_alloc(kFrameCopyAlignment, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (pixels_) {
         ESP_LOGI(kTag, "Canvas %dx%d allocated in PSRAM (%u B)",
                  width, height, static_cast<unsigned>(bytes));

@@ -18,6 +18,8 @@ namespace bsp {
 namespace {
 
 constexpr const char* kTag = "BSP";
+constexpr size_t kFrameBytes = BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t);
+static_assert(kFrameBytes % kFrameCopyAlignment == 0);
 
 // 小智 ESP32-S3 开发套件 (quandong-s3-dev) 实测 ILI9341 厂家初始化序列
 const ili9341_lcd_init_cmd_t kVendorInitCmds[] = {
@@ -211,21 +213,126 @@ esp_err_t Board::InitSpiDisplay() {
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
     // 初始化 CPU1 后台智能脏区刷屏流水线（利用空闲第二核 + PSRAM 帧对比，在稳健 40MHz 下大幅提升 FPS）
-    const size_t full_bytes = BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t);
-    async_tx_buf_ = static_cast<uint16_t*>(
-        heap_caps_malloc(full_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    async_tx_buf_ = static_cast<uint16_t*>(heap_caps_aligned_alloc(
+        kFrameCopyAlignment, kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     prev_tx_buf_ = static_cast<uint16_t*>(
-        heap_caps_malloc(full_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_malloc(kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     tx_idle_sem_ = xSemaphoreCreateBinary();
     tx_ready_sem_ = xSemaphoreCreateBinary();
     force_full_refresh_ = true;
     dma_buf_idx_ = 0;
-    if (async_tx_buf_ && prev_tx_buf_ && tx_idle_sem_ && tx_ready_sem_) {
+    if (async_tx_buf_ && prev_tx_buf_ && tx_idle_sem_ && tx_ready_sem_ &&
+        xTaskCreatePinnedToCore(FlushWorkerTask, "lcd_flush", 4096, this, 5, nullptr, 1) == pdPASS)
+    {
+        async_flush_ready_ = true;
         xSemaphoreGive(tx_idle_sem_);
-        xTaskCreatePinnedToCore(FlushWorkerTask, "lcd_flush", 4096, this, 5, nullptr, 1);
+        InitFrameCopy();
         ESP_LOGI(kTag, "Dual-core dirty-rect LCD flush worker started on CPU1");
     }
+    else
+    {
+        heap_caps_free(async_tx_buf_);
+        heap_caps_free(prev_tx_buf_);
+        async_tx_buf_ = nullptr;
+        prev_tx_buf_ = nullptr;
+        if (tx_idle_sem_) vSemaphoreDelete(tx_idle_sem_);
+        if (tx_ready_sem_) vSemaphoreDelete(tx_ready_sem_);
+        tx_idle_sem_ = nullptr;
+        tx_ready_sem_ = nullptr;
+        ESP_LOGW(kTag, "LCD async pipeline unavailable, using synchronous flush");
+    }
     return ESP_OK;
+}
+
+/*
+ * 函数名称：Board::InitFrameCopy
+ * 输入参数：无
+ * 返回参数：无
+ * 功能介绍：初始化串行执行两种帧拷贝请求的 GDMA 通道
+ * 使用说明：SPI 刷屏任务创建后调用，初始化失败时保留 CPU 拷贝路径
+ */
+void Board::InitFrameCopy()
+{
+    background_copy_done_ = xSemaphoreCreateBinary();
+    submit_copy_done_ = xSemaphoreCreateBinary();
+    async_memcpy_config_t config = {};
+    config.backlog = 2;
+    config.dma_burst_size = kFrameCopyAlignment;
+    if (background_copy_done_ && submit_copy_done_ &&
+        esp_async_memcpy_install(&config, &frame_copy_) == ESP_OK)
+    {
+        ESP_LOGI(kTag, "Frame GDMA enabled | internal_free=%u B",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        return;
+    }
+    if (background_copy_done_) vSemaphoreDelete(background_copy_done_);
+    if (submit_copy_done_) vSemaphoreDelete(submit_copy_done_);
+    background_copy_done_ = nullptr;
+    submit_copy_done_ = nullptr;
+    ESP_LOGW(kTag, "Frame GDMA unavailable, using CPU memcpy");
+}
+
+/*
+ * 函数名称：Board::OnBackgroundCopyDone
+ * 输入参数：GDMA 句柄、事件和底图完成信号量
+ * 返回参数：是否唤醒了更高优先级任务
+ * 功能介绍：通知 CPU0 底图可供绘制
+ * 使用说明：GDMA 中断上下文调用
+ */
+bool Board::OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg)
+{
+    BaseType_t wake = pdFALSE;
+    xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(arg), &wake);
+    return wake == pdTRUE;
+}
+
+/*
+ * 函数名称：Board::OnSubmitCopyDone
+ * 输入参数：GDMA 句柄、事件和 Board 实例
+ * 返回参数：是否唤醒了更高优先级任务
+ * 功能介绍：通知 CPU1 发送数据已就绪，同时释放 CPU0 画布读租用
+ * 使用说明：GDMA 中断上下文调用，驱动已同步目标缓存
+ */
+bool Board::OnSubmitCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg)
+{
+    auto* self = static_cast<Board*>(arg);
+    BaseType_t wake = pdFALSE;
+    xSemaphoreGiveFromISR(self->submit_copy_done_, &wake);
+    xSemaphoreGiveFromISR(self->tx_ready_sem_, &wake);
+    return wake == pdTRUE;
+}
+
+/*
+ * 函数名称：Board::StartBackgroundCopy
+ * 输入参数：dst，画布；src，当前缸底图，均为一整帧
+ * 返回参数：是否成功排入 GDMA
+ * 功能介绍：在模拟更新期间预取底图到画布
+ * 使用说明：切缸处理后调用，驱动 FIFO 保证先完成上一帧对画布的读操作
+ */
+bool Board::StartBackgroundCopy(uint16_t* dst, const uint16_t* src)
+{
+    return frame_copy_ && esp_async_memcpy(frame_copy_, dst, const_cast<uint16_t*>(src),
+        kFrameBytes, OnBackgroundCopyDone, background_copy_done_) == ESP_OK;
+}
+
+/*
+ * 函数名称：Board::FinishBackgroundCopy
+ * 输入参数：started，本帧底图是否交给 GDMA
+ * 返回参数：无
+ * 功能介绍：等待底图写入和上一帧的画布读取都结束
+ * 使用说明：模拟更新后、开始绘制前调用，回退 CPU 拷贝时也须调用
+ */
+void Board::FinishBackgroundCopy(bool started)
+{
+    if (started)
+    {
+        xSemaphoreTake(background_copy_done_, portMAX_DELAY);
+    }
+    if (submit_copy_pending_)
+    {
+        xSemaphoreTake(submit_copy_done_, portMAX_DELAY);
+        submit_copy_pending_ = false;
+    }
 }
 
 /*
@@ -392,7 +499,7 @@ esp_err_t Board::SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int hei
     {
         *wait_us = 0;
     }
-    if (!async_tx_buf_ || !tx_idle_sem_ || !tx_ready_sem_)
+    if (!async_flush_ready_)
     {
         return FlushFrame(rgb565_buf, width, height);
     }
@@ -406,8 +513,13 @@ esp_err_t Board::SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int hei
     {
         *wait_us = esp_timer_get_time() - wait_start_us;
     }
-    std::memcpy(async_tx_buf_, rgb565_buf,
-                static_cast<size_t>(width) * height * sizeof(uint16_t));
+    if (frame_copy_ && esp_async_memcpy(frame_copy_, async_tx_buf_,
+        const_cast<uint16_t*>(rgb565_buf), kFrameBytes, OnSubmitCopyDone, this) == ESP_OK)
+    {
+        submit_copy_pending_ = true;
+        return ESP_OK;
+    }
+    std::memcpy(async_tx_buf_, rgb565_buf, kFrameBytes);
     xSemaphoreGive(tx_ready_sem_);
     return ESP_OK;
 }

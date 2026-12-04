@@ -47,3 +47,6 @@
 #define BOARD_AUDIO_DIN_PIN       GPIO_NUM_6
 #define BOARD_AUDIO_WS_PIN        GPIO_NUM_7
 #define BOARD_AUDIO_DOUT_PIN      GPIO_NUM_8
+
+// ESP32-S3 GDMA 访问外部 RAM 使用整条 64 字节缓存线。
+inline constexpr unsigned kFrameCopyAlignment = 64;

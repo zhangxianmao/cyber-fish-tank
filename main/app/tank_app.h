@@ -13,7 +13,7 @@ public:
 
 private:
     void Update(float dt_sec);
-    void Render();
+    void Render(bool background_ready = false);
     void HandleButtons(float dt_sec);
 
     gfx::Canvas canvas_;

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <esp_err.h>
+#include <esp_async_memcpy.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -39,8 +40,14 @@ public:
     esp_err_t FlushFrame(const uint16_t* rgb565_buf, int width, int height);
 
     // 拷贝整帧到发送缓冲并唤醒 CPU1。wait_us 可接收等待缓冲的耗时，回退同步刷屏时为 0。
+    // 该帧之后，CPU0 再写入画布前须先调用 FinishBackgroundCopy。
     esp_err_t SubmitFrameAsync(const uint16_t* rgb565_buf, int width, int height,
                                int64_t* wait_us = nullptr);
+
+    // 预取下一帧底图；返回 false 时由 Render 执行同步拷贝。
+    bool StartBackgroundCopy(uint16_t* dst, const uint16_t* src);
+    // CPU0 绘制前等待本帧底图和仍在读取画布的提交操作。
+    void FinishBackgroundCopy(bool started);
 
     // 取出并清零 CPU1 已处理帧的统计。
     FlushStats TakeFlushStats();
@@ -67,6 +74,9 @@ private:
                                            esp_lcd_panel_io_event_data_t* edata,
                                            void* user_ctx);
     static void FlushWorkerTask(void* arg);
+    static bool OnBackgroundCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
+    static bool OnSubmitCopyDone(async_memcpy_handle_t, async_memcpy_event_t*, void* arg);
+    void InitFrameCopy();
 
     static constexpr int kStripLines = 15;  // 240 / 15 = 16 条细粒度脏区条带
 
@@ -83,6 +93,11 @@ private:
     uint16_t* async_tx_buf_ = nullptr;
     uint16_t* prev_tx_buf_ = nullptr;
     bool force_full_refresh_ = true;
+    bool async_flush_ready_ = false;
+    async_memcpy_handle_t frame_copy_ = nullptr;
+    SemaphoreHandle_t background_copy_done_ = nullptr;
+    SemaphoreHandle_t submit_copy_done_ = nullptr;
+    bool submit_copy_pending_ = false;
     SemaphoreHandle_t tx_idle_sem_ = nullptr;
     SemaphoreHandle_t tx_ready_sem_ = nullptr;
     portMUX_TYPE flush_stats_lock_ = portMUX_INITIALIZER_UNLOCKED;

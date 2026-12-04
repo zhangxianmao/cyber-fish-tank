@@ -10,6 +10,11 @@ inline constexpr float kCausticUpdateHz = 8.0f;
 
 inline constexpr float kTailSwishAmp = 0.15f;
 
+inline constexpr float kSharkCruiseMin = 60.0f;
+inline constexpr float kSharkCruiseMax = 80.0f;
+inline constexpr float kSharkLungeSpeed = 190.0f;
+inline constexpr float kSharkBaseSuccess = 0.45f;
+
 }  // namespace sim::tuning
 
 #endif

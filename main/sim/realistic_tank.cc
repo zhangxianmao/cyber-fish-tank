@@ -274,7 +274,7 @@ bool RealisticTank::Init(int width, int height) {
 
     shark_ = {};
     shark_.state = SharkState::kHidden;
-    shark_.cooldown_sec = RandF(kSharkMinCooldownSec, kSharkMaxCooldownSec);
+    shark_.cooldown_sec = SharkCooldown();
     replenishing_ = false;
     replenish_timer_ = 0.0f;
     benthic_refresh_timer_ = RandF(18.0f, 30.0f);
@@ -313,7 +313,7 @@ void RealisticTank::NextBiome() {
     RebuildSceneBackdrop();
     PopulateInitialEcosystem();
     shark_ = {};
-    shark_.cooldown_sec = RandF(kSharkMinCooldownSec, kSharkMaxCooldownSec);
+    shark_.cooldown_sec = SharkCooldown();
     whale_pair_ = {};
     for (auto& flash : flashes_) flash.active = false;
     replenishing_ = false;
@@ -945,58 +945,132 @@ void RealisticTank::TriggerBiteShockwave(float bx, float by, float bz) {
     ESP_LOGI(kTag, "Bite shockwave startled %d nearby fish!", startled);
 }
 
-int RealisticTank::FindSharkPreyAlongPath(float previous_mouth_x, float mouth_x, float mouth_y) const {
-    constexpr float kBiteReach = 20.0f;
-    const float direction = shark_.facing_right ? 1.0f : -1.0f;
-    int best = -1;
-    float best_d2 = kBiteReach * kBiteReach;
-    for (int i = 0; i < kMaxSwimmers; ++i) {
-        const auto& f = swimmers_[i];
-        if (!f.active || !f.is_edible_fish || f.being_eaten) continue;
-        if ((f.wx - previous_mouth_x) * direction < 0.0f) continue;
-
-        // 检查嘴在这一帧扫过的线段和前方能咬到的范围。
-        const float ahead = std::max(0.0f, (f.wx - mouth_x) * direction);
-        const float dy = f.wy - mouth_y;
-        const float dz = f.wz - shark_.wz;
-        const float d2 = ahead * ahead + dy * dy + dz * dz;
-        if (d2 >= best_d2) continue;
-
-        const auto p = Project3D(f.wx, f.wy, f.wz);
-        if (p.sx < 4 || p.sx >= width_ - 4 || p.sy < 0 || p.sy >= height_) continue;
-        best_d2 = d2;
-        best = i;
-    }
-    return best;
+/*
+ * 函数名称：RealisticTank::SharkMouthPosition
+ * 输入参数：无
+ * 返回参数：嘴部世界坐标
+ * 功能介绍：将精灵的嘴部位置转换到当前的世界尺寸
+ * 使用说明：在更新投影尺寸之后调用
+ */
+RealisticTank::WorldPoint RealisticTank::SharkMouthPosition() const
+{
+    const float scale = shark_.sprite_scale * (shark_.wz / kFocalLen);
+    return {shark_.wx + shark_.turn_side * 41.0f * scale,
+            shark_.wy - 3.0f * scale, shark_.wz};
 }
 
-void RealisticTank::StartSharkRaid() {
+/*
+ * 函数名称：RealisticTank::FindSharkTarget
+ * 输入参数：mouth，嘴部世界坐标
+ * 返回参数：最佳可食用鱼的下标，找不到时返回 -1
+ * 功能介绍：在视锥内按接近程度和落单情况选择目标
+ * 使用说明：仅巡游阶段调用
+ */
+int RealisticTank::FindSharkTarget(const WorldPoint& mouth) const
+{
+    int target = -1;
+    float best = 0.0f;
+    for (int i = 0; i < kMaxSwimmers; ++i)
+    {
+        const auto& f = swimmers_[i];
+        if (!f.active || !f.is_edible_fish || f.being_eaten) continue;
+        const float dx = (f.wx - mouth.x) * shark_.turn_side;
+        const float dy = f.wy - mouth.y;
+        const float dz = f.wz - mouth.z;
+        const float cone = dx * 0.7002f;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (dx <= 0.0f || d2 > 140.0f * 140.0f || std::fabs(dz) > 40.0f ||
+            dy * dy + dz * dz > cone * cone) continue;
+        const auto p = Project3D(f.wx, f.wy, f.wz);
+        if (p.sx < 4 || p.sx >= width_ - 4 || p.sy < 4 || p.sy >= height_ - 4) continue;
+
+        unsigned peers = 0;
+        for (int j = 0; j < kMaxSwimmers && peers < 2; ++j)
+        {
+            const auto& other = swimmers_[j];
+            if (j == i || !other.active || other.being_eaten || other.asset_id != f.asset_id) continue;
+            const float x = other.wx - f.wx;
+            const float y = other.wy - f.wy;
+            const float z = other.wz - f.wz;
+            peers += x * x + y * y + z * z < 40.0f * 40.0f;
+        }
+        const float score = 1.0f / std::max(1.0f, std::sqrt(d2)) + (peers < 2 ? 0.5f : 0.0f);
+        if (score > best)
+        {
+            best = score;
+            target = i;
+        }
+    }
+    return target;
+}
+
+/*
+ * 函数名称：RealisticTank::SetSharkState
+ * 输入参数：state，目标状态；distance，当前目标距离
+ * 返回参数：无
+ * 功能介绍：切换鲨鱼阶段并记录串口事件
+ * 使用说明：阶段转换时调用，会重新开始阶段计时
+ */
+void RealisticTank::SetSharkState(SharkState state, float distance)
+{
+    static constexpr const char* kStateNames[] = {
+        "Hidden", "Entering", "Cruising", "Stalking", "Lunging",
+        "Biting", "Shaking", "Missed", "Sated", "Leaving",
+    };
+    shark_.state = state;
+    shark_.state_timer = 0.0f;
+    ESP_LOGI(kTag, "SHARK state=%s target=#%d dist=%.0f speed=%.0f hunger=%.2f",
+             kStateNames[static_cast<unsigned>(state)], shark_.prey_idx,
+             distance, shark_.speed, shark_.hunger);
+}
+
+/*
+ * 函数名称：RealisticTank::SharkCooldown
+ * 输入参数：无
+ * 返回参数：由饥饿度和扰动决定的冷却秒数
+ * 功能介绍：饥饿程度越高，越早开始下一趟巡游
+ * 使用说明：切缸、初始化或鲨鱼出场结束时调用
+ */
+float RealisticTank::SharkCooldown() const
+{
+    return std::max(2.0f, std::lerp(30.0f, 5.0f, shark_.hunger) + RandF(-3.0f, 3.0f));
+}
+
+/*
+ * 函数名称：RealisticTank::StartSharkRaid
+ * 输入参数：无
+ * 返回参数：无
+ * 功能介绍：从侧面或深水斜向入场，按景深初始化路线
+ * 使用说明：海水缸中鲨鱼隐藏时调用
+ */
+void RealisticTank::StartSharkRaid()
+{
+    const float hunger = shark_.hunger;
+    shark_ = {};
+    shark_.hunger = hunger;
     const uint32_t entry_roll = esp_random() % 100;
-    const bool from_near = entry_roll < 30;
-    const bool from_deep = entry_roll >= 80;
-    const bool from_left = (esp_random() & 1U) == 0;
-
-    shark_.state = SharkState::kCruising;
-    shark_.facing_right = from_left;
-    shark_.prey_idx = -1;
-    shark_.bite_timer = 0.0f;
-    shark_.wave_phase = RandF(0.0f, 6.28f);
-
-    // 入场时确定整趟路线的高度、深度和大小。
-    if (from_near) shark_.wz = RandF(206.0f, 235.0f);
-    else if (from_deep) shark_.wz = RandF(385.0f, 430.0f);
-    else shark_.wz = RandF(260.0f, 340.0f);
-    shark_.wy = RandF(-16.0f, 44.0f);
-    const auto projection = Project3D(0.0f, shark_.wy, shark_.wz);
-    shark_.sprite_scale = std::clamp(projection.scale * 1.10f, 0.52f, 1.56f);
-    const float start_x = (width_ * 0.5f + shark_.sprite_scale * kSharkSpriteHalfWidth + 12.0f) *
-                          (shark_.wz / kFocalLen);
-    shark_.wx = from_left ? -start_x : start_x;
-    shark_.vx = from_left ? 104.0f : -104.0f;
-
-    ESP_LOGI(kTag, "3D SHARK RAID (%s)! Direction=%s | EdibleFish=%d",
-             from_near ? "NEAR-3D" : (from_deep ? "DEEP-3D" : "MID-3D"),
-             from_left ? "RIGHT" : "LEFT", EdibleFishCount());
+    shark_.approach_from_depth = (esp_random() % 100) < 30;
+    shark_.facing_right = (esp_random() & 1U) == 0;
+    shark_.turn_side = shark_.facing_right ? 1.0f : -1.0f;
+    shark_.wave_phase = RandF(0.0f, 6.2831853f);
+    shark_.route_y = RandF(-16.0f, 44.0f);
+    shark_.wy = shark_.route_y;
+    shark_.route_z = entry_roll < 30 ? RandF(206.0f, 235.0f)
+        : (entry_roll >= 80 ? RandF(385.0f, 430.0f) : RandF(260.0f, 340.0f));
+    shark_.wz = shark_.route_z;
+    if (shark_.approach_from_depth)
+    {
+        shark_.route_z = RandF(255.0f, 285.0f);
+        shark_.wz = RandF(440.0f, 460.0f);
+        shark_.vz = RandF(-80.0f, -60.0f);
+    }
+    shark_.sprite_scale = std::clamp(Project3D(0.0f, shark_.wy, shark_.wz).scale * 1.10f,
+                                     0.52f, 1.56f);
+    const float margin = shark_.sprite_scale * kSharkSpriteHalfWidth + 12.0f;
+    const float start_x = (width_ * 0.5f + margin) * (shark_.wz / kFocalLen);
+    shark_.wx = -shark_.turn_side * start_x;
+    shark_.vx = shark_.turn_side * shark_.speed;
+    SetSharkState(SharkState::kEntering);
 }
 
 void RealisticTank::TriggerSharkOrSpawn() {
@@ -1041,67 +1115,205 @@ void RealisticTank::OnTouch(int x, int y) {
     }
 }
 
-void RealisticTank::UpdateShark(float dt_sec) {
-    if (shark_.state == SharkState::kHidden) {
-        shark_.cooldown_sec -= dt_sec;
-        if (shark_.cooldown_sec <= 0.0f) StartSharkRaid();
-        return;
-    }
-
-    const float step_x = shark_.vx * dt_sec;
-    shark_.wx += step_x;
-    shark_.wave_phase += dt_sec * 8.0f;
-    constexpr float kTau = 6.2831853f;
-    if (shark_.wave_phase >= kTau) shark_.wave_phase -= kTau;
-
-    const float direction = shark_.facing_right ? 1.0f : -1.0f;
-    const float world_scale = shark_.sprite_scale * (shark_.wz / kFocalLen);
-    const float mouth_x = shark_.wx + direction * 41.0f * world_scale;
-    const float mouth_y = shark_.wy - 3.0f * world_scale;
-
-    if (shark_.state == SharkState::kBiting) {
+/*
+ * 函数名称：RealisticTank::MissSharkAttack
+ * 输入参数：distance，冲刺结束时目标距离
+ * 返回参数：无
+ * 功能介绍：减速并让猎物沿高度方向闪避
+ * 使用说明：冲刺未咬中或成功率判定失败时调用
+ */
+void RealisticTank::MissSharkAttack(float distance)
+{
+    ++shark_.misses;
+    if (shark_.prey_idx >= 0)
+    {
         auto& prey = swimmers_[shark_.prey_idx];
-        shark_.bite_timer -= dt_sec;
-        if (shark_.bite_timer > 0.0f) {
-            const float pull = std::min(1.0f, dt_sec * 24.0f);
-            prey.wx += (mouth_x - prey.wx) * pull;
-            prey.wy += (mouth_y - prey.wy) * pull;
-            prey.wz += (shark_.wz - prey.wz) * pull;
-            prey.base_scale = std::max(0.30f, prey.base_scale * (1.0f - dt_sec * 4.8f));
-        } else {
-            prey.active = false;
-            prey.being_eaten = false;
-            shark_.prey_idx = -1;
-            shark_.state = SharkState::kLeaving;
-            const auto mouth = Project3D(mouth_x, mouth_y, shark_.wz);
-            EmitBiteBurst(mouth.subpixel_x, mouth.subpixel_y);
-            ESP_LOGI(kTag, "CHOMP! 3D Shark ate 1 fish! Remaining edible fish=%d", EdibleFishCount());
+        if (prey.active)
+        {
+            prey.panic_timer = 1.5f;
+            const bool flee_up = prey.wy < 55.0f && (prey.wy >= shark_.wy || prey.wy < -35.0f);
+            prey.vy = flee_up ? 160.0f : -160.0f;
         }
+    }
+    SetSharkState(SharkState::kMissed, distance);
+    shark_.prey_idx = -1;
+}
+
+/*
+ * 函数名称：RealisticTank::UpdateShark
+ * 输入参数：dt_sec，模拟时间步长（秒）
+ * 返回参数：无
+ * 功能介绍：更新鲨鱼入场、追踪、冲刺、咬合、甩头和退场
+ * 使用说明：仅海水缸使用，每趟至多吃一条鱼、扑空两次
+ */
+void RealisticTank::UpdateShark(float dt_sec)
+{
+    auto& s = shark_;
+    if (s.state == SharkState::kHidden)
+    {
+        s.hunger = std::min(1.0f, s.hunger + dt_sec / 40.0f);
+        s.cooldown_sec -= dt_sec;
+        if (s.cooldown_sec <= 0.0f) StartSharkRaid();
         return;
     }
 
-    const float exit_x = width_ * 0.5f * (shark_.wz / kFocalLen) +
-                         (kSharkSpriteHalfWidth + 2.0f) * world_scale;
-    if (shark_.wx * direction >= exit_x) {
-        shark_.state = SharkState::kHidden;
-        shark_.cooldown_sec = RandF(kSharkMinCooldownSec, kSharkMaxCooldownSec);
-        ESP_LOGI(kTag, "3D Shark swam cleanly off-screen. Next pass in %.1fs", shark_.cooldown_sec);
+    s.state_timer += dt_sec;
+    s.route_timer += dt_sec;
+    const auto previous_mouth = SharkMouthPosition();
+    const float cruise_t = 0.5f + 0.5f * gfx::FastSin(s.route_timer * 0.9f);
+    s.target_speed = std::lerp(tuning::kSharkCruiseMin, tuning::kSharkCruiseMax, cruise_t);
+    float desired_vy = (s.route_y + gfx::FastSin(s.route_timer * 0.5f) * 12.0f - s.wy) * 1.3f;
+    float desired_vz = (s.route_z + gfx::FastSin(s.route_timer * 0.3f) * 15.0f - s.wz) * 1.3f;
+    if (s.state == SharkState::kEntering && s.approach_from_depth)
+    {
+        desired_vz = std::max(-80.0f, (s.route_z - s.wz) * 1.55f);
+    }
+    auto* prey = s.prey_idx >= 0 ? &swimmers_[s.prey_idx] : nullptr;
+    if (prey && !prey->active) prey = nullptr;
+    if (prey && (s.state == SharkState::kStalking || s.state == SharkState::kLunging))
+    {
+        desired_vy = std::clamp((prey->wy - previous_mouth.y) * 2.3f, -45.0f, 45.0f);
+        desired_vz = std::clamp((prey->wz - previous_mouth.z) * 2.0f, -42.0f, 42.0f);
+    }
+    if (s.state == SharkState::kLunging) s.target_speed = tuning::kSharkLungeSpeed;
+    if (s.state == SharkState::kBiting || s.state == SharkState::kShaking ||
+        s.state == SharkState::kSated || s.state == SharkState::kLeaving) s.target_speed = 55.0f;
+    if (s.state == SharkState::kMissed) s.target_speed = 50.0f;
+    const float accel = (s.state == SharkState::kLunging ? 400.0f : 175.0f) * dt_sec;
+    s.speed += std::clamp(s.target_speed - s.speed, -accel, accel);
+    s.vx = s.turn_side * s.speed;
+    s.vy += std::clamp(desired_vy - s.vy, -40.0f * dt_sec, 40.0f * dt_sec);
+    s.vz += std::clamp(desired_vz - s.vz, -30.0f * dt_sec, 30.0f * dt_sec);
+    s.wx += s.vx * dt_sec;
+    s.wy = std::clamp(s.wy + s.vy * dt_sec, -52.0f, 68.0f);
+    s.wz = std::clamp(s.wz + s.vz * dt_sec, kNearZ, kFarZ);
+    s.sprite_scale = std::clamp(Project3D(s.wx, s.wy, s.wz).scale * 1.10f, 0.52f, 1.56f);
+    s.pitch = std::clamp(-s.vy / s.speed * 0.3f, -0.12f, 0.12f);
+    if (s.state == SharkState::kShaking)
+    {
+        s.pitch += 0.10f * gfx::FastSin(s.state_timer * (3.0f * 6.2831853f / 0.4f));
+    }
+    s.wave_phase += dt_sec * (0.9f * 6.2831853f / 70.0f) * s.speed;
+    if (s.wave_phase >= 6.2831853f) s.wave_phase -= 6.2831853f;
+
+    const auto mouth = SharkMouthPosition();
+    const auto screen_mouth = Project3D(mouth.x, mouth.y, mouth.z);
+    const bool mouth_visible = screen_mouth.sx >= 6 && screen_mouth.sx < width_ - 6;
+    const float world_scale = s.sprite_scale * (s.wz / kFocalLen);
+    const float exit_x = width_ * 0.5f * (s.wz / kFocalLen) + (kSharkSpriteHalfWidth + 2.0f) * world_scale;
+    if (s.wx * s.turn_side >= exit_x && s.state != SharkState::kBiting && s.state != SharkState::kShaking)
+    {
+        s.prey_idx = -1;
+        s.cooldown_sec = SharkCooldown();
+        SetSharkState(SharkState::kHidden);
         return;
     }
 
-    if (shark_.state != SharkState::kCruising) return;
-    const auto mouth = Project3D(mouth_x, mouth_y, shark_.wz);
-    if (mouth.sx < 6 || mouth.sx >= width_ - 6) return;
-
-    const int prey_idx = FindSharkPreyAlongPath(mouth_x - step_x, mouth_x, mouth_y);
-    if (prey_idx < 0) return;
-
-    auto& prey = swimmers_[prey_idx];
-    prey.being_eaten = true;
-    shark_.prey_idx = prey_idx;
-    shark_.bite_timer = 0.14f;
-    shark_.state = SharkState::kBiting;
-    TriggerBiteShockwave(mouth_x, mouth_y, shark_.wz);
+    const float dx = prey ? prey->wx - mouth.x : 0.0f;
+    const float dy = prey ? prey->wy - mouth.y : 0.0f;
+    const float dz = prey ? prey->wz - mouth.z : 0.0f;
+    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    switch (s.state)
+    {
+        case SharkState::kEntering:
+            if (mouth_visible && (!s.approach_from_depth || s.wz <= s.route_z + 20.0f))
+                SetSharkState(SharkState::kCruising);
+            break;
+        case SharkState::kCruising:
+            if (mouth_visible && s.state_timer > 0.45f)
+            {
+                s.prey_idx = FindSharkTarget(mouth);
+                if (s.prey_idx >= 0)
+                {
+                    const auto& target = swimmers_[s.prey_idx];
+                    const float x = target.wx - mouth.x;
+                    const float y = target.wy - mouth.y;
+                    const float z = target.wz - mouth.z;
+                    SetSharkState(SharkState::kStalking, std::sqrt(x * x + y * y + z * z));
+                }
+            }
+            break;
+        case SharkState::kStalking:
+            if (!prey || distance > 180.0f || dx * s.turn_side < -25.0f)
+            {
+                s.prey_idx = -1;
+                SetSharkState(SharkState::kCruising, distance);
+            }
+            else if (distance < 60.0f)
+            {
+                SetSharkState(SharkState::kLunging, distance);
+            }
+            break;
+        case SharkState::kLunging:
+        {
+            s.jaw_open = std::min(1.0f, s.state_timer / 0.2f);
+            const float x = previous_mouth.x - mouth.x;
+            const float y = previous_mouth.y - mouth.y;
+            const float z = previous_mouth.z - mouth.z;
+            const float t = std::clamp((dx * x + dy * y + dz * z) /
+                                      (x * x + y * y + z * z + 0.001f), 0.0f, 1.0f);
+            const float mx = dx - t * x, my = dy - t * y, mz = dz - t * z;
+            const float swept_sq = mx * mx + my * my + mz * mz;
+            if (prey && mouth_visible && swept_sq < 22.0f * 22.0f)
+            {
+                if (RandF(0.0f, 1.0f) < tuning::kSharkBaseSuccess + s.hunger * 0.3f)
+                {
+                    prey->being_eaten = true;
+                    s.jaw_open = 1.0f;
+                    SetSharkState(SharkState::kBiting, std::sqrt(swept_sq));
+                }
+                else
+                {
+                    MissSharkAttack(std::sqrt(swept_sq));
+                }
+            }
+            else if (!prey || s.state_timer >= 0.50f)
+            {
+                MissSharkAttack(distance);
+            }
+            break;
+        }
+        case SharkState::kBiting:
+            if (prey && s.state_timer < 0.12f)
+            {
+                const float pull = std::min(1.0f, dt_sec * 24.0f);
+                prey->wx += (mouth.x - prey->wx) * pull;
+                prey->wy += (mouth.y - prey->wy) * pull;
+                prey->wz += (mouth.z - prey->wz) * pull;
+                prey->base_scale = std::max(0.30f, prey->base_scale * (1.0f - dt_sec * 4.8f));
+            }
+            else
+            {
+                if (prey)
+                {
+                    prey->active = false;
+                    prey->being_eaten = false;
+                    EmitBiteBurst(screen_mouth.subpixel_x, screen_mouth.subpixel_y);
+                    TriggerBiteShockwave(mouth.x, mouth.y, mouth.z);
+                    ESP_LOGI(kTag, "CHOMP! Remaining edible fish=%d", EdibleFishCount());
+                }
+                s.prey_idx = -1;
+                SetSharkState(SharkState::kShaking);
+            }
+            break;
+        case SharkState::kShaking:
+            s.jaw_open = std::max(0.0f, 1.0f - s.state_timer / 0.4f);
+            if (s.state_timer >= 0.4f)
+            {
+                s.hunger = std::max(0.0f, s.hunger - 0.6f);
+                SetSharkState(SharkState::kSated);
+            }
+            break;
+        case SharkState::kMissed:
+            s.jaw_open = std::max(0.0f, s.jaw_open - dt_sec * 6.0f);
+            if (s.state_timer >= 0.6f)
+                SetSharkState(s.misses >= 2 ? SharkState::kLeaving : SharkState::kCruising);
+            break;
+        case SharkState::kHidden:
+        case SharkState::kSated:
+        case SharkState::kLeaving:
+            break;
+    }
 }
 
 void RealisticTank::StartWhalePass() {
@@ -1658,19 +1870,22 @@ void RealisticTank::Render(gfx::Canvas& canvas) const {
                                     f.pitch_slope);
             }
         } else if (it.kind == RenderKind::kShark) {
-            const bool biting = shark_.state == SharkState::kBiting;
+            const bool biting = shark_.jaw_open >= 0.5f;
             const auto id = biting ? assets::AssetId::kSharkBite : assets::AssetId::kSharkCruise;
             const auto* sa = store.Get(id);
             if (sa && sa->rgb565 && sa->alpha) {
                 const auto proj = Project3D(shark_.wx, shark_.wy, shark_.wz);
                 const float sc = shark_.sprite_scale;
-                const float side = shark_.facing_right ? 1.0f : -1.0f;
+                const float side = shark_.turn_side;
                 // 当前两帧为 112×40 与 112×44，咬合帧的躯干中心比巡游帧高约 2 个源像素。
                 const float center_y = proj.subpixel_y + (biting ? 2.0f * sc : 0.0f);
                 const auto& texture = fish_textures_[static_cast<size_t>(id)];
+                float tail_amp = 0.8f;
+                if (shark_.state == SharkState::kShaking) tail_amp *= 2.5f;
+                if (shark_.state == SharkState::kSated) tail_amp *= 0.65f;
                 canvas.BlitFish(sa->rgb565, sa->alpha, sa->width, sa->height,
-                                proj.subpixel_x, center_y, side, shark_.wave_phase, 0.8f * sc,
-                                sc, sc, water_haze_color_, proj.haze, 0.0f,
+                                proj.subpixel_x, center_y, side, shark_.wave_phase, tail_amp * sc,
+                                sc, sc, water_haze_color_, proj.haze, shark_.pitch * side,
                                 texture.alpha_blocks, texture.expanded_colors, 0.12f);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {

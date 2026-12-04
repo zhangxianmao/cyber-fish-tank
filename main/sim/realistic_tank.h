@@ -41,9 +41,15 @@ public:
 private:
     enum class SharkState : uint8_t {
         kHidden = 0,
-        kCruising,   // 横穿鱼缸，只有嘴边遇到鱼才捕食
+        kEntering,
+        kCruising,
+        kStalking,
+        kLunging,
         kBiting,
-        kLeaving,    // 咬合后沿原路线继续游出
+        kShaking,
+        kMissed,
+        kSated,
+        kLeaving,
     };
 
     enum class BenthicKind : uint8_t {
@@ -103,6 +109,12 @@ private:
         float bubble_timer = 6.0f;
     };
 
+    struct WorldPoint {
+        float x;
+        float y;
+        float z;
+    };
+
     struct Shark {
         SharkState state = SharkState::kHidden;
         float wx = -320.0f;
@@ -113,7 +125,20 @@ private:
         bool facing_right = true;
         int prey_idx = -1;
         float cooldown_sec = 10.0f;
-        float bite_timer = 0.0f;
+        float vy = 0.0f;
+        float vz = 0.0f;
+        float speed = 70.0f;
+        float target_speed = 70.0f;
+        float pitch = 0.0f;
+        float jaw_open = 0.0f;
+        float state_timer = 0.0f;
+        float route_timer = 0.0f;
+        float route_y = 10.0f;
+        float route_z = 320.0f;
+        float hunger = 0.55f;
+        float turn_side = 1.0f;
+        unsigned misses = 0;
+        bool approach_from_depth = false;
         float wave_phase = 0.0f;
     };
 
@@ -231,7 +256,11 @@ private:
 
     void UpdateShark(float dt_sec);
     void StartSharkRaid();
-    int FindSharkPreyAlongPath(float previous_mouth_x, float mouth_x, float mouth_y) const;
+    WorldPoint SharkMouthPosition() const;
+    int FindSharkTarget(const WorldPoint& mouth) const;
+    void SetSharkState(SharkState state, float distance = 0.0f);
+    void MissSharkAttack(float distance);
+    float SharkCooldown() const;
     void TriggerBiteShockwave(float bx, float by, float bz);
 
     void UpdateWhalePair(float dt_sec);
@@ -245,8 +274,6 @@ private:
     static constexpr int kMaxSwimmers = 54;
     static constexpr int kReplenishTriggerCount = 15;
     static constexpr float kReplenishIntervalSec = 2.0f;
-    static constexpr float kSharkMinCooldownSec = 5.0f;
-    static constexpr float kSharkMaxCooldownSec = 30.0f;
     static constexpr bool kEnableWhalePair = false;  // 鲸鲨资产与代码保留，当前暂停出场
 
     static constexpr int kMaxBenthic = 8;

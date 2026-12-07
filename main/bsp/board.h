@@ -73,6 +73,7 @@ private:
 
     esp_err_t InitI2c();
     esp_err_t InitSpiDisplay();
+    esp_err_t InitSpiHardwareOnCurrentCore();
     esp_err_t InitBacklight();
     esp_err_t InitTouch();
     esp_err_t InitBootButton();
@@ -111,6 +112,8 @@ private:
     bool submit_copy_pending_ = false;
     SemaphoreHandle_t tx_idle_sem_ = nullptr;
     SemaphoreHandle_t tx_ready_sem_ = nullptr;
+    SemaphoreHandle_t spi_init_done_sem_ = nullptr;
+    esp_err_t spi_init_result_ = ESP_FAIL;
     TaskHandle_t flush_task_ = nullptr;
     TaskHandle_t touch_task_ = nullptr;
     portMUX_TYPE flush_stats_lock_ = portMUX_INITIALIZER_UNLOCKED;

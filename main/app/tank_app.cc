@@ -130,9 +130,13 @@ void TankApp::RunLoop()
         draw_accum_us += after_render_us - draw_start_us;
 
         int64_t submit_wait_us = 0;
-        board.SubmitFrameAsync(canvas_.data(), canvas_.width(), canvas_.height(), &submit_wait_us);
+        const esp_err_t submit_err =
+            board.SubmitFrameAsync(canvas_.data(), canvas_.width(), canvas_.height(), &submit_wait_us);
         submit_wait_accum_us += submit_wait_us;
-        esp_task_wdt_reset();
+        if (submit_err == ESP_OK)
+        {
+            esp_task_wdt_reset();
+        }
 
         ++frame_count;
         shark_frame_count += tank_.IsSharkActive();

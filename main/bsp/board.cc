@@ -67,6 +67,9 @@ bool IRAM_ATTR Board::OnColorTransDone(esp_lcd_panel_io_handle_t /*panel_io*/,
     auto* self = static_cast<Board*>(user_ctx);
     BaseType_t high_task_wakeup = pdFALSE;
     xSemaphoreGiveFromISR(self->dma_done_sem_, &high_task_wakeup);
+    // esp_lcd_panel_io_spi.c 丢弃了 on_color_trans_done 的返回值，同核(CPU1)模式下必须
+    // 在此置位延迟调度标志，退出 spi_intr 后立即切回 lcd_flush，避免每条带空等 0.5 ms SysTick。
+    portYIELD_FROM_ISR(high_task_wakeup);
     return high_task_wakeup == pdTRUE;
 }
 
@@ -152,6 +155,58 @@ void Board::SetBacklight(uint8_t percent) {
     ledc_update_duty(kBlLedcMode, kBlLedcChannel);
 }
 
+esp_err_t Board::InitSpiHardwareOnCurrentCore() {
+    const size_t strip_bytes = BOARD_LCD_WIDTH * kStripLines * sizeof(uint16_t);
+
+    spi_bus_config_t buscfg = {};
+    buscfg.mosi_io_num = BOARD_LCD_MOSI_PIN;
+    buscfg.miso_io_num = GPIO_NUM_NC;
+    buscfg.sclk_io_num = BOARD_LCD_SCK_PIN;
+    buscfg.quadwp_io_num = GPIO_NUM_NC;
+    buscfg.quadhd_io_num = GPIO_NUM_NC;
+    buscfg.max_transfer_sz = static_cast<int>(strip_bytes + 64);
+    esp_err_t err = spi_bus_initialize(BOARD_LCD_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK) return err;
+
+    esp_lcd_panel_io_spi_config_t io_cfg = {};
+    io_cfg.cs_gpio_num = BOARD_LCD_CS_PIN;
+    io_cfg.dc_gpio_num = BOARD_LCD_DC_PIN;
+    io_cfg.spi_mode = 0;
+    io_cfg.pclk_hz = BOARD_LCD_PCLK_HZ;
+    io_cfg.trans_queue_depth = 4;
+    io_cfg.lcd_cmd_bits = 8;
+    io_cfg.lcd_param_bits = 8;
+    io_cfg.on_color_trans_done = OnColorTransDone;
+    io_cfg.user_ctx = this;
+    err = esp_lcd_new_panel_io_spi(BOARD_LCD_SPI_HOST, &io_cfg, &panel_io_);
+    if (err != ESP_OK) return err;
+
+    const ili9341_vendor_config_t vendor_cfg = {
+        .init_cmds = kVendorInitCmds,
+        .init_cmds_size = sizeof(kVendorInitCmds) / sizeof(kVendorInitCmds[0]),
+    };
+
+    esp_lcd_panel_dev_config_t panel_cfg = {};
+    panel_cfg.reset_gpio_num = BOARD_LCD_RST_PIN;
+    panel_cfg.flags.reset_active_high = 1;
+    panel_cfg.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
+    panel_cfg.bits_per_pixel = 16;
+    panel_cfg.vendor_config = const_cast<ili9341_vendor_config_t*>(&vendor_cfg);
+    err = esp_lcd_new_panel_ili9341(panel_io_, &panel_cfg, &panel_);
+    if (err != ESP_OK) return err;
+
+    if ((err = esp_lcd_panel_reset(panel_)) != ESP_OK) return err;
+    if ((err = esp_lcd_panel_init(panel_)) != ESP_OK) return err;
+    if ((err = esp_lcd_panel_invert_color(panel_, BOARD_LCD_INVERT_COLOR)) != ESP_OK) return err;
+    if ((err = esp_lcd_panel_swap_xy(panel_, BOARD_LCD_SWAP_XY)) != ESP_OK) return err;
+    if ((err = esp_lcd_panel_mirror(panel_, BOARD_LCD_MIRROR_X, BOARD_LCD_MIRROR_Y)) != ESP_OK) return err;
+    if ((err = esp_lcd_panel_disp_on_off(panel_, true)) != ESP_OK) return err;
+
+    ESP_LOGI(kTag, "SPI2 + ILI9341 initialized on CPU%d (ISR pinned to same core as lcd_flush)",
+             static_cast<int>(xPortGetCoreID()));
+    return ESP_OK;
+}
+
 esp_err_t Board::InitSpiDisplay() {
     dma_done_sem_ = xSemaphoreCreateBinary();
     if (!dma_done_sem_) {
@@ -170,59 +225,29 @@ esp_err_t Board::InitSpiDisplay() {
         }
     }
 
-    spi_bus_config_t buscfg = {};
-    buscfg.mosi_io_num = BOARD_LCD_MOSI_PIN;
-    buscfg.miso_io_num = GPIO_NUM_NC;
-    buscfg.sclk_io_num = BOARD_LCD_SCK_PIN;
-    buscfg.quadwp_io_num = GPIO_NUM_NC;
-    buscfg.quadhd_io_num = GPIO_NUM_NC;
-    buscfg.max_transfer_sz = static_cast<int>(strip_bytes + 64);
-    ESP_ERROR_CHECK(spi_bus_initialize(BOARD_LCD_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
-
-    esp_lcd_panel_io_spi_config_t io_cfg = {};
-    io_cfg.cs_gpio_num = BOARD_LCD_CS_PIN;
-    io_cfg.dc_gpio_num = BOARD_LCD_DC_PIN;
-    io_cfg.spi_mode = 0;
-    io_cfg.pclk_hz = BOARD_LCD_PCLK_HZ;
-    io_cfg.trans_queue_depth = 4;
-    io_cfg.lcd_cmd_bits = 8;
-    io_cfg.lcd_param_bits = 8;
-    io_cfg.on_color_trans_done = OnColorTransDone;
-    io_cfg.user_ctx = this;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(BOARD_LCD_SPI_HOST, &io_cfg, &panel_io_));
-
-    const ili9341_vendor_config_t vendor_cfg = {
-        .init_cmds = kVendorInitCmds,
-        .init_cmds_size = sizeof(kVendorInitCmds) / sizeof(kVendorInitCmds[0]),
-    };
-
-    esp_lcd_panel_dev_config_t panel_cfg = {};
-    panel_cfg.reset_gpio_num = BOARD_LCD_RST_PIN;
-    panel_cfg.flags.reset_active_high = 1;
-    panel_cfg.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
-    panel_cfg.bits_per_pixel = 16;
-    panel_cfg.vendor_config = const_cast<ili9341_vendor_config_t*>(&vendor_cfg);
-    ESP_ERROR_CHECK(esp_lcd_new_panel_ili9341(panel_io_, &panel_cfg, &panel_));
-
-    ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
-    ESP_ERROR_CHECK(esp_lcd_panel_init(panel_));
-    ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, BOARD_LCD_INVERT_COLOR));
-    ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel_, BOARD_LCD_SWAP_XY));
-    ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_, BOARD_LCD_MIRROR_X, BOARD_LCD_MIRROR_Y));
-    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
-
-    // 初始化 CPU1 后台智能脏区刷屏流水线（利用空闲第二核 + PSRAM 帧对比，在稳健 40MHz 下大幅提升 FPS）
+    // 初始化 CPU1 后台智能脏区刷屏流水线，并在 CPU1 上完成 SPI2 总线初始化，
+    // 使 SPI2 中断与 FlushWorkerTask 同核运行，彻底消除 ESP-IDF spi_bus_lock 跨核竞态死锁。
     async_tx_buf_ = static_cast<uint16_t*>(heap_caps_aligned_alloc(
         kFrameCopyAlignment, kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     prev_tx_buf_ = static_cast<uint16_t*>(
         heap_caps_malloc(kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     tx_idle_sem_ = xSemaphoreCreateBinary();
     tx_ready_sem_ = xSemaphoreCreateBinary();
+    spi_init_done_sem_ = xSemaphoreCreateBinary();
     force_full_refresh_ = true;
     dma_buf_idx_ = 0;
-    if (async_tx_buf_ && prev_tx_buf_ && tx_idle_sem_ && tx_ready_sem_ &&
+    spi_init_result_ = ESP_FAIL;
+
+    if (async_tx_buf_ && prev_tx_buf_ && tx_idle_sem_ && tx_ready_sem_ && spi_init_done_sem_ &&
         xTaskCreatePinnedToCore(FlushWorkerTask, "lcd_flush", 4096, this, 5, &flush_task_, 1) == pdPASS)
     {
+        xSemaphoreTake(spi_init_done_sem_, portMAX_DELAY);
+        vSemaphoreDelete(spi_init_done_sem_);
+        spi_init_done_sem_ = nullptr;
+        if (spi_init_result_ != ESP_OK) {
+            ESP_LOGE(kTag, "SPI2 display init on CPU1 failed: %s", esp_err_to_name(spi_init_result_));
+            return spi_init_result_;
+        }
         async_flush_ready_ = true;
         xSemaphoreGive(tx_idle_sem_);
         InitFrameCopy();
@@ -230,6 +255,10 @@ esp_err_t Board::InitSpiDisplay() {
     }
     else
     {
+        if (spi_init_done_sem_) {
+            vSemaphoreDelete(spi_init_done_sem_);
+            spi_init_done_sem_ = nullptr;
+        }
         heap_caps_free(async_tx_buf_);
         heap_caps_free(prev_tx_buf_);
         async_tx_buf_ = nullptr;
@@ -238,7 +267,8 @@ esp_err_t Board::InitSpiDisplay() {
         if (tx_ready_sem_) vSemaphoreDelete(tx_ready_sem_);
         tx_idle_sem_ = nullptr;
         tx_ready_sem_ = nullptr;
-        ESP_LOGW(kTag, "LCD async pipeline unavailable, using synchronous flush");
+        ESP_LOGW(kTag, "LCD async pipeline unavailable, using synchronous flush on CPU0");
+        ESP_ERROR_CHECK(InitSpiHardwareOnCurrentCore());
     }
     return ESP_OK;
 }
@@ -351,6 +381,14 @@ bool Board::FinishBackgroundCopy(bool started)
 void Board::FlushWorkerTask(void* arg)
 {
     auto* self = static_cast<Board*>(arg);
+    self->spi_init_result_ = self->InitSpiHardwareOnCurrentCore();
+    if (self->spi_init_done_sem_) {
+        xSemaphoreGive(self->spi_init_done_sem_);
+    }
+    if (self->spi_init_result_ != ESP_OK) {
+        vTaskDelete(nullptr);
+        return;
+    }
     while (true)
     {
         if (xSemaphoreTake(self->tx_ready_sem_, portMAX_DELAY) == pdTRUE)
@@ -734,6 +772,21 @@ esp_err_t Board::InitBootButton() {
 esp_err_t Board::FlushFrame(const uint16_t* rgb565_buf, int width, int height) {
     if (!panel_ || !rgb565_buf || width != BOARD_LCD_WIDTH || height != BOARD_LCD_HEIGHT) {
         return ESP_ERR_INVALID_ARG;
+    }
+
+    // 若异步刷屏管线已就绪，首帧也交由 CPU1 同步执行，保证 SPI2 总线绝不跨核访问。
+    if (async_flush_ready_) {
+        if (xSemaphoreTake(tx_idle_sem_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        force_full_refresh_ = true;
+        std::memcpy(async_tx_buf_, rgb565_buf, kFrameBytes);
+        xSemaphoreGive(tx_ready_sem_);
+        if (xSemaphoreTake(tx_idle_sem_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        xSemaphoreGive(tx_idle_sem_);
+        return ESP_OK;
     }
 
     int buf_idx = 0;

@@ -13,6 +13,7 @@ idf_component_register(
         "gfx"
         "sim"
         "app"
+    EMBED_FILES "fish_turn_atlas.bin" "fish_pectoral_rigs.bin"
     PRIV_REQUIRES
         driver
         esp_driver_gpio

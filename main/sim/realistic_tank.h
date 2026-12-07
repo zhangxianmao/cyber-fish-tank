@@ -109,6 +109,8 @@ private:
         float propulsion_timer = 0.0f;
         float fin_phase = 0.0f;
         float fin_amp = 0.0f;
+        float pectoral_phase = 0.0f;
+        float pectoral_amp = 0.18f;
         float bob_freq = 2.0f;
         float bob_phase = 0.0f;
         bool gliding = false;
@@ -121,6 +123,9 @@ private:
         float turn_duration = 0.5f;
         float turn_cooldown = 0.0f;
         float turn_speed = 0.0f;
+        float turn_angle = 0.0f;  // 0..pi, shared by trajectory and sprite views
+        float turn_entry_width = 1.0f;
+        bool turn_use_views = false;
         float turn_depth_velocity = 0.0f;
         float turn_depth_direction = 1.0f;
         bool facing_right = true;
@@ -134,6 +139,11 @@ private:
         float panic_spread_timer = 0.0f;
         uint8_t panic_depth = 2;
         float bubble_timer = 6.0f;
+        float wake_previous_speed = -1.0f;
+        float wake_accel = 0.0f;
+        float wake_cooldown = 0.0f;
+        bool wake_was_panicked = false;
+        bool wake_in_burst = false;
     };
 
     struct WorldPoint {
@@ -245,6 +255,18 @@ private:
         bool ambient = false;
     };
 
+    struct WakeParticle {
+        float wx = 0.0f;
+        float wy = 0.0f;
+        float wz = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float vz = 0.0f;
+        float life = 0.0f;
+        float duration = 0.0f;
+        bool bubble = false;
+    };
+
     struct FlashParticle {
         bool active = false;
         float x = 0.0f;
@@ -344,6 +366,9 @@ private:
     void UpdateFishTurn(Swimmer& fish, float dt_sec) const;
     void UpdateFishPose(Swimmer& f, float dt_sec);
     void UpdateFishPropulsion(Swimmer& fish, float requested_speed, float dt_sec);
+    void UpdateFishWake(Swimmer& fish, float dt_sec, int& burst_budget);
+    bool EmitFishWake(const Swimmer& fish, float speed);
+    void UpdateWakeParticles(float dt_sec);
 
     void PopulateInitialBenthic();
     bool SpawnBenthic(BenthicKind kind, bool from_edge);
@@ -381,6 +406,7 @@ private:
 
     static constexpr int kMaxBubbles = 36;
     static constexpr int kMaxFlashes = 28;
+    static constexpr int kMaxWakeParticles = 32;
     static constexpr int kMaxDust = 24;
     static constexpr int kMaxFoodPellets = 28;
 
@@ -415,6 +441,9 @@ private:
     Bubble bubbles_[kMaxBubbles] = {};
     BubbleSprite bubble_sprites_[4] = {};
     FlashParticle flashes_[kMaxFlashes] = {};
+    WakeParticle wake_particles_[kMaxWakeParticles] = {};
+    float wake_bubble_cooldown_ = 0.0f;
+    unsigned wake_surface_pulses_ = 0;
     MarineDust dust_[kMaxDust] = {};
     FoodPellet food_[kMaxFoodPellets] = {};
     Ripple ripple_ = {};

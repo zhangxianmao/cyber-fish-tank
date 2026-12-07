@@ -1,6 +1,8 @@
 #include "realistic_tank.h"
 #include "tank_tuning.h"
 #include "board_config.h"
+#include "gfx/fish_turn_atlas.h"
+#include "gfx/fish_pectoral_rigs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +19,7 @@ namespace {
 constexpr const char* kTag = "RealTank3D";
 constexpr float kSharkSpriteHalfWidth = 56.0f;
 constexpr float kMinFishForwardSpeed = 2.4f;
+constexpr float kFishTurnPi = 3.14159265359f;
 constexpr float kSpriteProjectionScale = 1.12f;
 constexpr float kBenthicSpriteScale = 0.92f;
 constexpr assets::AssetId kCrabFrames[] = {
@@ -37,7 +40,8 @@ constexpr float kClamOpeningSec = 0.95f;
 constexpr float kClamClosingSec = 1.20f;
 
 bool UseHiResSprite(bool use_hires, float scale) {
-    return use_hires ? scale >= 0.95f : scale > 1.15f;
+    // 配合真 2D 双线性采样，中前景及时切入 2x L0 高清贴图可显著提升细纹鱼种的锐度。
+    return use_hires ? scale >= 0.88f : scale > 1.04f;
 }
 
 /*
@@ -519,8 +523,17 @@ void RealisticTank::CacheSceneTextures()
         cached_count += bytes != 0;
         cached_bytes += bytes;
 
-        const size_t hbytes =
-            CacheSpriteTexture(store.GetHiRes(id), sprite_hires_textures_[idx], MALLOC_CAP_SPIRAM);
+        const auto* hi = store.GetHiRes(id);
+        const auto* rig = gfx::fish_pectoral_rigs::Find(static_cast<uint16_t>(id));
+        assets::Asset cleaned = {};
+        if (rig && hi && hi->width == rig->body_w && hi->height == rig->body_h) {
+            const auto b = gfx::fish_pectoral_rigs::Body(*rig);
+            if (b.alpha) {
+                cleaned = {hi->width, hi->height, hi->format, b.rgb565, b.alpha};
+                hi = &cleaned;
+            }
+        }
+        const size_t hbytes = CacheSpriteTexture(hi, sprite_hires_textures_[idx], MALLOC_CAP_SPIRAM);
         hires_count += hbytes != 0;
         hires_bytes += hbytes;
     }
@@ -564,6 +577,9 @@ void RealisticTank::CacheSceneTextures()
 void RealisticTank::PopulateInitialEcosystem() {
     CacheSceneTextures();
     for (auto& s : swimmers_) s.active = false;
+    for (auto& p : wake_particles_) p = {};
+    wake_bubble_cooldown_ = 0.0f;
+    wake_surface_pulses_ = 0;
 
     // 1. 各鱼种先在画面内出现一条，其余鱼随机散布在含左右延展区的水域。
     const auto species = EdibleFishSpecies(biome_);
@@ -641,6 +657,7 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     f.tail_drive = 1.0f;
     f.being_eaten = false;
     f.wave_phase = RandF(0.0f, 6.28f);
+    f.pectoral_phase = f.wave_phase * 0.73f + 0.41f;
     f.bob_freq = RandF(1.2f, 2.6f);
     f.bob_phase = RandF(0.0f, 6.2831853f);
     f.panic_timer = 0.0f;
@@ -759,7 +776,13 @@ void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
     fish.turn_timer = fish.turn_duration;
     fish.turn_cooldown = fish.turn_duration + RandF(2.4f, 5.0f);
     fish.turn_origin = fish.facing_right ? 1.0f : -1.0f;
-    fish.turn_speed = std::max(std::fabs(fish.vx), fish.cruise_speed * 0.48f);
+    fish.turn_speed = std::max(std::fabs(fish.vx), kMinFishForwardSpeed);
+    fish.turn_angle = 0.0f;
+    fish.turn_entry_width = fish.yaw_squash;
+    // Latch at turn entry so depth/LOD cannot swap art mid-turn.
+    const float visible_width = asset->width * scale;
+    fish.turn_use_views = visible_width >= 18.0f &&
+        gfx::fish_turn_atlas::Find(static_cast<uint16_t>(fish.asset_id)) != nullptr;
     fish.turn_depth_velocity = fish.vz;
     const float split_z = shark_head_on ? shark_.wz : 320.0f;
     fish.turn_depth_direction = (fish.wz > 425.0f || (fish.wz > 220.0f && fish.wz < split_z)) ? -1.0f : 1.0f;
@@ -776,18 +799,28 @@ void RealisticTank::UpdateFishTurn(Swimmer& fish, float dt_sec) const
 {
     fish.turn_timer = std::max(0.0f, fish.turn_timer - dt_sec);
     const float progress = 1.0f - fish.turn_timer / fish.turn_duration;
-    const float smooth = progress * progress * (3.0f - 2.0f * progress);
-    fish.turn_side = fish.turn_origin * (1.0f - 2.0f * smooth);
+    const float eased = progress * progress * (3.0f - 2.0f * progress);
+    fish.turn_angle = kFishTurnPi * std::lerp(progress, eased, 0.5f);
+    const float arc_depth = std::clamp(gfx::FastSin(fish.turn_angle), 0.0f, 1.0f);
+    fish.turn_side = fish.turn_timer > 0.0f
+                         ? fish.turn_origin * gfx::FastSin(fish.turn_angle + kFishTurnPi * 0.5f)
+                         : -fish.turn_origin;
     const bool facing_right = progress >= 0.5f ? fish.turn_origin < 0.0f : fish.turn_origin > 0.0f;
     if (fish.facing_right != facing_right)
     {
         fish.facing_right = facing_right;
         PickNewSwimmerTarget(fish);
     }
-    fish.vx = fish.turn_side * fish.turn_speed;
-    if (fish.panic_timer <= 0.0f)
-        fish.vz = fish.turn_depth_velocity * 0.4f + fish.turn_depth_direction *
-                  (12.0f * gfx::FastSin(progress * 3.1415927f));
+    // Same heading controls the center's arc and the pose. Give slow fish a
+    // little thrust in the middle without changing their entry/exit x speed.
+    const float arc_speed = std::lerp(fish.turn_speed,
+        std::max(fish.turn_speed, fish.cruise_speed * 0.52f), arc_depth);
+    fish.vx = fish.turn_side * arc_speed;
+    if (fish.panic_timer <= 0.0f) {
+        const float depth_speed = std::clamp(arc_speed * 0.78f, 7.0f, 30.0f);
+        const float depth_bias = fish.turn_depth_velocity * (1.0f - progress) * (1.0f - arc_depth);
+        fish.vz = depth_bias + fish.turn_depth_direction * depth_speed * arc_depth;
+    }
 }
 
 /*
@@ -852,28 +885,155 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
         f.fin_phase += dt_sec * kTau * 5.0f;
         if (f.fin_phase >= kTau) f.fin_phase -= kTau;
     }
-    // 近景使用 2x L0、远景使用 1x L1，在 [0.95, 1.15] 区间做滞回防止频繁切换。
+    if (f.is_edible_fish) {
+        const auto* rig = gfx::fish_pectoral_rigs::Find(static_cast<uint16_t>(f.asset_id));
+        // Independent cadence: pectorals steer and hold position; the caudal
+        // wave advances the fish. Tuck the fins at the start of a burst.
+        const bool burst = fleeing || f.wake_in_burst ||
+            (f.cur_speed_mult > 1.27f && std::fabs(f.vx) > f.cruise_speed * 0.88f);
+        const bool turning = f.turn_timer > 0.0f;
+        const bool slow = hovering || std::fabs(f.vx) < f.cruise_speed * 0.49f;
+        const float amp = burst ? 0.035f : turning ? 0.66f :
+                          slow ? 0.76f : f.gliding ? 0.38f : 0.24f;
+        const float rate = burst ? 1.9f : turning ? 3.45f :
+                          slow ? 4.2f : f.gliding ? 2.15f : 2.85f;
+        f.pectoral_amp += (amp - f.pectoral_amp) * std::min(1.0f, dt_sec * (burst ? 16.0f : 9.0f));
+        f.pectoral_phase += dt_sec * kTau * rate * (rig ? rig->rate : 1.0f);
+        if (f.pectoral_phase >= kTau) f.pectoral_phase -= kTau;
+    }
+    // 近景/中景使用 2x L0、远景使用 1x L1；细水平条纹鱼种(皇后神仙/七彩神仙)优先启用 L0 避免 1x 糊纹。
     const float eff_scale = (kFocalLen / std::max(kNearZ, f.wz)) * f.base_scale;
-    f.use_hires = UseHiResSprite(f.use_hires, eff_scale);
+    if (f.asset_id == assets::AssetId::kFishEmperorAngelfish ||
+        f.asset_id == assets::AssetId::kFishDiscus) {
+        f.use_hires = f.use_hires ? eff_scale >= 0.68f : eff_scale > 0.78f;
+    } else {
+        f.use_hires = UseHiResSprite(f.use_hires, eff_scale);
+    }
     if (f.being_eaten) return;
 
     const float horizontal_speed = std::sqrt(horizontal_sq);
     const float cos_yaw = std::fabs(f.vx) / std::max(0.001f, horizontal_speed);
     const float target_width = 0.62f + 0.38f * cos_yaw;
-    if (f.turn_timer > 0.0f) f.yaw_squash = 0.35f + 0.65f * std::fabs(f.turn_side);
+    if (f.turn_timer > 0.0f) {
+        const float side = std::fabs(f.turn_side);
+        const float side_width = std::lerp(f.turn_entry_width, 1.0f, f.turn_angle / kFishTurnPi);
+        f.yaw_squash = std::lerp(0.31f, side_width, side);
+    }
     else f.yaw_squash += (target_width - f.yaw_squash) * std::min(1.0f, dt_sec * 4.0f);
 
-    float target_pitch = 0.0f;
+    // 温和叠加透视速度导数，避免鱼在屏幕最左/最右边缘水平游向深处时因 screen_vx 趋零而无故大抬头。
+    const float persp_z = f.vz * (0.45f / 340.0f);
+    const float screen_vx = f.vx - f.wx * persp_z;
+    const float screen_vy = -f.vy + f.wy * persp_z;
+    const float screen_run = std::max(std::fabs(f.vx) * 0.65f, std::fabs(screen_vx));
+    const float vel_pitch = screen_vy / std::max(14.0f, screen_run);
+    float target_pitch = std::clamp(vel_pitch * 0.68f, -0.44f, 0.44f);
     float pitch_blend = pose_blend;
-    if (f.seeking_food && f.turn_timer <= 0.0f) {
-        // 抢食时融合速度仰角与鱼头指向鱼食的角度，放宽至约 ±32° 并加快抬头响应。
-        const float vel_pitch = std::clamp(-f.vy * 0.72f / std::max(18.0f, horizontal_speed), -0.62f, 0.62f);
-        target_pitch = std::clamp(f.food_aim_pitch * 0.65f + vel_pitch * 0.35f, -0.62f, 0.62f);
+    if (f.turn_timer > 0.0f) {
+        target_pitch *= std::fabs(f.turn_side);  // settle toward level at head/tail-on
+    } else if (f.seeking_food) {
+        target_pitch = std::clamp(f.food_aim_pitch * 0.55f + vel_pitch * 0.45f, -0.62f, 0.62f);
         pitch_blend = std::min(1.0f, dt_sec * 10.0f);
-    } else {
-        target_pitch = std::clamp(-f.vy * 0.55f / std::max(20.0f, horizontal_speed), -0.32f, 0.32f);
+    } else if (hovering) {
+        target_pitch *= std::clamp(screen_run / 16.0f, 0.0f, 1.0f);
     }
     f.pitch_slope += (target_pitch - f.pitch_slope) * pitch_blend;
+}
+
+// A wake belongs to the onset of propulsion, not to high cruising speed.
+void RealisticTank::UpdateFishWake(Swimmer& f, float dt_sec, int& burst_budget) {
+    const float speed = std::sqrt(f.vx * f.vx + f.vy * f.vy + f.vz * f.vz);
+    const float accel = f.wake_previous_speed < 0.0f ? 0.0f :
+                        (speed - f.wake_previous_speed) / std::max(0.008f, dt_sec);
+    f.wake_previous_speed = speed;
+    f.wake_cooldown = std::max(0.0f, f.wake_cooldown - dt_sec);
+    const bool panicked = f.panic_timer > 0.0f;
+    const bool panic_onset = panicked && !f.wake_was_panicked;
+    f.wake_was_panicked = panicked;
+    const bool actively_swimming = panicked || (!f.gliding && f.cur_speed_mult >= 0.4f);
+    if (!actively_swimming || f.being_eaten || f.turn_timer > 0.0f) {
+        f.wake_accel = 0.0f;
+        f.wake_in_burst = false;
+        return;
+    }
+
+    const float threshold = std::max(16.0f, f.cruise_speed * 1.12f);
+    f.wake_accel += (std::clamp(accel, -2.0f * threshold, 3.0f * threshold) - f.wake_accel) *
+                    std::min(1.0f, dt_sec * 14.0f);
+    if (f.wake_accel < threshold * 0.46f) f.wake_in_burst = false;
+    const bool sprint = panic_onset && accel >= threshold * 1.25f;
+    const bool push = f.wake_accel >= threshold && accel >= threshold * 0.55f;
+    if ((!sprint && !push) || speed < std::max(8.0f, f.cruise_speed * 0.76f)) return;
+    if (f.wake_in_burst && !sprint) return;
+    f.wake_in_burst = true;
+    if (f.wake_cooldown > 0.0f || burst_budget <= 0) return;
+    if (EmitFishWake(f, speed)) {
+        f.wake_cooldown = tuning::kWakeCooldownSec;
+        --burst_budget;
+    }
+}
+
+bool RealisticTank::EmitFishWake(const Swimmer& f, float speed) {
+    const auto* asset = assets::AssetStore::GetInstance().Get(f.asset_id);
+    if (!asset || !asset->alpha) return false;
+    const float side = f.facing_right ? 1.0f : -1.0f;
+    const float inv_len = 1.0f / std::sqrt(1.0f + f.pitch_slope * f.pitch_slope);
+    const float fx = side * inv_len;
+    const float fy = -f.pitch_slope * inv_len;
+    const float tail_dist = std::max(5.0f, asset->width * f.base_scale *
+                             kSpriteProjectionScale * (0.49f + 0.03f * f.tail_drive));
+    const float wx = f.wx - fx * tail_dist;
+    const float wy = f.wy - fy * tail_dist;
+    const float wz = std::clamp(f.wz - (f.vz / std::max(speed, 1.0f)) * tail_dist * 0.45f,
+                                kNearZ, kFarZ);
+    const auto tail = Project3D(wx, wy, wz);
+    if (tail.sx < 1 || tail.sx >= width_ - 2 || tail.sy < 16 || tail.sy >= height_ - 2) return false;
+
+    // Three short-lived particles, drifting backward and fanning out.
+    const float backward = std::clamp(speed * 0.43f, 7.0f, 25.0f);
+    const float wobble = gfx::FastSin(f.wave_phase) * 1.25f;
+    int made = 0;
+    for (auto& p : wake_particles_) {
+        if (p.life > 0.0f) continue;
+        const float fan = (static_cast<float>(made) - 1.0f);
+        const float spread = fan * 8.0f + wobble;
+        const float gap = 0.7f + 0.85f * made;
+        const float lifetime = 0.24f + 0.042f * made;
+        p = {wx - fx * gap - fy * fan, wy - fy * gap + fx * fan, wz,
+             -fx * backward - fy * spread, -fy * backward + fx * spread,
+             -0.18f * f.vz + fan * 3.5f, lifetime, lifetime, false};
+        if (++made == 3) break;
+    }
+    if (made == 0) return false;
+
+    // One occasional surface bubble, kept separate from mouth bubbles.
+    // A private counter rather than RandF keeps fish motion unaffected.
+    if (wy >= tuning::kWakeSurfaceMinY && wake_bubble_cooldown_ <= 0.0f &&
+        (++wake_surface_pulses_ % 4u) == 0u) {
+        for (auto& p : wake_particles_) {
+            if (p.life > 0.0f) continue;
+            p = {wx - fx * 2.0f, wy + 1.0f, wz, -fx * 4.5f, 20.0f, 0.0f,
+                 0.40f, 0.40f, true};
+            wake_bubble_cooldown_ = 0.85f;
+            break;
+        }
+    }
+    return true;
+}
+
+void RealisticTank::UpdateWakeParticles(float dt_sec) {
+    wake_bubble_cooldown_ = std::max(0.0f, wake_bubble_cooldown_ - dt_sec);
+    const float drag = std::max(0.0f, 1.0f - dt_sec * 3.8f);
+    for (auto& p : wake_particles_) {
+        if (p.life <= 0.0f) continue;
+        p.life -= dt_sec;
+        p.wx += p.vx * dt_sec;
+        p.wy += p.vy * dt_sec;
+        p.wz = std::clamp(p.wz + p.vz * dt_sec, kNearZ, kFarZ);
+        p.vx *= drag;
+        if (!p.bubble) p.vy *= drag;
+        if (p.bubble && Project3D(p.wx, p.wy, p.wz).subpixel_y < 14.0f) p.life = 0.0f;
+    }
 }
 
 void RealisticTank::PopulateInitialBenthic() {
@@ -2032,6 +2192,7 @@ void RealisticTank::Update(float dt_sec) {
         bucket_head[b] = static_cast<int8_t>(i);
     }
 
+    int wake_burst_budget = tuning::kWakeMaxBurstsPerStep;
     for (int i = 0; i < kMaxSwimmers; ++i) {
         auto& f = swimmers_[i];
         if (!f.active) continue;
@@ -2322,6 +2483,7 @@ void RealisticTank::Update(float dt_sec) {
         if (f.is_edible_fish) {
             if (f.turn_timer <= 0.0f) TurnFishOutsideView(f);
             UpdateFishPose(f, dt_sec);
+            UpdateFishWake(f, dt_sec, wake_burst_budget);
         } else if (!f.is_jelly) {
             const float h_spd = std::sqrt(f.vx * f.vx + f.vz * f.vz) + 0.001f;
             const float cos_yaw = std::fabs(f.vx) / h_spd;
@@ -2347,6 +2509,7 @@ void RealisticTank::Update(float dt_sec) {
     }
 
     // 4. 更新气泡、水花、波纹
+    UpdateWakeParticles(dt_sec);
     for (auto& b : bubbles_) {
         if (!b.active) continue;
         b.y -= b.vy * dt_sec;
@@ -2742,15 +2905,137 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
                                               : 1.0f;
                 const auto& texture = (src == hires) ? sprite_hires_textures_[asset_idx]
                                                      : sprite_textures_[asset_idx];
-                // 大仰角/俯冲时用 cos(pitch) 补偿水平宽度，防止剪切导致鱼身拉长变形。
-                const float cos_pitch = 1.0f / std::sqrt(1.0f + f.pitch_slope * f.pitch_slope);
-                canvas.BlitFish(src->rgb565, src->alpha, src->width, src->height,
+                const float facing = side < 0.0f ? -1.0f : 1.0f;
+                // Pitch is a local forward slope. Reflect its sign, not its
+                // magnitude, when mirroring the sprite in screen space.
+                const float screen_pitch = f.pitch_slope * facing *
+                    (f.turn_timer > 0.0f ? std::min(1.0f, std::fabs(side) * 2.5f) : 1.0f);
+                namespace rigs = gfx::fish_pectoral_rigs;
+                const auto* profile = rigs::Find(static_cast<uint16_t>(f.asset_id));
+                // 全部 16 种普通鱼（含小丑鱼）统一走写实投影转向图集与轻量独立胸鳍管线。
+                const bool generic_hires = profile && src == hires && src->width == profile->body_w &&
+                                           src->height == profile->body_h;
+                const bool rig = generic_hires && !f.being_eaten;
+                const auto generic_body = rig ? rigs::Body(*profile) : rigs::Sprite{};
+                const auto generic_fin = rig ? rigs::Fin(*profile) : rigs::Sprite{};
+                const float side_root_x = rig
+                    ? (profile->body_root_x - (src->width - 1) * 0.5f) * mip_scale_x : 0.0f;
+                const float side_root_y = rig
+                    ? (profile->body_root_y - (src->height - 1) * 0.5f) * mip_scale_y : 0.0f;
+                const float axial_root = rig ? profile->axial_spread * mip_scale_x : 2.65f;
+                const auto draw_pectoral = [&](float root_x, float root_y, float fin_facing,
+                                                float body_facing, float fold, float phase_offset) {
+                    if (fold < 0.16f || !generic_fin.alpha) return;
+                    const float phase = f.pectoral_phase + phase_offset;
+                    const float stroke = 0.5f + 0.5f * gfx::FastSin(phase);
+                    const float swim_angle = std::atan(screen_pitch);
+                    const float sweep = -0.045f - f.pectoral_amp * (0.78f * stroke - 0.22f);
+                    const float angle = swim_angle + sweep * fin_facing;
+                    const float rot_sin = gfx::FastSin(angle);
+                    const float rot_cos = gfx::FastSin(angle + 1.5707963f);
+                    const float c = 1.0f / std::sqrt(1.0f + screen_pitch * screen_pitch);
+                    const float sn = c * screen_pitch;
+                    const float recoil = -0.25f * gfx::FastSin(f.wave_phase) * body_facing;
+                    const float anchor_x = proj.subpixel_x + c * (root_x + recoil) - sn * root_y;
+                    const float anchor_y = proj.subpixel_y + sn * (root_x + recoil) + c * root_y;
+                    const float sx = sc * 0.5f * fold * (0.72f + 0.28f * f.pectoral_amp);
+                    const float sy = sc * 0.5f * fold * (0.60f + 0.30f * stroke * f.pectoral_amp);
+                    const int fw = generic_fin.width;
+                    const int fh = generic_fin.height;
+                    const float pivot_x = profile->fin_root_x;
+                    const float pivot_y = profile->fin_root_y;
+                    const float dx = ((fw - 1) * 0.5f - pivot_x) * sx * fin_facing;
+                    const float dy = ((fh - 1) * 0.5f - pivot_y) * sy;
+                    const float fin_x = anchor_x + rot_cos * dx - rot_sin * dy;
+                    const float fin_y = anchor_y + rot_sin * dx + rot_cos * dy;
+                    canvas.BlitFishFin(generic_fin.rgb565, generic_fin.alpha, fw, fh,
+                        fin_x, fin_y, rot_cos, rot_sin, sx, sy, fin_facing < 0,
+                        water_haze_color_, fish_haze, light, red_gain, clip_y0, clip_y1);
+                };
+                if (f.turn_use_views && f.turn_timer > 0.0f && !f.being_eaten) {
+                    namespace views = gfx::fish_turn_atlas;
+                    const float view_deg = std::min(f.turn_angle, kFishTurnPi - f.turn_angle) *
+                                           (180.0f / kFishTurnPi);
+                    // 0°~24° 由原侧身图配合连续 yaw_squash 流畅承载；>=24° 切入 6 档 3D 转向图集。
+                    if (view_deg >= 24.0f) {
+                        const int frame = std::clamp(static_cast<int>(
+                            (view_deg - views::kFirstYawDeg) / views::kYawStepDeg + 0.5f),
+                            0, views::kFrameCount - 1);
+                        const bool use_turn_hires = src == hires;
+                        const bool toward_camera = f.turn_depth_direction < 0.0f;
+                        const auto sprite = views::Get(static_cast<uint16_t>(f.asset_id),
+                                                       frame, toward_camera, use_turn_hires);
+                        if (sprite.alpha) {
+                            const float base_turn_scale = sc * a->width / sprite.width;
+                            // 在每档离散角度内叠乘连续余弦宽度微调，消除 12° 档位之间的阶梯跳变。
+                            float width_interp = 1.0f;
+                            if (frame < views::kFrameCount - 1) {
+                                constexpr float kDegToRad = kFishTurnPi / 180.0f;
+                                const float frame_deg = static_cast<float>(
+                                    views::kFirstYawDeg + frame * views::kYawStepDeg);
+                                const float cos_v = gfx::FastSin((90.0f - view_deg) * kDegToRad);
+                                const float cos_f = std::max(0.26f, gfx::FastSin((90.0f - frame_deg) * kDegToRad));
+                                width_interp = std::clamp(cos_v / cos_f, 0.91f, 1.09f);
+                            }
+                            const float sprite_facing = frame == views::kFrameCount - 1 ? 1.0f : facing;
+                            const float turn_blend = std::clamp((view_deg - 24.0f) * (1.0f / 26.0f), 0.0f, 1.0f);
+                            const float base_swish = GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive;
+                            const float turn_swish = std::lerp(base_swish, 0.035f * f.tail_drive, turn_blend) *
+                                                     std::fabs(side);
+
+                            // 半侧面朝镜头(58°..86°)先在鱼体后方绘制远侧胸鳍并随角度渐展，消除 72° 突现与穿模贴脸。
+                            const float far_fold = (rig && toward_camera && view_deg >= 58.0f)
+                                ? std::clamp((view_deg - 58.0f) * (1.0f / 30.0f), 0.0f, 1.0f) * 0.72f
+                                : 0.0f;
+                            const bool draw_far_behind = far_fold >= 0.16f && view_deg < 86.0f;
+                            if (draw_far_behind) {
+                                draw_pectoral(-axial_root * sc * facing, (side_root_y + 0.45f) * sc,
+                                              -facing, sprite_facing, far_fold, 1.44f);
+                            }
+
+                            canvas.BlitFish(sprite.rgb565, sprite.alpha, sprite.width, sprite.height,
+                                proj.subpixel_x, proj.subpixel_y, sprite_facing,
+                                f.wave_phase, tail_amp * std::fabs(side),
+                                base_turn_scale * width_interp, base_turn_scale,
+                                water_haze_color_, fish_haze, screen_pitch,
+                                nullptr, nullptr, turn_swish,
+                                0.0f, 0.0f, light, red_gain, clip_y0, clip_y1, true);
+
+                            if (rig) {
+                                if (toward_camera && view_deg >= 86.0f) {
+                                    draw_pectoral(-axial_root * sc, (side_root_y + 0.45f) * sc,
+                                                   1.0f, sprite_facing, 0.72f, 0.24f);
+                                    draw_pectoral(axial_root * sc, (side_root_y + 0.45f) * sc,
+                                                   -1.0f, sprite_facing, 0.72f, 1.44f);
+                                } else {
+                                    const float root = std::lerp(side_root_x * 0.92f, axial_root,
+                                                                 view_deg / 90.0f);
+                                    const float near_fold = toward_camera
+                                        ? std::lerp(0.92f, 0.74f, std::clamp((view_deg - 54.0f) / 36.0f, 0.0f, 1.0f))
+                                        : std::clamp((75.0f - view_deg) * (1.0f / 35.0f), 0.0f, 0.88f);
+                                    draw_pectoral(root * sc * facing, (side_root_y + 0.4f) * sc,
+                                                  facing, sprite_facing, near_fold, 0.24f);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                const bool cached_matches = !generic_hires || rig;
+                const auto* body_rgb = rig ? generic_body.rgb565 : src->rgb565;
+                const auto* body_alpha = rig ? generic_body.alpha : src->alpha;
+                canvas.BlitFish(body_rgb, body_alpha, src->width, src->height,
                                 proj.subpixel_x, proj.subpixel_y, side,
-                                f.wave_phase, tail_amp, sc * mip_scale_x * f.yaw_squash * cos_pitch,
-                                sc * mip_scale_y, water_haze_color_, fish_haze, f.pitch_slope * side,
-                                texture.alpha_blocks, texture.expanded_colors,
+                                f.wave_phase, tail_amp, sc * mip_scale_x * f.yaw_squash,
+                                sc * mip_scale_y, water_haze_color_, fish_haze, screen_pitch,
+                                cached_matches ? texture.alpha_blocks : nullptr,
+                                cached_matches ? texture.expanded_colors : nullptr,
                                 GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive,
-                                f.fin_phase, f.fin_amp, light, red_gain, clip_y0, clip_y1);
+                                f.fin_phase, rig ? 0.0f : f.fin_amp, light, red_gain, clip_y0, clip_y1, true);
+                if (rig) {
+                    draw_pectoral(side_root_x * f.yaw_squash * sc * facing, side_root_y * sc,
+                                  facing, facing, 1.0f, 0.0f);
+                }
             } else if (a->alpha) {
                 const float glide_mod = 0.65f + 0.35f * std::sinf(elapsed_sec_ * 1.45f + it.index * 2.1f);
                 const float wave_amp = (f.panic_timer > 0.0f ? 2.6f : (1.55f * glide_mod)) * sc;
@@ -2802,7 +3087,7 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
                                 proj.subpixel_x, center_y, side, shark_.wave_phase, tail_amp * sc,
                                 sc * mip_scale_x, sc * mip_scale_y, water_haze_color_, DepthHaze(shark_.wz),
                                 shark_.pitch * side, texture.alpha_blocks, texture.expanded_colors,
-                                swish_amp, 0.0f, 0.0f, light, red_gain, clip_y0, clip_y1);
+                                swish_amp, 0.0f, 0.0f, light, red_gain, clip_y0, clip_y1, true);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {
             const auto* wa = store.Get(assets::AssetId::kWhaleShark);
@@ -2909,6 +3194,26 @@ void RealisticTank::RenderSmallElements(gfx::Canvas& canvas) const {
         if (a01 > 2) r1[0] = gfx::BlendRgb565(r1[0], col, a01);
         if (a11 > 2) r1[1] = gfx::BlendRgb565(r1[1], col, a11);
     };
+    const uint16_t wake_col = biome_ == BiomeMode::kFreshwaterPlanted
+        ? gfx::Rgb565(192, 221, 200) : gfx::Rgb565(177, 216, 235);
+    for (const auto& p : wake_particles_) {
+        if (p.life <= 0.0f) continue;
+        const auto wp = Project3D(p.wx, p.wy, p.wz);
+        const float opacity = (p.life / p.duration) *
+                              std::clamp(1.0f - wp.haze * (1.0f / 115.0f), 0.28f, 1.0f);
+        if (wp.sx < 1 || wp.sx >= width_ - 1 || wp.sy < 14 || wp.sy >= height_ - 2) continue;
+        if (p.bubble) {
+            const auto& sp = bubble_sprites_[0];
+            const int half = sp.size >> 1;
+            canvas.BlitRgba565(sp.rgb, sp.alpha, sp.size, sp.size, wp.sx - half, wp.sy - half,
+                               false, static_cast<uint8_t>(opacity * 125.0f));
+        } else {
+            const float tail = 0.045f * (kFocalLen / p.wz);
+            splat_blend(wp.subpixel_x - p.vx * tail, wp.subpixel_y + p.vy * tail,
+                        wake_col, opacity * 42.0f);
+            splat_blend(wp.subpixel_x, wp.subpixel_y, wake_col, opacity * 106.0f);
+        }
+    }
     for (const auto& p : flashes_) {
         if (!p.active) continue;
         const float a = 225.0f * (p.life / p.max_life);

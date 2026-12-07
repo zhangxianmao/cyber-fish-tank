@@ -14,6 +14,12 @@ namespace {
 constexpr const char* kTag = "KoiPond";
 constexpr float kPi = 3.1415927f;
 constexpr float kTwoPi = 6.2831853f;
+constexpr float kFoodNoticePx = 210.0f;
+constexpr float kFoodCompetitionPx = 26.0f;
+constexpr float kBiteRadiusPx = 11.0f;
+constexpr float kFoodBrakePx = 22.0f;
+constexpr float kFoodFullBoostPx = 50.0f;
+constexpr float kFoodThrustBoost = 0.04f;
 
 constexpr float kShoreFadePx = 6.0f;
 constexpr float kMistShoreFadePx = 12.0f;
@@ -462,7 +468,7 @@ void KoiPondScene::OnTouch(int x, int y) {
             f.state = KoiState::kBurst;
             f.state_timer = RandF(0.8f, 1.25f);
             f.spook_timer = 1.2f;
-        } else if (d2 < 210.0f * 210.0f) {
+        } else if (d2 < kFoodNoticePx * kFoodNoticePx) {
             f.target_depth = RandF(0.04f, 0.14f);
             f.depth_timer = RandF(4.5f, 7.5f);
         }
@@ -477,6 +483,61 @@ void KoiPondScene::TriggerZenEvent() {
         drizzle_drops_left_ = 5;
         drizzle_timer_ = 0.05f;
         ESP_LOGI(kTag, "Zen event: courtyard light drizzle");
+    }
+}
+
+void KoiPondScene::MeasureFishAvoidance(FishAvoidance (&avoidance)[kMaxKoi]) const {
+    float forward_x[kMaxKoi] = {};
+    float forward_y[kMaxKoi] = {};
+    for (int i = 0; i < kMaxKoi; ++i) {
+        if (!koi_[i].active) continue;
+        forward_x[i] = std::cosf(koi_[i].heading);
+        forward_y[i] = std::sinf(koi_[i].heading);
+    }
+
+    // 从全体鱼的帧初姿态探测头到鱼身的交汇，考虑两条鱼都在前进。
+    constexpr int kBodyProbes[] = {0, 2, 4, 6, 8, kSpineNodes - 1};
+    for (int i = 0; i < kMaxKoi; ++i) {
+        const auto& fish = koi_[i];
+        if (!fish.active) continue;
+        const float fx = forward_x[i];
+        const float fy = forward_y[i];
+        const float look = 15.0f + fish.speed * 0.68f;
+        for (int j = 0; j < kMaxKoi; ++j) {
+            const auto& other = koi_[j];
+            if (j == i || !other.active) continue;
+            const float depth_delta = std::fabs(fish.depth - other.depth);
+            if (depth_delta >= 0.17f) continue;
+            const float ox = other.node_x[3] - fish.node_x[0];
+            const float oy = other.node_y[3] - fish.node_y[0];
+            const float broad_radius = look + 65.0f;
+            if (ox * ox + oy * oy >= broad_radius * broad_radius) continue;
+
+            const float dx = fx * look - forward_x[j] * other.speed * 0.45f;
+            const float dy = fy * look - forward_y[j] * other.speed * 0.45f;
+            const float inv_look2 = 1.0f / std::max(1.0f, dx * dx + dy * dy);
+            const float radius = 8.0f + (fish.scale + other.scale) * 11.0f;
+            const float radius2 = radius * radius;
+            const float depth_weight = std::min(1.0f, (0.17f - depth_delta) / 0.09f);
+            for (int node : kBodyProbes) {
+                const float px = other.render_x[node] - fish.node_x[0];
+                const float py = other.render_y[node] - fish.node_y[0];
+                const float ahead = px * fx + py * fy;
+                if (ahead < -3.0f) continue;
+                const float t = std::clamp((px * dx + py * dy) * inv_look2, 0.0f, 1.0f);
+                const float ex = px - dx * t;
+                const float ey = py - dy * t;
+                const float gap2 = ex * ex + ey * ey;
+                if (gap2 >= radius2) continue;
+                const float risk = (1.0f - gap2 / radius2) * (1.0f - 0.45f * t) * depth_weight;
+                const float side = fx * py - fy * px;
+                if (risk > std::fabs(avoidance[i].turn)) {
+                    avoidance[i].turn = side > 2.0f ? -risk : risk;
+                }
+                const float near = std::clamp(1.0f - ahead / (look + radius * 0.5f), 0.0f, 1.0f);
+                avoidance[i].brake = std::max(avoidance[i].brake, risk * near);
+            }
+        }
     }
 }
 
@@ -540,7 +601,23 @@ void KoiPondScene::Update(float dt_sec) {
         has_food = true;
     }
 
-    // 4. 封闭园林鱼池导航（基于 160x120 有符号距离场平滑沿岸转向，取消出屏传送）
+    // 4. 从帧初姿态探测避让，以及已经贴近每粒饵料的鱼。
+    FishAvoidance avoidance[kMaxKoi] = {};
+    MeasureFishAvoidance(avoidance);
+    int food_competitors[kMaxPellets] = {};
+    if (has_food) {
+        for (int p = 0; p < kMaxPellets; ++p) {
+            const auto& food = pellets_[p];
+            if (!food.active) continue;
+            for (const auto& fish : koi_) {
+                if (!fish.active || fish.spook_timer > dt_sec) continue;
+                const float dx = food.x - fish.node_x[0];
+                const float dy = food.y - fish.node_y[0];
+                if (dx * dx + dy * dy < kFoodCompetitionPx * kFoodCompetitionPx) ++food_competitors[p];
+            }
+        }
+    }
+
     for (int i = 0; i < kMaxKoi; ++i) {
         auto& f = koi_[i];
         if (!f.active) continue;
@@ -548,18 +625,27 @@ void KoiPondScene::Update(float dt_sec) {
         const float hx = f.node_x[0];
         const float hy = f.node_y[0];
 
-        // 4.1 觅食优先
+        // 所有察觉饵料的鱼都可追食，只在近处轻微偏向竞争较少的颗粒。
+        f.spook_timer = std::max(0.0f, f.spook_timer - dt_sec);
         int food_idx = -1;
-        float best_food_d2 = 210.0f * 210.0f;
-        if (has_food) {
+        float best_d2 = 0.0f;
+        float best_score = kFoodNoticePx * kFoodNoticePx;
+        if (has_food && f.spook_timer <= 0.0f) {
             for (int p = 0; p < kMaxPellets; ++p) {
-                if (!pellets_[p].active) continue;
-                const float dx = pellets_[p].x - hx;
-                const float dy = pellets_[p].y - hy;
+                const auto& food = pellets_[p];
+                if (!food.active) continue;
+                const float dx = food.x - hx;
+                const float dy = food.y - hy;
                 const float d2 = dx * dx + dy * dy;
-                if (d2 < best_food_d2) {
-                    best_food_d2 = d2;
+                float score = d2;
+                if (d2 >= kBiteRadiusPx * kBiteRadiusPx && d2 < 46.0f * 46.0f) {
+                    const int others = food_competitors[p] - (d2 < kFoodCompetitionPx * kFoodCompetitionPx);
+                    score += 55.0f * std::max(0, others);
+                }
+                if (score < best_score) {
                     food_idx = p;
+                    best_d2 = d2;
+                    best_score = score;
                 }
             }
         }
@@ -568,7 +654,9 @@ void KoiPondScene::Update(float dt_sec) {
         const float local_depth = store.SamplePondDepth(hx, hy);
         f.depth_timer -= dt_sec;
         if (food_idx >= 0) {
-            f.target_depth = 0.08f;
+            // 上浮途中保留少量深度差，接近饵料才收敛到同一水面。
+            const float approach_depth = std::clamp((best_d2 - 16.0f * 16.0f) / (40.0f * 40.0f), 0.0f, 1.0f);
+            f.target_depth = 0.07f + (i % 3) * 0.05f * approach_depth;
         } else if (f.depth_timer <= 0.0f) {
             f.depth_timer = RandF(7.0f, 16.0f);
             const bool prefers_deep = (f.species == 6 || f.species == 7);
@@ -578,13 +666,9 @@ void KoiPondScene::Update(float dt_sec) {
         f.target_depth = std::min(f.target_depth, std::max(0.08f, local_depth * 0.92f));
         const bool depth_changing = std::fabs(f.target_depth - f.depth) > 0.10f;
 
-        if (f.spook_timer > 0.0f) {
-            f.spook_timer = std::max(0.0f, f.spook_timer - dt_sec);
-        }
-
-        if (food_idx >= 0 && f.spook_timer <= 0.0f) {
+        if (food_idx >= 0) {
             f.state = KoiState::kFeed;
-        } else if (f.state == KoiState::kFeed && food_idx < 0) {
+        } else if (f.state == KoiState::kFeed) {
             f.state = KoiState::kHover;
             f.state_timer = RandF(1.6f, 3.2f);
         }
@@ -625,23 +709,25 @@ void KoiPondScene::Update(float dt_sec) {
         const float body_len = 108.0f * f.scale * (1.0f - f.depth * 0.13f);
         float desired_ang = f.heading;
         bool braking_for_food = false;
+        float food_approach = 0.0f;
 
-        if (food_idx >= 0 && f.spook_timer <= 0.0f) {
-            const float fx = pellets_[food_idx].x;
-            const float fy = pellets_[food_idx].y;
-            if (best_food_d2 < 11.0f * 11.0f) {
-                pellets_[food_idx].active = false;
-                EmitRipple(fx, fy, 36.0f, 26.0f, 185, true);
-                EmitSplashSparkles(fx, fy);
+        if (food_idx >= 0) {
+            auto& food = pellets_[food_idx];
+            const float dx = food.x - hx;
+            const float dy = food.y - hy;
+            if (best_d2 < kBiteRadiusPx * kBiteRadiusPx) {
+                food.active = false;
+                EmitRipple(food.x, food.y, 36.0f, 26.0f, 185, true);
+                EmitSplashSparkles(food.x, food.y);
                 // 吃完进入短暂悬停或滑行品味，再决定下一方向
                 f.state = ((esp_random() & 1U) == 0) ? KoiState::kHover : KoiState::kGlide;
                 f.state_timer = RandF(1.4f, 2.6f);
                 f.wander_angle = RandF(-0.9f, 0.9f);
-                desired_ang = f.heading;
             } else {
-                desired_ang = std::atan2f(fy - hy, fx - hx);
-                if (best_food_d2 < 30.0f * 30.0f) {
-                    braking_for_food = true;
+                desired_ang = std::atan2f(dy, dx);
+                braking_for_food = best_d2 < kFoodBrakePx * kFoodBrakePx;
+                if (best_d2 < 52.0f * 52.0f) {
+                    food_approach = 1.0f - std::sqrtf(best_d2) / 52.0f;
                 }
             }
         } else {
@@ -689,26 +775,12 @@ void KoiPondScene::Update(float dt_sec) {
 
         float desired_turn = WrapAngle(desired_ang - f.heading) * 1.65f;
 
-        // 4.5 同深度轻柔避让
-        float sep_x = 0.0f;
-        float sep_y = 0.0f;
-        for (int j = 0; j < kMaxKoi; ++j) {
-            if (j == i || !koi_[j].active) continue;
-            if (std::fabs(f.depth - koi_[j].depth) > 0.25f) continue;
-            const float dx = hx - koi_[j].node_x[1];
-            const float dy = hy - koi_[j].node_y[1];
-            const float d2 = dx * dx + dy * dy;
-            if (d2 > 1.0f && d2 < 24.0f * 24.0f) {
-                const float inv_d = 1.0f / std::sqrtf(d2);
-                const float w = (24.0f - std::sqrtf(d2)) / 24.0f;
-                sep_x += dx * inv_d * w;
-                sep_y += dy * inv_d * w;
-            }
-        }
-        if (sep_x * sep_x + sep_y * sep_y > 0.08f) {
-            const float sep_ang = std::atan2f(sep_y, sep_x);
-            desired_turn += std::clamp(WrapAngle(sep_ang - f.heading) * 0.85f, -0.65f, 0.65f);
-        }
+        // 抢食保持朝向食物，近身交会时才明显让位。
+        const auto& avoid = avoidance[i];
+        const bool feeding = f.state == KoiState::kFeed;
+        const float urgency = std::clamp((avoid.brake - 0.16f) / 0.60f, 0.0f, 1.0f);
+        const float yield_turn = avoid.turn * (feeding ? 0.40f + 0.60f * urgency : 1.0f);
+        desired_turn = desired_turn * (1.0f - std::fabs(yield_turn)) + 1.7f * yield_turn;
 
         // 4.6 单向锁定施密特回差 SDF 避岸转向（消除边角左右横跳抽搐与急拧麻花）
         const float ca_h = std::cosf(f.heading);
@@ -779,7 +851,10 @@ void KoiPondScene::Update(float dt_sec) {
                     err = ad * std::fabs(err);
                 }
                 const float shore_turn = err * (1.40f + 0.75f * w);
-                desired_turn = desired_turn * (1.0f - w) + shore_turn * w;
+                // 饵料在浅滩时，临近入口允许更贴岸；实际全身边界约束仍生效。
+                const float headroom = std::clamp((d_head - 8.0f) / 6.0f, 0.0f, 1.0f);
+                const float steer_w = w * (1.0f - 0.80f * food_approach * headroom);
+                desired_turn = desired_turn * (1.0f - steer_w) + shore_turn * steer_w;
                 if (w > 0.25f) {
                     f.wander_angle *= (1.0f - w * 0.55f);
                 }
@@ -872,8 +947,17 @@ void KoiPondScene::Update(float dt_sec) {
         const float size_factor = 1.12f - f.scale * 0.25f;
         const float c_thrust = 24.6f * size_factor;
         constexpr float c_drag = 1.45f;
-        const float thrust = c_thrust * f.beat_amp * f.beat_hz;
+        const float brake = feeding ? std::clamp((avoid.brake - 0.33f) / 0.55f, 0.0f, 1.0f) : avoid.brake;
+        // 追食途中稍加推力，越接近食粒或需要避让，增量越小。
+        constexpr float kBoostStart2 = kFoodBrakePx * kFoodBrakePx;
+        constexpr float kBoostRange2 = kFoodFullBoostPx * kFoodFullBoostPx - kBoostStart2;
+        const float boost = feeding ? std::clamp((best_d2 - kBoostStart2) / kBoostRange2, 0.0f, 1.0f) : 0.0f;
+        const float thrust = c_thrust * f.beat_amp * f.beat_hz * (1.0f + kFoodThrustBoost * boost * (1.0f - brake));
         f.speed = std::max(1.4f, f.speed + (thrust - c_drag * f.speed) * dt_sec);
+        const float speed_limit = brake > 0.0f ? 48.0f - 41.0f * brake : f.speed;
+        if (f.speed > speed_limit) {
+            f.speed += (speed_limit - f.speed) * std::min(1.0f, 5.0f * dt_sec);
+        }
 
         // 推进骨骼并在物理脊柱与渲染脊柱的全 10 个节点上执行 SDF 防穿模约束（绝不甩尾穿岸）
         StepKoiSpine(f, dt_sec, &store);

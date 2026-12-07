@@ -113,6 +113,11 @@ private:
         uint16_t surface_alpha[kSurfaceRows + 1][kSurfaceCols + 1] = {};
     };
 
+    struct FishAvoidance {
+        float turn = 0.0f;
+        float brake = 0.0f;
+    };
+
     void SpawnInitialKoi();
     void InitLotusCove();
     void InitSurfaceTiles(const KoiAssetStore& store);
@@ -120,6 +125,7 @@ private:
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
     void PickOpenWaterPoint(float& out_x, float& out_y, float min_shore_dist = 16.0f) const;
+    void MeasureFishAvoidance(FishAvoidance (&avoidance)[kMaxKoi]) const;
 
     void RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_y1) const;
     void PrepareWaterSurface(RenderSnapshot& snap) const;

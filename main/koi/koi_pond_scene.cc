@@ -535,7 +535,7 @@ void KoiPondScene::Update(float dt_sec) {
                 if (roll < 42) {
                     f.state = KoiState::kGlide;
                     f.state_timer = RandF(1.2f, 2.8f);
-                } else if (roll < 58) {
+                } else if (roll < 58 && f.avoid_dir == 0) {
                     f.state = KoiState::kHover;
                     f.state_timer = RandF(2.2f, 4.8f);
                 } else if (roll < 68) {
@@ -546,9 +546,9 @@ void KoiPondScene::Update(float dt_sec) {
                     f.state_timer = RandF(3.2f, 7.2f);
                 }
             } else if (f.state == KoiState::kHover) {
-                if ((esp_random() % 100) < 35) {
+                if (f.avoid_dir == 0 && (esp_random() % 100) < 30) {
                     f.state = KoiState::kTurn;
-                    f.state_timer = RandF(0.9f, 1.4f);
+                    f.state_timer = RandF(1.1f, 1.6f);
                     f.turn_bias_dir = ((esp_random() & 1U) == 0) ? 1.0f : -1.0f;
                 } else {
                     f.state = KoiState::kCruise;
@@ -649,65 +649,87 @@ void KoiPondScene::Update(float dt_sec) {
             desired_turn += std::clamp(WrapAngle(sep_ang - f.heading) * 0.85f, -0.65f, 0.65f);
         }
 
-        // 4.6 基于 160x120 有符号距离场（SDF）的平滑切线沿岸转向（含迎岸 C 形掉头）
+        // 4.6 单向锁定施密特回差 SDF 避岸转向（消除边角左右横跳抽搐与急拧麻花）
         const float ca_h = std::cosf(f.heading);
         const float sa_h = std::sinf(f.heading);
-        const float probe_dist = 0.95f * body_len;
+        const float mid_probe = 0.48f * body_len;
+        const float probe_dist = 0.90f * body_len;
         const float probe_x = hx + ca_h * probe_dist;
         const float probe_y = hy + sa_h * probe_dist;
         const float d_head = store.SampleShoreDistance(hx, hy);
+        const float d_mid = store.SampleShoreDistance(hx + ca_h * mid_probe, hy + sa_h * mid_probe);
         const float d_probe = store.SampleShoreDistance(probe_x, probe_y);
-        const float d_eff = std::min(d_probe, d_head + 6.0f);
-        const float safe_dist = 0.86f * body_len;
+        const float d_eff = std::min({d_probe, d_mid + 3.0f, d_head + 6.0f});
+        const float safe_dist = 0.92f * body_len;
 
-        if (d_eff < safe_dist) {
-            float gx = 0.0f, gy = 0.0f;
-            if (d_head < 16.0f) {
-                store.SampleShoreGradient(hx, hy, gx, gy);
-            } else {
-                store.SampleShoreGradient(probe_x, probe_y, gx, gy);
+        if (d_eff > safe_dist + 10.0f) {
+            f.avoid_dir = 0;
+        } else if (d_eff < safe_dist) {
+            // 仅在首次进入近岸区时锁定顺/逆时针单向转向侧，离开前绝不翻转符号
+            if (f.avoid_dir == 0) {
+                const float cx_vec = 160.0f - hx;
+                const float cy_vec = 120.0f - hy;
+                const float cross_center = ca_h * cy_vec - sa_h * cx_vec;
+                f.avoid_dir = (cross_center >= 0.0f) ? 1 : -1;
             }
 
-            // 迎头扎向岸边/四角假山（夹角 > 105° 且近岸 < 20px）时切入 Turn 做优雅 C 形回身
-            const float head_dot = ca_h * gx + sa_h * gy;
-            if (d_head < 20.0f && head_dot < -0.26f && f.state != KoiState::kTurn && f.state != KoiState::kFeed) {
-                f.state = KoiState::kTurn;
-                f.state_timer = RandF(0.85f, 1.30f);
-                const float cross = ca_h * gy - sa_h * gx;
-                f.turn_bias_dir = (cross >= 0.0f) ? 1.0f : -1.0f;
-                f.leader_idx = -1;
+            // 近岸低速时切回平稳巡游，保持大圆弧游过弯道，不在边角停滞打摆子
+            if (f.state == KoiState::kHover || f.state == KoiState::kTurn ||
+                (f.state == KoiState::kGlide && f.speed < 12.0f)) {
+                f.state = KoiState::kCruise;
+                f.state_timer = RandF(3.0f, 5.5f);
             }
 
-            // 选择与当前朝向点积为正的岸线切线方向（沿岸优雅转弯）
-            float tx = -gy;
-            float ty = gx;
-            if (tx * ca_h + ty * sa_h < 0.0f) {
-                tx = -tx;
-                ty = -ty;
+            // 连续融合头部梯度、前探点梯度与向心单位向量，完全消除墙角梯度 90° 跳变
+            float gx_h = 0.0f, gy_h = 0.0f;
+            float gx_p = 0.0f, gy_p = 0.0f;
+            store.SampleShoreGradient(hx, hy, gx_h, gy_h);
+            store.SampleShoreGradient(probe_x, probe_y, gx_p, gy_p);
+            const float cx_vec = 160.0f - hx;
+            const float cy_vec = 120.0f - hy;
+            const float c_inv = 1.0f / std::max(1.0f, std::sqrtf(cx_vec * cx_vec + cy_vec * cy_vec));
+            float gx = gx_h * 0.40f + gx_p * 0.35f + (cx_vec * c_inv) * 0.25f;
+            float gy = gy_h * 0.40f + gy_p * 0.35f + (cy_vec * c_inv) * 0.25f;
+            const float g_len = std::sqrtf(gx * gx + gy * gy);
+            if (g_len > 1e-4f) {
+                gx /= g_len;
+                gy /= g_len;
             }
+
+            // 由锁定的避障方向唯一确定切线方向（避免点积正负切线在 90° 迎岸时震荡）
+            const float ad = static_cast<float>(f.avoid_dir);
+            const float tx = ad * gy;
+            const float ty = -ad * gx;
+
             const float w = std::clamp(1.0f - d_eff / safe_dist, 0.0f, 1.0f);
-            const float tang_w = 1.0f - w * w;
-            const float grad_w = 0.30f * w + 0.70f * w * w;
-            float dir_x = tx * tang_w + gx * grad_w;
-            float dir_y = ty * tang_w + gy * grad_w;
+            const float head_dot_g = ca_h * gx + sa_h * gy;
+            // 若头部已充分转朝开阔池心，平顺归并向法线驶离岸边
+            const float tang_fade = std::clamp((0.72f - head_dot_g) / 0.35f, 0.0f, 1.0f);
+            const float tang_w = (1.0f - w * w) * tang_fade;
+            const float grad_w = (0.30f * w + 0.70f * w * w) + (1.0f - tang_fade) * 0.65f;
+            const float dir_x = tx * tang_w + gx * grad_w;
+            const float dir_y = ty * tang_w + gy * grad_w;
             const float dir_len = std::sqrtf(dir_x * dir_x + dir_y * dir_y);
             if (dir_len > 1e-4f) {
                 const float shore_ang = std::atan2f(dir_y, dir_x);
-                const float shore_turn = WrapAngle(shore_ang - f.heading) * (1.55f + 0.85f * w);
+                float err = WrapAngle(shore_ang - f.heading);
+                // 靠近 ±π 背面切口时锁定按 avoid_dir 单侧转出，杜绝来回反跳
+                if (std::fabs(err) > 2.05f && tang_fade > 0.15f) {
+                    err = ad * std::fabs(err);
+                }
+                const float shore_turn = err * (1.40f + 0.75f * w);
                 desired_turn = desired_turn * (1.0f - w) + shore_turn * w;
-                if (w > 0.35f) {
-                    f.wander_angle *= (1.0f - w * 0.5f);
+                if (w > 0.25f) {
+                    f.wander_angle *= (1.0f - w * 0.55f);
                 }
             }
         }
 
-        // 4.7 最小转弯半径约束（正常 R_min ≈ 0.5 L，低速掉头/悬停允许小半径转向）
-        const float r_min = 0.50f * body_len;
-        const float max_turn_rate = (f.state == KoiState::kHover || f.state == KoiState::kTurn)
-                                        ? 1.55f
-                                        : std::clamp(f.speed / std::max(16.0f, r_min), 0.52f, 1.65f);
+        // 4.7 严格速度受限最小转弯半径（r_min = 0.62 L，所有状态一致生效，杜绝原地急拧麻花）
+        const float r_min = 0.62f * body_len;
+        const float max_turn_rate = std::clamp(f.speed / std::max(20.0f, r_min), 0.18f, 1.05f);
         desired_turn = std::clamp(desired_turn, -max_turn_rate, max_turn_rate);
-        f.turn_rate += (desired_turn - f.turn_rate) * std::min(1.0f, dt_sec * 4.2f);
+        f.turn_rate += (desired_turn - f.turn_rate) * std::min(1.0f, dt_sec * 3.2f);
 
         // 4.8 状态驱动的摆尾频率/幅度、推力-阻力速度耦合、胸鳍目标张角
         float tgt_fin_l = 0.52f;

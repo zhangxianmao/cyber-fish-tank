@@ -13,7 +13,8 @@ constexpr float kSpriteLengthPx = 108.0f;  // 112px 贴图内鼻尖到尾梢有�
 constexpr float kTwoPi = 6.2831853f;
 constexpr float kWaveNumber = 5.85f;       // 约 0.93 个完整身体波长（亚鲹科式）
 constexpr float kBaseAngAmp = 0.52f;       // 标定后在 L≈57px、beat_amp=1.0 时尾梢单侧摆幅 ~5.3 px
-constexpr float kMaxJointRad = 0.40f;      // 单节最大关节夹角（允许饱满自然的急转 C 形）
+constexpr float kMaxJointRad = 0.17f;      // 单节最大路径关节夹角（全身约 88° 舒展 C 弧，杜绝折角麻花）
+constexpr float kMaxRenderJointRad = 0.22f; // 叠加行波后的最终单节最大夹角（最小曲率半径 >= 28 px）
 
 inline float WrapAngle(float a) {
     while (a > 3.1415927f) a -= kTwoPi;
@@ -29,54 +30,38 @@ inline float WaveEnvelope(float s) {
 
 inline float NodeSafeRadius(int idx, float scale_ratio) {
     // 涵盖鱼体实际半宽与尾鳍分叉，保证整条鱼任何部位不穿入假山与池边
-    if (idx == 0) return 6.5f * scale_ratio;
-    if (idx <= 6) return 8.0f * scale_ratio;
-    return 7.5f * scale_ratio;
+    if (idx == 0) return 6.0f * scale_ratio;
+    if (idx <= 6) return 7.2f * scale_ratio;
+    return 6.5f * scale_ratio;
 }
 
-void EnforceChainShoreSafety(float* xs, float* ys, float seg_len, float scale_ratio,
-                             float heading, const KoiAssetStore& store) {
-    const float r0 = NodeSafeRadius(0, scale_ratio);
-    const float d0 = store.SampleShoreDistance(xs[0], ys[0]);
-    if (d0 < r0) {
-        float gx = 0.0f, gy = 0.0f;
-        store.SampleShoreGradient(xs[0], ys[0], gx, gy);
-        const float push = r0 - d0;
-        xs[0] += gx * push;
-        ys[0] += gy * push;
-    }
-
-    float prev_ang = heading;
-    for (int i = 1; i < kSpineNodes; ++i) {
-        const float ri = NodeSafeRadius(i, scale_ratio);
-        const float di = store.SampleShoreDistance(xs[i], ys[i]);
-        if (di < ri) {
-            float gx = 0.0f, gy = 0.0f;
-            store.SampleShoreGradient(xs[i], ys[i], gx, gy);
-            const float push = ri - di;
-            xs[i] += gx * push;
-            ys[i] += gy * push;
+// 整鱼刚体平移边界保护：
+// 找出渗透最深的节点并用同一位移向量刚体平移全部 node 与 render 脊柱，
+// 100% 保持关节角度与节段长度不变，从数学上杜绝局部推挤导致的脊柱麻花！
+void ApplyRigidPondBoundary(KoiFish& fish, float scale_ratio, const KoiAssetStore& store) {
+    for (int pass = 0; pass < 2; ++pass) {
+        int worst_idx = -1;
+        float max_pen = 0.0f;
+        for (int i = 0; i < kSpineNodes; ++i) {
+            const float ri = NodeSafeRadius(i, scale_ratio);
+            const float di = store.SampleShoreDistance(fish.render_x[i], fish.render_y[i]);
+            const float pen = ri - di;
+            if (pen > max_pen) {
+                max_pen = pen;
+                worst_idx = i;
+            }
         }
+        if (worst_idx < 0 || max_pen <= 0.05f) break;
 
-        const float dx = xs[i - 1] - xs[i];
-        const float dy = ys[i - 1] - ys[i];
-        float seg_ang = (dx * dx + dy * dy > 1e-5f) ? std::atan2f(dy, dx) : prev_ang;
-        float diff = WrapAngle(seg_ang - prev_ang);
-        diff = std::clamp(diff, -0.46f, 0.46f);
-        seg_ang = WrapAngle(prev_ang + diff);
-        xs[i] = xs[i - 1] - std::cosf(seg_ang) * seg_len;
-        ys[i] = ys[i - 1] - std::sinf(seg_ang) * seg_len;
-        prev_ang = seg_ang;
-
-        // 二次底线校验：若受限拉回后该节仍贴边越界，柔推回安全水距内（绝不穿模）
-        const float d_after = store.SampleShoreDistance(xs[i], ys[i]);
-        const float hard_r = ri * 0.85f;
-        if (d_after < hard_r) {
-            float gx = 0.0f, gy = 0.0f;
-            store.SampleShoreGradient(xs[i], ys[i], gx, gy);
-            const float push = hard_r - d_after;
-            xs[i] += gx * push;
-            ys[i] += gy * push;
+        float gx = 0.0f, gy = 0.0f;
+        store.SampleShoreGradient(fish.render_x[worst_idx], fish.render_y[worst_idx], gx, gy);
+        const float px = gx * max_pen;
+        const float py = gy * max_pen;
+        for (int i = 0; i < kSpineNodes; ++i) {
+            fish.node_x[i] += px;
+            fish.node_y[i] += py;
+            fish.render_x[i] += px;
+            fish.render_y[i] += py;
         }
     }
 }
@@ -89,6 +74,7 @@ void InitKoiSpine(KoiFish& fish, float x, float y, float heading, float scale, f
     fish.depth = depth;
     fish.target_depth = depth;
     fish.pitch_scale = 1.0f;
+    fish.avoid_dir = 0;
 
     const float eff_scale = scale * (1.0f - depth * 0.13f);
     const float seg_len = (kSpriteLengthPx * eff_scale) / static_cast<float>(kSpineNodes - 1);
@@ -119,39 +105,39 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
     fish.node_x[0] += std::cosf(fish.heading) * fish.speed * dt_sec;
     fish.node_y[0] += std::sinf(fish.heading) * fish.speed * dt_sec;
 
-    // 3. 跟随路径（follow-the-leader）+ 仅随前进位移的温和回直：
-    //    低速/原地转头时，尾巴留在原本轨迹弧线上绝不横向扫出穿岸，向前游出约 1 身长时顺滑拉直！
-    const float advance = fish.speed * dt_sec;
-    const float straighten = std::max(0.0f, 1.0f - std::min(0.18f, (advance / std::max(1.0f, seg_len)) * 0.14f));
+    // 3. 跟随路径 + 柔和回直 + 同向曲率平滑，杜绝前后节反向拐点拧成麻花
+    const float straighten = std::max(0.0f, 1.0f - dt_sec * (1.6f + 0.09f * fish.speed));
     float prev_ang = fish.heading;
+    float joint_diff[kSpineNodes] = {};
 
     for (int i = 1; i < kSpineNodes; ++i) {
         const float dx = fish.node_x[i - 1] - fish.node_x[i];
         const float dy = fish.node_y[i - 1] - fish.node_y[i];
-        float seg_ang = (dx * dx + dy * dy > 1e-5f) ? std::atan2f(dy, dx) : prev_ang;
+        const float seg_ang = (dx * dx + dy * dy > 1e-5f) ? std::atan2f(dy, dx) : prev_ang;
         float diff = WrapAngle(seg_ang - prev_ang);
-        diff = std::clamp(diff, -kMaxJointRad, kMaxJointRad);
-        diff *= straighten;
-        seg_ang = WrapAngle(prev_ang + diff);
-        fish.node_x[i] = fish.node_x[i - 1] - std::cosf(seg_ang) * seg_len;
-        fish.node_y[i] = fish.node_y[i - 1] - std::sinf(seg_ang) * seg_len;
-        prev_ang = seg_ang;
+        diff = std::clamp(diff, -kMaxJointRad, kMaxJointRad) * straighten;
+        joint_diff[i] = diff;
+        prev_ang = WrapAngle(prev_ang + diff);
     }
 
-    // 对物理脊柱全部 10 个节点执行链式 SDF 安全约束，并从最终合法坐标反算 base_ang
-    if (store) {
-        EnforceChainShoreSafety(fish.node_x, fish.node_y, seg_len, scale_ratio, fish.heading, *store);
+    // 轻量相邻曲率低通平滑，消除 S/Z 形残余拧折，重建舒展物理脊柱
+    for (int i = 2; i < kSpineNodes; ++i) {
+        joint_diff[i] = std::clamp(0.75f * joint_diff[i] + 0.25f * joint_diff[i - 1],
+                                   -kMaxJointRad, kMaxJointRad);
     }
 
     float base_ang[kSpineNodes];
     base_ang[0] = fish.heading;
+    float mean_abs_bend = 0.0f;
     for (int i = 1; i < kSpineNodes; ++i) {
-        const float dx = fish.node_x[i - 1] - fish.node_x[i];
-        const float dy = fish.node_y[i - 1] - fish.node_y[i];
-        base_ang[i] = (dx * dx + dy * dy > 1e-5f) ? std::atan2f(dy, dx) : base_ang[i - 1];
+        base_ang[i] = WrapAngle(base_ang[i - 1] + joint_diff[i]);
+        fish.node_x[i] = fish.node_x[i - 1] - std::cosf(base_ang[i]) * seg_len;
+        fish.node_y[i] = fish.node_y[i - 1] - std::sinf(base_ang[i]) * seg_len;
+        mean_abs_bend += std::fabs(joint_diff[i]);
     }
+    mean_abs_bend /= static_cast<float>(kSpineNodes - 1);
 
-    // 4. 摆尾幅度与频率低通平滑（保证状态切换时相位连续、不抽搐）
+    // 4. 摆尾幅度与频率低通平滑（大弧转弯时柔和收敛行波振幅，保持干净 C 形弧）
     if (!fish.custom_wave_drive) {
         const float spd_ratio = std::clamp(fish.speed / 20.0f, 0.25f, 1.75f);
         const float turn_boost = 1.0f + std::min(0.35f, std::fabs(fish.turn_rate) * 0.28f);
@@ -169,21 +155,22 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
     fish.fin_phase += dt_sec * kTwoPi * fin_hz;
     if (fish.fin_phase >= kTwoPi) fish.fin_phase -= kTwoPi;
 
-    // 尾巴贴近岸边时略微收敛横向摆幅，避免甩尾扫到岸石里
+    const float turn_wave_scale = 1.0f / (1.0f + 2.4f * (mean_abs_bend / kMaxJointRad));
     float shore_amp_scale = 1.0f;
     if (store) {
         const float d_mid = store->SampleShoreDistance(fish.node_x[kSpineNodes / 2], fish.node_y[kSpineNodes / 2]);
         const float d_tail = store->SampleShoreDistance(fish.node_x[kSpineNodes - 2], fish.node_y[kSpineNodes - 2]);
         const float d_min = std::min(d_mid, d_tail);
-        if (d_min < 14.0f) {
-            shore_amp_scale = std::clamp((d_min - 5.0f) / 9.0f, 0.25f, 1.0f);
+        if (d_min < 16.0f) {
+            shore_amp_scale = std::clamp((d_min - 5.0f) / 11.0f, 0.35f, 1.0f);
         }
     }
 
-    // 5. 关节角度行波重建 render 脊柱（节间距严格恒定为 seg_len，零拉伸）
-    const float amp_rad = kBaseAngAmp * fish.beat_amp * shore_amp_scale;
+    // 5. 关节角度行波重建 render 脊柱 + 最终单节总弯角硬钳制（保证最小曲率半径 >= 28 px）
+    const float amp_rad = kBaseAngAmp * fish.beat_amp * turn_wave_scale * shore_amp_scale;
     fish.render_x[0] = fish.node_x[0];
     fish.render_y[0] = fish.node_y[0];
+    float prev_render_ang = fish.heading;
 
     for (int i = 1; i < kSpineNodes; ++i) {
         const float s = (static_cast<float>(i) - 0.5f) / static_cast<float>(kSpineNodes - 1);
@@ -191,13 +178,16 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
         const float extra_lag = (s > 0.80f) ? 0.48f : 0.0f;
         const float tail_gain = (s > 0.80f) ? 1.22f : 1.0f;
         const float phi = amp_rad * env * tail_gain * gfx::FastSin(fish.wave_phase - kWaveNumber * s - extra_lag);
-        const float seg_ang = base_ang[i] + phi;
+        const float raw_ang = WrapAngle(base_ang[i] + phi);
+        float rel_ang = WrapAngle(raw_ang - prev_render_ang);
+        rel_ang = std::clamp(rel_ang, -kMaxRenderJointRad, kMaxRenderJointRad);
+        const float seg_ang = WrapAngle(prev_render_ang + rel_ang);
+        prev_render_ang = seg_ang;
         fish.render_x[i] = fish.render_x[i - 1] - std::cosf(seg_ang) * seg_len;
         fish.render_y[i] = fish.render_y[i - 1] - std::sinf(seg_ang) * seg_len;
     }
 
-    // 6. 将约 0.3 L 质心点（node[2] 与 node[3] 之间）回正到路径脊柱上，
-    //    使鼻尖呈现约 1%~2% L 的自然反向微摆，而鱼身中心稳稳沿轨迹前进
+    // 6. 将约 0.3 L 质心点回正到路径脊柱上，保留头部自然轻微反摆
     const float piv_rx = fish.render_x[2] * 0.3f + fish.render_x[3] * 0.7f;
     const float piv_ry = fish.render_y[2] * 0.3f + fish.render_y[3] * 0.7f;
     const float piv_nx = fish.node_x[2] * 0.3f + fish.node_x[3] * 0.7f;
@@ -209,9 +199,9 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
         fish.render_y[i] += corr_y;
     }
 
-    // 7. 对加了行波摆动的最终渲染脊柱同样执行 10 节点链式 SDF 安全约束，彻底根除尾巴甩出穿模
+    // 7. 整鱼刚体平移边界保护（保持脊柱形态零变形的同时确保头/躯干/尾梢全部在安全水距内）
     if (store) {
-        EnforceChainShoreSafety(fish.render_x, fish.render_y, seg_len, scale_ratio, fish.heading, *store);
+        ApplyRigidPondBoundary(fish, scale_ratio, *store);
     }
 }
 

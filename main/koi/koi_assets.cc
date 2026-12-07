@@ -214,7 +214,7 @@ float KoiAssetStore::SampleShoreDistance(float x, float y) const {
 }
 
 void KoiAssetStore::SampleShoreGradient(float x, float y, float& gx, float& gy) const {
-    constexpr float kStep = 2.0f;
+    constexpr float kStep = 6.0f;
     const float dx = SampleShoreDistance(x + kStep, y) - SampleShoreDistance(x - kStep, y);
     const float dy = SampleShoreDistance(x, y + kStep) - SampleShoreDistance(x, y - kStep);
     const float len2 = dx * dx + dy * dy;

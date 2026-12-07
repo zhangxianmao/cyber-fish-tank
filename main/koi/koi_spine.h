@@ -59,6 +59,7 @@ struct KoiFish {
     float wake_timer = 0.0f;
     float spook_timer = 0.0f;
     float turn_bias_dir = 1.0f;   // 原地掉头方向（+1 / -1）
+    int8_t avoid_dir = 0;         // 避岸施密特方向锁（+1 顺时针 / -1 逆时针 / 0 未锁定）
 
     // 10 节点脊柱坐标（node[0] = 鼻尖，node[9] = 尾梢）
     float node_x[kSpineNodes] = {};

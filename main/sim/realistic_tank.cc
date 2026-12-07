@@ -109,23 +109,23 @@ SpeciesTraits GetSpeciesTraits(assets::AssetId id)
     using assets::AssetId;
     switch (id)
     {
-        case AssetId::kFishBoxfish:           return {13, 26, true,  2.2f, 0.10f, 0.24f, 0,  82.0f, 112.0f};
-        case AssetId::kFishCardinalfish:      return {14, 29, true,  2.8f, 0.13f, 0.34f, 2,  68.0f,  95.0f};
-        case AssetId::kFishFlameHawkfish:     return {15, 29, true,  2.5f, 0.12f, 0.22f, 0,  75.0f, 102.0f};
-        case AssetId::kFishDiscus:            return {16, 31, true,  1.8f, 0.08f, 0.20f, 0,  96.0f, 124.0f};
-        case AssetId::kFishPurpleFirefish:    return {17, 32, true,  3.6f, 0.16f, 0.38f, 1,  62.0f,  88.0f};
-        case AssetId::kFishAngelfish:        return {17, 33, true,  1.8f, 0.08f, 0.20f, 0,  92.0f, 120.0f};
-        case AssetId::kFishGoldfish:         return {19, 36, false, 2.6f, 0.13f, 0.30f, 1,  90.0f, 118.0f};
-        case AssetId::kFishRoyalGramma:      return {20, 37, true,  3.1f, 0.13f, 0.32f, 1,  65.0f,  92.0f};
-        case AssetId::kFishClownfish:        return {23, 45, false, 3.2f, 0.14f, 0.28f, 1,  78.0f, 106.0f};
-        case AssetId::kFishEmperorAngelfish: return {25, 44, false, 1.8f, 0.08f, 0.20f, 0, 100.0f, 128.0f};
-        case AssetId::kFishButterflyfish:    return {25, 46, true,  1.8f, 0.08f, 0.23f, 1,  80.0f, 108.0f};
-        case AssetId::kFishCorydoras:        return {22, 42, false, 3.0f, 0.13f, 0.30f, 1,  72.0f,  98.0f};
-        case AssetId::kFishYellowTang:       return {34, 60, false, 3.2f, 0.13f, 0.45f, 1,  95.0f, 122.0f};
-        case AssetId::kFishGuppy:            return {36, 66, false, 4.5f, 0.16f, 0.40f, 2,  58.0f,  82.0f};
-        case AssetId::kFishBlueTang:         return {42, 76, false, 3.2f, 0.15f, 0.45f, 2,  98.0f, 125.0f};
-        case AssetId::kFishNeonTetra:        return {45, 80, false, 4.5f, 0.16f, 0.45f, 2,  55.0f,  78.0f};
-        default:                            return {26, 50, false, 3.0f, 0.14f, 0.30f, 1,  75.0f, 105.0f};
+        case AssetId::kFishBoxfish:           return {13, 26, true,  1.50f, 0.09f, 0.24f, 0,  82.0f, 112.0f};
+        case AssetId::kFishCardinalfish:      return {14, 29, true,  1.70f, 0.12f, 0.34f, 2,  68.0f,  95.0f};
+        case AssetId::kFishFlameHawkfish:     return {15, 29, true,  1.65f, 0.11f, 0.22f, 0,  75.0f, 102.0f};
+        case AssetId::kFishDiscus:            return {16, 31, true,  1.25f, 0.08f, 0.20f, 0,  96.0f, 124.0f};
+        case AssetId::kFishPurpleFirefish:    return {17, 32, true,  2.25f, 0.14f, 0.38f, 1,  62.0f,  88.0f};
+        case AssetId::kFishAngelfish:        return {17, 33, true,  1.25f, 0.08f, 0.20f, 0,  92.0f, 120.0f};
+        case AssetId::kFishGoldfish:         return {19, 36, false, 1.70f, 0.12f, 0.30f, 1,  90.0f, 118.0f};
+        case AssetId::kFishRoyalGramma:      return {20, 37, true,  1.95f, 0.12f, 0.32f, 1,  65.0f,  92.0f};
+        case AssetId::kFishClownfish:        return {23, 45, false, 2.00f, 0.13f, 0.28f, 1,  78.0f, 106.0f};
+        case AssetId::kFishEmperorAngelfish: return {25, 44, false, 1.25f, 0.08f, 0.20f, 0, 100.0f, 128.0f};
+        case AssetId::kFishButterflyfish:    return {25, 46, true,  1.30f, 0.08f, 0.23f, 1,  80.0f, 108.0f};
+        case AssetId::kFishCorydoras:        return {22, 42, false, 1.90f, 0.12f, 0.30f, 1,  72.0f,  98.0f};
+        case AssetId::kFishYellowTang:       return {34, 60, false, 2.05f, 0.12f, 0.45f, 1,  95.0f, 122.0f};
+        case AssetId::kFishGuppy:            return {36, 66, false, 2.45f, 0.14f, 0.40f, 2,  58.0f,  82.0f};
+        case AssetId::kFishBlueTang:         return {42, 76, false, 2.15f, 0.13f, 0.45f, 2,  98.0f, 125.0f};
+        case AssetId::kFishNeonTetra:        return {45, 80, false, 2.55f, 0.14f, 0.45f, 2,  55.0f,  78.0f};
+        default:                            return {26, 50, false, 1.85f, 0.12f, 0.30f, 1,  75.0f, 105.0f};
     }
 }
 
@@ -868,12 +868,13 @@ void RealisticTank::UpdateFishPropulsion(Swimmer& fish, float requested_speed, f
         if (fish.gliding || fish.propulsion_speed < min_speed)
         {
             fish.gliding = false;
-            fish.propulsion_timer = RandF(1.0f, 3.0f) / traits.beat_hz;
+            fish.propulsion_timer = std::clamp(RandF(1.0f, 2.6f) / traits.beat_hz, 0.45f, 1.8f);
         }
         else
         {
             fish.gliding = true;
-            fish.propulsion_timer = (2.0f / traits.beat_hz) * traits.glide_ratio / (1.0f - traits.glide_ratio);
+            fish.propulsion_timer = std::clamp(
+                (1.6f / traits.beat_hz) * traits.glide_ratio / (1.0f - traits.glide_ratio), 0.25f, 1.4f);
         }
     }
     if (fish.gliding)
@@ -891,18 +892,20 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
     const float horizontal_sq = f.vx * f.vx + f.vz * f.vz;
     const bool fleeing = f.panic_timer > 0.0f || f.being_eaten;
     const bool hovering = !fleeing && f.cur_speed_mult < 0.4f;
-    const float drive = fleeing ? 1.45f : (hovering || f.gliding ? 0.05f : 1.0f);
-    const float pose_blend = std::min(1.0f, dt_sec * 7.0f);
+    const float drive = fleeing ? 1.25f : (hovering || f.gliding ? 0.10f : 1.0f);
+    const float pose_blend = std::min(1.0f, dt_sec * 6.0f);
     f.tail_drive += (drive - f.tail_drive) * pose_blend;
     constexpr float kTau = 6.2831853f;
-    const float beat = GetSpeciesTraits(f.asset_id).beat_hz * (fleeing ? 1.8f : 1.0f);
-    f.wave_phase += dt_sec * kTau * beat * (0.4f + 0.6f * f.tail_drive);
+    // 尾鳍水平收放(swish)为 wave_phase 的 2 倍频，严格限制有效频率 <= 3.2 Hz 避免 30 FPS 下高频抽搐。
+    const float beat = GetSpeciesTraits(f.asset_id).beat_hz * (fleeing ? 1.35f : 1.0f);
+    const float eff_beat = std::min(3.2f, beat * (0.45f + 0.55f * f.tail_drive));
+    f.wave_phase += dt_sec * kTau * eff_beat;
     if (f.wave_phase >= kTau) f.wave_phase -= kTau;
-    f.fin_amp += ((hovering ? 0.4f : 0.0f) - f.fin_amp) * pose_blend;
+    f.fin_amp += ((hovering ? 0.35f : 0.0f) - f.fin_amp) * pose_blend;
     if (f.fin_amp < 0.01f && !hovering) f.fin_amp = 0.0f;
     if (f.fin_amp > 0.0f)
     {
-        f.fin_phase += dt_sec * kTau * 5.0f;
+        f.fin_phase += dt_sec * kTau * 2.8f;
         if (f.fin_phase >= kTau) f.fin_phase -= kTau;
     }
     if (f.is_edible_fish) {
@@ -913,11 +916,11 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
             (f.cur_speed_mult > 1.27f && std::fabs(f.vx) > f.cruise_speed * 0.88f);
         const bool turning = f.turn_timer > 0.0f;
         const bool slow = hovering || std::fabs(f.vx) < f.cruise_speed * 0.49f;
-        const float amp = burst ? 0.035f : turning ? 0.66f :
-                          slow ? 0.76f : f.gliding ? 0.38f : 0.24f;
-        const float rate = burst ? 1.9f : turning ? 3.45f :
-                          slow ? 4.2f : f.gliding ? 2.15f : 2.85f;
-        f.pectoral_amp += (amp - f.pectoral_amp) * std::min(1.0f, dt_sec * (burst ? 16.0f : 9.0f));
+        const float amp = burst ? 0.035f : turning ? 0.62f :
+                          slow ? 0.72f : f.gliding ? 0.36f : 0.24f;
+        const float rate = burst ? 1.40f : turning ? 2.25f :
+                          slow ? 2.65f : f.gliding ? 1.50f : 1.95f;
+        f.pectoral_amp += (amp - f.pectoral_amp) * std::min(1.0f, dt_sec * (burst ? 12.0f : 7.5f));
         f.pectoral_phase += dt_sec * kTau * rate * (rig ? rig->rate : 1.0f);
         if (f.pectoral_phase >= kTau) f.pectoral_phase -= kTau;
     }

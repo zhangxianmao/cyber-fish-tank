@@ -37,6 +37,11 @@ private:
     static constexpr int kMaxLeaves = 3;
     static constexpr int kMaxLotus = 8;
     static constexpr int kMaxSparkles = 20;
+    static constexpr int kSurfaceTileSize = 8;
+    static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
+    static constexpr int kSurfaceRows = 112 / kSurfaceTileSize;
+
+    enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
 
     struct Pellet {
         bool active = false;
@@ -104,22 +109,22 @@ private:
         gfx::Canvas* canvas = nullptr;
         int sorted_koi[kMaxKoi] = {};
         int koi_count = 0;
-        uint16_t wave_row_p1[240] = {};
-        uint16_t wave_row_p2[240] = {};
-        uint16_t wave_row_pw[240] = {};
-        int16_t wave_band_cx0[240] = {};
-        int16_t wave_band_cx1[240] = {};
+        int surface_tick = -1;
+        uint16_t surface_alpha[kSurfaceRows + 1][kSurfaceCols + 1] = {};
     };
 
     void SpawnInitialKoi();
     void InitLotusCove();
+    void InitSurfaceTiles(const KoiAssetStore& store);
     void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
     void PickOpenWaterPoint(float& out_x, float& out_y, float min_shore_dist = 16.0f) const;
 
     void RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_y1) const;
-    void RenderAmbientWaterWavesBand(const RenderSnapshot& snap, gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
+    void PrepareWaterSurface(RenderSnapshot& snap) const;
+    void RenderWaterSurfaceBand(const RenderSnapshot& snap, const KoiAssetStore& store,
+                                int clip_y0, int clip_y1) const;
     void RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
     void RenderPelletsAndSparklesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
 
@@ -139,6 +144,7 @@ private:
     FloatingLotus lotus_[kMaxLotus] = {};
     DriftingLeaf leaves_[kMaxLeaves] = {};
     Sparkle sparkles_[kMaxSparkles] = {};
+    SurfaceTile surface_tiles_[kSurfaceRows][kSurfaceCols] = {};
 
     mutable RenderSnapshot snapshot_ = {};
 };

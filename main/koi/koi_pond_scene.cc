@@ -15,32 +15,38 @@ constexpr const char* kTag = "KoiPond";
 constexpr float kPi = 3.1415927f;
 constexpr float kTwoPi = 6.2831853f;
 
-// 256 点整数正弦查表（幅值 -127..+127），用于 IRAM 双核实时三波干涉活水层
-constexpr int8_t kWaveSin256[256] = {
-       0,    3,    6,    9,   12,   16,   19,   22,   25,   28,   31,   34,   37,   40,   43,   46,
-      49,   51,   54,   57,   60,   63,   65,   68,   71,   73,   76,   78,   81,   83,   85,   88,
-      90,   92,   94,   96,   98,  100,  102,  104,  106,  107,  109,  111,  112,  113,  115,  116,
-     117,  118,  120,  121,  122,  122,  123,  124,  125,  125,  126,  126,  126,  127,  127,  127,
-     127,  127,  127,  127,  126,  126,  126,  125,  125,  124,  123,  122,  122,  121,  120,  118,
-     117,  116,  115,  113,  112,  111,  109,  107,  106,  104,  102,  100,   98,   96,   94,   92,
-      90,   88,   85,   83,   81,   78,   76,   73,   71,   68,   65,   63,   60,   57,   54,   51,
-      49,   46,   43,   40,   37,   34,   31,   28,   25,   22,   19,   16,   12,    9,    6,    3,
-       0,   -3,   -6,   -9,  -12,  -16,  -19,  -22,  -25,  -28,  -31,  -34,  -37,  -40,  -43,  -46,
-     -49,  -51,  -54,  -57,  -60,  -63,  -65,  -68,  -71,  -73,  -76,  -78,  -81,  -83,  -85,  -88,
-     -90,  -92,  -94,  -96,  -98, -100, -102, -104, -106, -107, -109, -111, -112, -113, -115, -116,
-    -117, -118, -120, -121, -122, -122, -123, -124, -125, -125, -126, -126, -126, -127, -127, -127,
-    -127, -127, -127, -127, -126, -126, -126, -125, -125, -124, -123, -122, -122, -121, -120, -118,
-    -117, -116, -115, -113, -112, -111, -109, -107, -106, -104, -102, -100,  -98,  -96,  -94,  -92,
-     -90,  -88,  -85,  -83,  -81,  -78,  -76,  -73,  -71,  -68,  -65,  -63,  -60,  -57,  -54,  -51,
-     -49,  -46,  -43,  -40,  -37,  -34,  -31,  -28,  -25,  -22,  -19,  -16,  -12,   -9,   -6,   -3,
-};
+constexpr float kShoreFadePx = 6.0f;
+constexpr float kMistShoreFadePx = 12.0f;
+constexpr uint16_t kSurfaceColor = gfx::Rgb565(144, 173, 170);
+constexpr int kSurfaceAlphaFraction = 16;
+constexpr int kSurfaceBlendScale = 256 * kSurfaceAlphaFraction;
 
-constexpr int32_t kWaveDx1 = 920;    // 主风向细长波纹 X 步进
-constexpr int32_t kWaveDy1 = 4200;
-constexpr int32_t kWaveDx2 = -1680;  // 35° 斜交细长波纹 X 步进
-constexpr int32_t kWaveDy2 = 3150;
-constexpr int32_t kWaveDxW = 760;    // 慢速相位弯曲调制波
-constexpr int32_t kWaveDyW = -520;
+float SoftPatch(float x, float y, float rx, float ry) {
+    const float nx = x / rx;
+    const float ny = y / ry;
+    const float edge = std::max(0.0f, 1.0f - nx * nx - ny * ny);
+    return edge * edge;
+}
+
+inline uint16_t BlendSurfacePixel(uint16_t pixel, unsigned alpha, unsigned dither) {
+    const unsigned dst_weight = kSurfaceBlendScale - alpha;
+    const unsigned green_dither = kSurfaceBlendScale - 1 - dither;
+    const unsigned r = (((pixel >> 11) & 31) * dst_weight + (kSurfaceColor >> 11) * alpha + dither) / kSurfaceBlendScale;
+    const unsigned g = (((pixel >> 5) & 63) * dst_weight + ((kSurfaceColor >> 5) & 63) * alpha + green_dither) / kSurfaceBlendScale;
+    const unsigned b = ((pixel & 31) * dst_weight + (kSurfaceColor & 31) * alpha + dither) / kSurfaceBlendScale;
+    return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+}
+
+inline unsigned SurfaceDither(unsigned x, unsigned y) {
+    // 每 2×2 像素各取一个阈值区间，按屏幕坐标打散位置和区间内取值。
+    const unsigned pixel = (x & 1) + ((y & 1) << 1);
+    uint32_t hash = (x >> 1) * 0x9E3779B9U ^ (y >> 1) * 0x85EBCA6BU;
+    hash = (hash ^ (hash >> 16)) * 0x7FEB352DU;
+    hash ^= hash >> 16;
+    const unsigned bin = pixel ^ (hash >> 30);
+    const unsigned offset = (hash >> (pixel * 6)) & 63;
+    return (bin * 64 + offset) * kSurfaceAlphaFraction + kSurfaceAlphaFraction / 2;
+}
 
 inline float RandF(float lo, float hi) {
     return lo + (static_cast<float>(esp_random() & 0xFFFFU) / 65535.0f) * (hi - lo);
@@ -52,7 +58,7 @@ inline float WrapAngle(float a) {
     return a;
 }
 
-// 物理感立体水波渲染：波峰朝向天光侧柔和泛亮、背光侧波谷微暗、并叠加水下像素微折射位移
+// 局部涟漪以定向天光描出波峰和波谷，每个像素独立合成。
 IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& store,
                                       float cx, float cy, float radius, float max_radius,
                                       uint8_t peak_alpha, bool double_ring,
@@ -89,13 +95,13 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
         const float dy = (static_cast<float>(y) + 0.5f) - cy;
         const float dy2 = dy * dy;
         uint16_t* row = pixels + y * w;
-        const float fy = static_cast<float>(y);
 
         for (int x = min_x; x <= max_x; ++x) {
             const float dx = (static_cast<float>(x) + 0.5f) - cx;
             const float d2 = dx * dx + dy2;
             if (d2 < r_in2 || d2 > r_out2) continue;
-            if (store.SampleWaterOpenness(static_cast<float>(x), fy) < 16) continue;
+            const float shore = store.SampleShoreDistance(x + 0.5f, y + 0.5f);
+            if (shore <= 0.0f) continue;
 
             const float d = std::sqrtf(d2);
             const float rel = d - radius;
@@ -110,22 +116,14 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
 
             // 定向庭院天光高光 + 背光波谷阴影
             const float sky_dot = (nx * 0.52f - ny * 0.85f);
-            const float shade = wave * (0.28f + 0.72f * sky_dot) * env;
-
-            const float disp = wave * env * 2.2f;
-            if (std::fabs(disp) > 0.25f) {
-                const int ox = (nx * disp > 0.25f) ? 1 : ((nx * disp < -0.25f) ? -1 : 0);
-                const int oy = (ny * disp > 0.25f) ? 1 : ((ny * disp < -0.25f) ? -1 : 0);
-                const int sy = std::clamp(y + oy, clip_y0, clip_y1 - 1);
-                const int sx = std::clamp(x + ox, 0, w - 1);
-                row[x] = gfx::BlendRgb565(row[x], pixels[sy * w + sx], 96);
-            }
+            const float water = std::min(1.0f, shore / kShoreFadePx);
+            const float shade = wave * (0.28f + 0.72f * sky_dot) * env * water;
 
             if (shade > 0.02f) {
-                const uint8_t a = static_cast<uint8_t>(std::min(95.0f, shade * 175.0f));
+                const uint8_t a = static_cast<uint8_t>(std::min(62.0f, shade * 128.0f));
                 if (a >= 4) row[x] = gfx::AddRgb565(row[x], crest_col, a);
             } else if (shade < -0.02f) {
-                const uint8_t a = static_cast<uint8_t>(std::min(88.0f, (-shade) * 165.0f));
+                const uint8_t a = static_cast<uint8_t>(std::min(46.0f, (-shade) * 100.0f));
                 if (a >= 4) row[x] = gfx::BlendRgb565(row[x], trough_col, a);
             }
         }
@@ -139,12 +137,15 @@ bool KoiPondScene::Init(int width, int height, gfx::BandWorker* worker) {
     height_ = height;
     worker_ = worker;
 
-    if (KoiAssetStore::GetInstance().Init() != ESP_OK) {
+    auto& store = KoiAssetStore::GetInstance();
+    if (store.Init() != ESP_OK) {
         ESP_LOGE(kTag, "KoiAssetStore init failed");
         return false;
     }
 
     elapsed_sec_ = 0.0f;
+    snapshot_.surface_tick = -1;
+    InitSurfaceTiles(store);
     ambient_drop_timer_ = RandF(4.5f, 8.5f);
     drizzle_timer_ = 0.0f;
     drizzle_drops_left_ = 0;
@@ -957,95 +958,94 @@ void KoiPondScene::BandWorkerEntry(void* ctx, int clip_y0, int clip_y1) {
     self->RenderBand(self->snapshot_, clip_y0, clip_y1);
 }
 
-IRAM_ATTR void KoiPondScene::RenderAmbientWaterWavesBand(const RenderSnapshot& snap,
-                                                       gfx::Canvas& canvas,
-                                                       int clip_y0, int clip_y1) const {
-    const int w = canvas.width();
-    const int y0 = std::max(0, clip_y0);
-    const int y1 = std::min(canvas.height(), clip_y1);
-    uint16_t* pixels = canvas.data();
+void KoiPondScene::InitSurfaceTiles(const KoiAssetStore& store) {
+    // 只在有岸线或浅水过渡的格子内逐像素采样 SDF。
+    for (int row = 0; row < kSurfaceRows; ++row) {
+        for (int col = 0; col < kSurfaceCols; ++col) {
+            float min_dist = kMistShoreFadePx;
+            float max_dist = 0.0f;
+            for (int dy = 0; dy < kSurfaceTileSize; ++dy) {
+                for (int dx = 0; dx < kSurfaceTileSize; ++dx) {
+                    const float x = col * kSurfaceTileSize + dx + 0.5f;
+                    const float y = row * kSurfaceTileSize + dy + 0.5f;
+                    const float dist = store.SampleShoreDistance(x, y);
+                    min_dist = std::min(min_dist, dist);
+                    max_dist = std::max(max_dist, dist);
+                }
+            }
+            surface_tiles_[row][col] = max_dist <= 0.0f ? SurfaceTile::kLand
+                : min_dist >= kMistShoreFadePx ? SurfaceTile::kWater : SurfaceTile::kShore;
+        }
+    }
+}
 
-    static constexpr uint8_t kDither2x2[2][2] = {{0, 6}, {4, 2}};
-    constexpr int32_t kDx1_2 = kWaveDx1 * 2;
-    constexpr int32_t kDx2_2 = kWaveDx2 * 2;
-    constexpr int32_t kDxW_2 = kWaveDxW * 2;
-    constexpr int kBandHalfW = 38;
+void KoiPondScene::PrepareWaterSurface(RenderSnapshot& snap) const {
+    constexpr float kSurfaceHz = 8.0f;
+    const int tick = static_cast<int>(elapsed_sec_ * kSurfaceHz);
+    if (snap.surface_tick == tick) return;
+    snap.surface_tick = tick;
+    const float t = tick / kSurfaceHz;
 
-    for (int y = y0; y < y1; ++y) {
-        const int x_off = y & 1;
-        uint16_t* row = pixels + y * w;
-        const uint8_t* dith_row = kDither2x2[y & 1];
-        const int sky_y = std::max(12, 24 - (y * 10) / 240);
-        const int centers[2] = {snap.wave_band_cx0[y], snap.wave_band_cx1[y]};
+    const float mist_x0 = 70.0f + 7.0f * gfx::FastSin(t * 0.16f);
+    const float mist_x1 = 269.0f + 6.0f * gfx::FastSin(t * 0.14f + 1.2f);
+    const float mist_y0 = 44.0f + 2.5f * gfx::FastSin(t * 0.21f);
+    const float mist_y1 = 35.0f + 2.0f * gfx::FastSin(t * 0.19f + 0.8f);
+    const float sky_x = 155.0f + 8.0f * gfx::FastSin(t * 0.23f);
+    const float sky_alpha = 4.5f + 1.0f * gfx::FastSin(t * 0.37f + 0.6f);
 
-        for (int b = 0; b < 2; ++b) {
-            const int cx = centers[b];
-            int x_start = std::max(0, cx - kBandHalfW);
-            const int x_end = std::min(w - 1, cx + kBandHalfW);
-            if ((x_start & 1) != x_off) ++x_start;
-            if (x_start >= x_end) continue;
+    for (int col = 0; col <= kSurfaceCols; ++col) {
+        const float x = col * kSurfaceTileSize;
+        const float dx0 = x - mist_x0;
+        const float dx1 = x - mist_x1;
+        const float drift_y0 = mist_y0 + dx0 * 0.12f + 5.0f * gfx::FastSin(dx0 * 0.065f - t * 0.29f);
+        const float drift_y1 = mist_y1 - dx1 * 0.14f + 4.0f * gfx::FastSin(dx1 * 0.081f + t * 0.25f);
+        const float wisps0 = 0.80f + 0.20f * gfx::FastSin(x * 0.079f - t * 0.33f);
+        const float wisps1 = 0.82f + 0.18f * gfx::FastSin(x * 0.096f + t * 0.28f);
+        for (int row = 0; row <= kSurfaceRows; ++row) {
+            const float y = row * kSurfaceTileSize;
+            const float sky = sky_alpha * SoftPatch(x - sky_x, y - 24.0f - (x - sky_x) * 0.08f, 142.0f, 84.0f);
+            const float mist = 24.0f * wisps0 * SoftPatch(dx0, y - drift_y0, 70.0f, 30.0f)
+                             + 21.0f * wisps1 * SoftPatch(dx1, y - drift_y1, 51.0f, 26.0f);
+            const float alpha = sky + mist * (1.0f - sky / 256.0f);
+            snap.surface_alpha[row][col] = static_cast<uint16_t>(alpha * kSurfaceAlphaFraction + 0.5f);
+        }
+    }
+}
 
-            uint16_t p1 = static_cast<uint16_t>(snap.wave_row_p1[y] + x_start * kWaveDx1);
-            uint16_t p2 = static_cast<uint16_t>(snap.wave_row_p2[y] + x_start * kWaveDx2);
-            uint16_t pw = static_cast<uint16_t>(snap.wave_row_pw[y] + x_start * kWaveDxW);
-
-            for (int x = x_start; x < x_end; x += 2) {
-                const int env = kBandHalfW - std::abs(x - cx);  // 1..38 钟形包络
-                const int warp = kWaveSin256[pw >> 8];
-                const uint16_t ph1 = static_cast<uint16_t>(p1 + (warp << 7));
-                const uint16_t ph2 = static_cast<uint16_t>(p2 - (warp << 6));
-                const int raw = kWaveSin256[ph1 >> 8] + ((kWaveSin256[ph2 >> 8] * 3) >> 2);
-                const int wave = (raw * env) >> 5;  // ~[-263..263]
-
-                p1 = static_cast<uint16_t>(p1 + kDx1_2);
-                p2 = static_cast<uint16_t>(p2 + kDx2_2);
-                pw = static_cast<uint16_t>(pw + kDxW_2);
-
-                if (wave <= 64 && wave >= -76) continue;
-
-                if (wave > 64) {
-                    const int ex = wave - 64;
-                    const int sky_gain = std::max(10, sky_y - (x > 180 ? ((x - 180) >> 4) : 0));
-                    const int val = (ex * sky_gain) >> 6;
-                    for (int dx = 0; dx < 2; ++dx) {
-                        const int px_x = x + dx;
-                        uint16_t px = row[px_x];
-                        // 波峰核心处用 16-bit 快速半位混合实现 25% 水下微折射
-                        if (ex > 52 && px_x > 1 && y > y0) {
-                            const uint16_t nbr = pixels[(y - 1) * w + (px_x - 1)];
-                            const uint16_t half_mix = ((px & 0xF7DEU) >> 1) + ((nbr & 0xF7DEU) >> 1);
-                            px = ((px & 0xF7DEU) >> 1) + ((half_mix & 0xF7DEU) >> 1);
-                        }
-                        const int a = (val + dith_row[px_x & 1]) >> 2;
-                        if (a > 0) {
-                            uint32_t r = ((px >> 11) & 0x1FU) + static_cast<uint32_t>((a * 5) >> 4);
-                            uint32_t g = ((px >> 5) & 0x3FU) + static_cast<uint32_t>((a * 8) >> 3);
-                            uint32_t b_c = (px & 0x1FU) + static_cast<uint32_t>((a * 8) >> 4);
-                            if (r > 0x1FU) r = 0x1FU;
-                            if (g > 0x3FU) g = 0x3FU;
-                            if (b_c > 0x1FU) b_c = 0x1FU;
-                            row[px_x] = static_cast<uint16_t>((r << 11) | (g << 5) | b_c);
-                        } else if (ex > 52) {
-                            row[px_x] = px;
-                        }
-                    }
-                } else {
-                    const int ex = (-wave) - 76;
-                    const int val = (ex * 11) >> 6;
-                    for (int dx = 0; dx < 2; ++dx) {
-                        const int px_x = x + dx;
-                        const int a = (val + dith_row[px_x & 1]) >> 2;
-                        if (a > 0) {
-                            const uint32_t px = row[px_x];
-                            int r = static_cast<int>((px >> 11) & 0x1FU) - ((a * 2) >> 4);
-                            int g = static_cast<int>((px >> 5) & 0x3FU) - ((a * 4) >> 3);
-                            int b_c = static_cast<int>(px & 0x1FU) - ((a * 4) >> 4);
-                            if (r < 0) r = 0;
-                            if (g < 0) g = 0;
-                            if (b_c < 0) b_c = 0;
-                            row[px_x] = static_cast<uint16_t>((r << 11) | (g << 5) | b_c);
-                        }
-                    }
+IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
+                                                  const KoiAssetStore& store,
+                                                  int clip_y0, int clip_y1) const {
+    auto& canvas = *snap.canvas;
+    const int width = canvas.width();
+    const int x_limit = std::min(width, kSurfaceCols * kSurfaceTileSize);
+    const int y_limit = std::min({clip_y1, canvas.height(), kSurfaceRows * kSurfaceTileSize});
+    uint16_t* const pixels = canvas.data();
+    for (int y = std::max(0, clip_y0); y < y_limit; ++y) {
+        uint16_t* const row = pixels + y * width;
+        const int grid_y = y / kSurfaceTileSize;
+        const int fy = y % kSurfaceTileSize;
+        const auto& a0 = snap.surface_alpha[grid_y];
+        const auto& a1 = snap.surface_alpha[grid_y + 1];
+        for (int col = 0; col * kSurfaceTileSize < x_limit; ++col) {
+            const SurfaceTile tile = surface_tiles_[grid_y][col];
+            if (tile == SurfaceTile::kLand) continue;
+            const int left = a0[col] * (kSurfaceTileSize - fy) + a1[col] * fy;
+            const int right = a0[col + 1] * (kSurfaceTileSize - fy) + a1[col + 1] * fy;
+            if ((left | right) == 0) continue;
+            const int x0 = col * kSurfaceTileSize;
+            const int x1 = std::min(x0 + kSurfaceTileSize, x_limit);
+            int alpha_acc = left * kSurfaceTileSize;
+            constexpr int kBilinearScale = kSurfaceTileSize * kSurfaceTileSize;
+            for (int x = x0; x < x1; ++x, alpha_acc += right - left) {
+                int alpha = (alpha_acc + kBilinearScale / 2) / kBilinearScale;
+                if (tile == SurfaceTile::kShore && alpha > 0) {
+                    const float dist = store.SampleShoreDistance(x + 0.5f, y + 0.5f);
+                    const float water = std::clamp(dist / kMistShoreFadePx, 0.0f, 1.0f);
+                    const float fade = water * water * (3.0f - 2.0f * water);
+                    alpha = static_cast<int>(alpha * fade + 0.5f);
+                }
+                if (alpha > 0) {
+                    row[x] = BlendSurfacePixel(row[x], alpha, SurfaceDither(x, y));
                 }
             }
         }
@@ -1105,11 +1105,9 @@ void KoiPondScene::RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_
         RenderKoiBand(canvas, koi_[snap.sorted_koi[k]], store, clip_y0, clip_y1);
     }
 
-    // 2. 实时三波干涉流动水纹与微折射（掠过水下锦鲤背部，彻底打破照片静态感）
-    RenderAmbientWaterWavesBand(snap, canvas, clip_y0, clip_y1);
-
-    // 3. 局部涟漪水波 + 浮水锦鲤粮与水花
+    // 2. 局部涟漪上方叠加柔和天光与岸边薄雾。
     RenderRipplesBand(canvas, clip_y0, clip_y1);
+    RenderWaterSurfaceBand(snap, store, clip_y0, clip_y1);
     RenderPelletsAndSparklesBand(canvas, clip_y0, clip_y1);
 
     // 4. 荷叶与睡莲（位于鱼与水波之上、前景假山之下，锦鲤可从叶底游过）
@@ -1161,23 +1159,7 @@ void KoiPondScene::Render(gfx::Canvas& canvas, bool background_ready) const {
     }
     snapshot_.koi_count = cnt;
 
-    // 预计算斜向清风拂水微澜带相位与水平带中心（按 10 Hz 量化相位降低 SPI 脏区，稳锁 30 FPS）
-    const float t_q = std::floorf(elapsed_sec_ * 10.0f) * (1.0f / 10.0f);
-    const int32_t t1 = static_cast<int32_t>(t_q * -2150.0f);
-    const int32_t t2 = static_cast<int32_t>(t_q * -1680.0f);
-    const int32_t tw = static_cast<int32_t>(t_q * 920.0f);
-    const float band_base = std::fmod(t_q * 15.0f + 60.0f, 480.0f);
-    for (int y = 0; y < height_ && y < 240; ++y) {
-        snapshot_.wave_row_p1[y] = static_cast<uint16_t>(t1 + y * kWaveDy1);
-        snapshot_.wave_row_p2[y] = static_cast<uint16_t>(t2 + y * kWaveDy2);
-        snapshot_.wave_row_pw[y] = static_cast<uint16_t>(tw + y * kWaveDyW);
-        // 两条循环斜带：随时间从左上缓缓飘向右下（回绕区置于屏外 [-80, 400]，消除接缝）
-        const float wob = gfx::FastSin(y * 0.032f + t_q * 0.65f) * 16.0f;
-        const float cx0 = std::fmod(band_base + static_cast<float>(y) * 0.56f, 480.0f) - 80.0f;
-        const float cx1 = std::fmod(band_base + 240.0f + static_cast<float>(y) * 0.56f, 480.0f) - 80.0f;
-        snapshot_.wave_band_cx0[y] = static_cast<int16_t>(cx0 + wob);
-        snapshot_.wave_band_cx1[y] = static_cast<int16_t>(cx1 - wob);
-    }
+    PrepareWaterSurface(snapshot_);
 
     // 无界全屏大池，双核按中线 y=120 完美均分
     constexpr int kSplitY = 120;

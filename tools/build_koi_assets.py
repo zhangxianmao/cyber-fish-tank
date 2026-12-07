@@ -43,6 +43,26 @@ def rgb_to_rgb565(rgb: np.ndarray) -> np.ndarray:
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
 
 
+def encode_pond_background(rgb: np.ndarray, foreground_alpha: np.ndarray) -> bytes:
+    """在屏幕分辨率下量化水域，避免深水渐变出现色带或规则网格。"""
+    white = np.random.default_rng(565).standard_normal(rgb.shape[:2])
+    # 抑制随机场的低频成分，再按秩转换为均匀的量化阈值。
+    neighbors = (np.roll(white, 1, axis=0) + np.roll(white, -1, axis=0)
+                 + np.roll(white, 1, axis=1) + np.roll(white, -1, axis=1))
+    order = np.argsort((white - neighbors * 0.25).ravel(), kind="stable")
+    threshold = np.empty(white.size, dtype=np.float32)
+    threshold[order] = (np.arange(white.size, dtype=np.float32) + 0.5) / white.size
+
+    levels = np.array([31, 63, 31], dtype=np.float32)
+    scaled = rgb.astype(np.float32) * (levels / 255.0)
+    threshold = threshold.reshape(white.shape)
+    # 绿通道对亮度贡献较高，反向取阈值避免三通道同时跳阶而放大颗粒。
+    quantized = (scaled + np.stack((threshold, 1.0 - threshold, threshold), axis=-1)).astype(np.uint16)
+    water = (quantized[:, :, 0] << 11) | (quantized[:, :, 1] << 5) | quantized[:, :, 2]
+    packed = np.where(foreground_alpha == 0, water, rgb_to_rgb565(rgb))
+    return packed.astype("<u2").tobytes()
+
+
 def bleed_edge_colors(rgba: np.ndarray, solid_thresh: int = 232, iters: int = 6) -> np.ndarray:
     """复用海水鱼核心工艺：用可靠不透明内部色向外回填半透明边缘与透明区 RGB，彻底消除白边与双线性采色污染。"""
     out = rgba.copy()
@@ -637,7 +657,7 @@ def main() -> None:
 
     print("4/4 Packing spiffs_assets/koi_pond.pak ...")
     entries: List[Tuple[int, int, int, int, bytes]] = []
-    entries.append((0, TARGET_W, TARGET_H, FMT_RGB565, rgb_to_rgb565(bg_rgb).astype("<u2").tobytes()))
+    entries.append((0, TARGET_W, TARGET_H, FMT_RGB565, encode_pond_background(bg_rgb, fg_rgba[:, :, 3])))
     entries.append((1, TARGET_W, TARGET_H, FMT_RGB565A8, encode_rgba565a8(fg_rgba)))
     entries.append((2, 160, 120, FMT_A8, sdf_mask.astype(np.uint8).tobytes()))
     for idx, (_, rgba) in enumerate(kois):

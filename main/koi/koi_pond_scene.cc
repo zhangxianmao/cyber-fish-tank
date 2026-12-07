@@ -199,7 +199,17 @@ void KoiPondScene::RespawnKoiFromEdge(KoiFish& f) {
 
     heading = std::atan2f(ty - sy, tx - sx);
     InitKoiSpine(f, sx, sy, heading, f.scale, f.depth);
+    f.custom_wave_drive = true;
+    f.state = KoiState::kCruise;
+    f.state_timer = RandF(3.5f, 7.5f);
     f.turn_rate = 0.0f;
+    f.wander_angle = RandF(-0.8f, 0.8f);
+    f.leader_idx = -1;
+    f.leader_timer = 0.0f;
+    f.target_beat_amp = RandF(0.85f, 1.05f);
+    f.target_beat_hz = RandF(1.00f, 1.30f);
+    f.beat_amp = f.target_beat_amp;
+    f.beat_hz = f.target_beat_hz;
     f.target_x = tx;
     f.target_y = ty;
     f.target_timer = RandF(7.0f, 13.0f);
@@ -241,11 +251,23 @@ void KoiPondScene::SpawnInitialKoi() {
         // 初始舒展直线航向（贯穿无界大池，避免原地兜圈）
         const float heading = RandF(-kPi, kPi);
         InitKoiSpine(f, sx, sy, heading, kInitialScale[i], kInitialDepth[i]);
-        f.base_speed = RandF(16.0f, 22.0f) * (1.12f - f.scale * 0.28f);
+        f.custom_wave_drive = true;
+        f.state = (i % 4 == 3) ? KoiState::kGlide : KoiState::kCruise;
+        f.state_timer = RandF(2.5f, 7.0f);
+        f.base_speed = RandF(16.0f, 21.0f) * (1.12f - f.scale * 0.25f);
         f.speed = f.base_speed;
         f.target_speed = f.base_speed;
+        f.target_beat_amp = (f.state == KoiState::kGlide) ? 0.08f : RandF(0.85f, 1.06f);
+        f.target_beat_hz = RandF(0.95f, 1.30f);
+        f.beat_amp = f.target_beat_amp;
+        f.beat_hz = f.target_beat_hz;
+        f.fin_left_ang = 0.52f;
+        f.fin_right_ang = 0.52f;
         f.wave_phase = RandF(0.0f, kTwoPi);
         f.fin_phase = RandF(0.0f, kTwoPi);
+        f.wander_angle = RandF(-1.0f, 1.0f);
+        f.leader_idx = -1;
+        f.leader_timer = 0.0f;
         f.depth_timer = RandF(6.0f, 14.0f);
         f.mood_timer = RandF(4.0f, 9.0f);
         f.wake_timer = RandF(1.2f, 2.8f);
@@ -369,7 +391,13 @@ void KoiPondScene::OnTouch(int x, int y) {
         if (!f.active) continue;
         const float dx = fx - f.node_x[0];
         const float dy = fy - f.node_y[0];
-        if (dx * dx + dy * dy < 200.0f * 200.0f) {
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < 34.0f * 34.0f) {
+            // 手指直触鱼身附近：轻惊冲刺一段再回巡游
+            f.state = KoiState::kBurst;
+            f.state_timer = RandF(0.8f, 1.25f);
+            f.spook_timer = 1.2f;
+        } else if (d2 < 210.0f * 210.0f) {
             f.target_depth = RandF(0.04f, 0.14f);
             f.depth_timer = RandF(4.5f, 7.5f);
         }
@@ -478,7 +506,7 @@ void KoiPondScene::Update(float dt_sec) {
             }
         }
 
-        // 4.3 深浅浮沉与舒缓巡航节奏
+        // 4.3 深浅浮沉 + 行为状态机（Cruise / Glide / Burst / Hover / Turn / Feed）
         f.depth_timer -= dt_sec;
         if (food_idx >= 0) {
             f.target_depth = 0.08f;
@@ -487,50 +515,118 @@ void KoiPondScene::Update(float dt_sec) {
             const bool prefers_deep = (f.species == 6 || f.species == 7);
             f.target_depth = prefers_deep ? RandF(0.42f, 0.84f) : RandF(0.16f, 0.62f);
         }
+        const bool depth_changing = std::fabs(f.target_depth - f.depth) > 0.10f;
 
-        f.mood_timer -= dt_sec;
-        if (food_idx >= 0) {
-            f.target_speed = f.base_speed * 1.50f;
-        } else if (f.mood_timer <= 0.0f) {
-            f.mood_timer = RandF(4.0f, 9.0f);
-            f.target_speed = f.base_speed * RandF(0.78f, 1.18f);
+        if (f.spook_timer > 0.0f) {
+            f.spook_timer = std::max(0.0f, f.spook_timer - dt_sec);
         }
 
-        // 4.4 目标航向：屏内几乎走平滑直线，偶尔缓慢微调航向
-        float desired_turn = 0.0f;
-        if (food_idx >= 0) {
+        if (food_idx >= 0 && f.spook_timer <= 0.0f) {
+            f.state = KoiState::kFeed;
+        } else if (f.state == KoiState::kFeed && food_idx < 0) {
+            f.state = KoiState::kHover;
+            f.state_timer = RandF(1.6f, 3.2f);
+        }
+
+        f.state_timer -= dt_sec;
+        if (f.state != KoiState::kFeed && f.state_timer <= 0.0f) {
+            if (f.state == KoiState::kCruise) {
+                const uint32_t roll = esp_random() % 100;
+                if (roll < 42) {
+                    f.state = KoiState::kGlide;
+                    f.state_timer = RandF(1.2f, 2.8f);
+                } else if (roll < 58) {
+                    f.state = KoiState::kHover;
+                    f.state_timer = RandF(2.2f, 4.8f);
+                } else if (roll < 68) {
+                    f.state = KoiState::kBurst;
+                    f.state_timer = RandF(0.8f, 1.35f);
+                } else {
+                    f.state = KoiState::kCruise;
+                    f.state_timer = RandF(3.2f, 7.2f);
+                }
+            } else if (f.state == KoiState::kHover) {
+                if ((esp_random() % 100) < 35) {
+                    f.state = KoiState::kTurn;
+                    f.state_timer = RandF(0.9f, 1.4f);
+                    f.turn_bias_dir = ((esp_random() & 1U) == 0) ? 1.0f : -1.0f;
+                } else {
+                    f.state = KoiState::kCruise;
+                    f.state_timer = RandF(3.5f, 7.5f);
+                }
+            } else {
+                f.state = KoiState::kCruise;
+                f.state_timer = RandF(3.5f, 7.5f);
+            }
+        }
+
+        // 4.4 目标航向：连续游荡转向（Reynolds Wander）+ 松散结伴跟随 + 觅食
+        const float body_len = 108.0f * f.scale * (1.0f - f.depth * 0.13f);
+        float desired_ang = f.heading;
+        bool braking_for_food = false;
+
+        if (food_idx >= 0 && f.spook_timer <= 0.0f) {
             const float fx = pellets_[food_idx].x;
             const float fy = pellets_[food_idx].y;
             if (best_food_d2 < 11.0f * 11.0f) {
                 pellets_[food_idx].active = false;
                 EmitRipple(fx, fy, 36.0f, 26.0f, 185, true);
                 EmitSplashSparkles(fx, fy);
-                f.target_speed = f.base_speed * 0.90f;
-                // 吃完后继续沿当前朝向直游舒展，不原地打转
-                f.target_x = hx + std::cosf(f.heading) * 260.0f;
-                f.target_y = hy + std::sinf(f.heading) * 260.0f;
+                // 吃完进入短暂悬停或滑行品味，再决定下一方向
+                f.state = ((esp_random() & 1U) == 0) ? KoiState::kHover : KoiState::kGlide;
+                f.state_timer = RandF(1.4f, 2.6f);
+                f.wander_angle = RandF(-0.9f, 0.9f);
+                desired_ang = f.heading;
             } else {
-                const float ang = std::atan2f(fy - hy, fx - hx);
-                desired_turn = std::clamp(WrapAngle(ang - f.heading) * 1.45f, -1.25f, 1.25f);
+                desired_ang = std::atan2f(fy - hy, fx - hx);
+                if (best_food_d2 < 30.0f * 30.0f) {
+                    braking_for_food = true;
+                }
             }
         } else {
-            f.target_timer -= dt_sec;
-            const float gx = f.target_x - hx;
-            const float gy = f.target_y - hy;
-            if (f.target_timer <= 0.0f || gx * gx + gy * gy < 32.0f * 32.0f) {
-                f.target_timer = RandF(6.5f, 13.0f);
-                // 沿大致前进方向加小幅优雅偏转，让锦鲤持续舒展远游
-                const float next_ang = WrapAngle(f.heading + RandF(-0.45f, 0.45f));
-                f.target_x = hx + std::cosf(next_ang) * 280.0f;
-                f.target_y = hy + std::sinf(next_ang) * 280.0f;
+            // 松散结伴跟随：约 22% 概率跟随附近同深度领头鱼尾后 0.6 L
+            if (f.leader_idx >= 0) {
+                f.leader_timer -= dt_sec;
+                const auto& ld = koi_[f.leader_idx];
+                if (f.leader_timer <= 0.0f || !ld.active || std::fabs(ld.depth - f.depth) > 0.25f) {
+                    f.leader_idx = -1;
+                }
+            } else if (f.state == KoiState::kCruise && (esp_random() % 240) == 0) {
+                for (int j = 0; j < kMaxKoi; ++j) {
+                    if (j == i || !koi_[j].active) continue;
+                    if (std::fabs(koi_[j].depth - f.depth) > 0.22f) continue;
+                    const float dx = koi_[j].node_x[0] - hx;
+                    const float dy = koi_[j].node_y[0] - hy;
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 > 36.0f * 36.0f && d2 < 110.0f * 110.0f) {
+                        f.leader_idx = static_cast<int8_t>(j);
+                        f.leader_timer = RandF(5.5f, 13.0f);
+                        break;
+                    }
+                }
             }
-            const float ang = std::atan2f(f.target_y - hy, f.target_x - hx);
-            const float err = WrapAngle(ang - f.heading);
-            // 航向偏差很小时置 0，确保直游期角速度严格归零、鱼身完全舒展平直！
-            if (std::fabs(err) > 0.06f) {
-                desired_turn = std::clamp(err * 1.05f, -0.82f, 0.82f);
+
+            if (f.leader_idx >= 0) {
+                const auto& ld = koi_[f.leader_idx];
+                const float tail_x = ld.node_x[kSpineNodes - 1] - std::cosf(ld.heading) * (0.45f * body_len);
+                const float tail_y = ld.node_y[kSpineNodes - 1] - std::sinf(ld.heading) * (0.45f * body_len);
+                desired_ang = std::atan2f(tail_y - hy, tail_x - hx);
+            } else if (f.state == KoiState::kTurn) {
+                desired_ang = WrapAngle(f.heading + f.turn_bias_dir * 1.65f);
+            } else {
+                // Reynolds Wander：在前方 1.5 L 处半径 0.6 L 的圆上平滑连续游荡（去掉死区！）
+                f.wander_angle += RandF(-1.45f, 1.45f) * dt_sec;
+                f.wander_angle *= std::max(0.0f, 1.0f - dt_sec * 0.45f);
+                f.wander_angle = std::clamp(f.wander_angle, -1.35f, 1.35f);
+                const float cx = hx + std::cosf(f.heading) * (1.5f * body_len);
+                const float cy = hy + std::sinf(f.heading) * (1.5f * body_len);
+                const float wx = cx + std::cosf(f.heading + f.wander_angle) * (0.6f * body_len);
+                const float wy = cy + std::sinf(f.heading + f.wander_angle) * (0.6f * body_len);
+                desired_ang = std::atan2f(wy - hy, wx - hx);
             }
         }
+
+        float desired_turn = WrapAngle(desired_ang - f.heading) * 1.65f;
 
         // 4.5 同深度轻柔避让
         float sep_x = 0.0f;
@@ -550,10 +646,10 @@ void KoiPondScene::Update(float dt_sec) {
         }
         if (sep_x * sep_x + sep_y * sep_y > 0.08f) {
             const float sep_ang = std::atan2f(sep_y, sep_x);
-            desired_turn += std::clamp(WrapAngle(sep_ang - f.heading) * 0.65f, -0.45f, 0.45f);
+            desired_turn += std::clamp(WrapAngle(sep_ang - f.heading) * 0.85f, -0.65f, 0.65f);
         }
 
-        // 4.6 仅在屏幕内探测 3 处边角实体假山（左上太湖石/右上小苔石/右下石尖），平滑绕开后即刻拉直
+        // 4.6 仅在屏幕内探测 3 处边角实体假山，平滑绕开（Commit 5 将升级为完整 SDF 岸线避让）
         if (hx >= 0.0f && hx < static_cast<float>(width_) &&
             hy >= 0.0f && hy < static_cast<float>(height_)) {
             const float probe = 24.0f;
@@ -572,28 +668,115 @@ void KoiPondScene::Update(float dt_sec) {
                         hx + std::cosf(r_ang) * (probe + 6.0f),
                         hy + std::sinf(r_ang) * (probe + 6.0f));
                     const float urg = std::clamp((96.0f - static_cast<float>(open_fwd)) / 80.0f, 0.25f, 1.0f);
-                    desired_turn = (open_l >= open_r ? -1.15f : 1.15f) * urg;
-                    // 同步顺势偏转远目标，绕过石角后立即恢复直游！
-                    const float steer_ang = WrapAngle(f.heading + (open_l >= open_r ? -0.55f : 0.55f));
-                    f.target_x = hx + std::cosf(steer_ang) * 260.0f;
-                    f.target_y = hy + std::sinf(steer_ang) * 260.0f;
+                    desired_turn = (open_l >= open_r ? -1.25f : 1.25f) * urg;
+                    f.wander_angle = (open_l >= open_r) ? -0.65f : 0.65f;
                 }
             }
         }
 
-        f.turn_rate += (std::clamp(desired_turn, -1.25f, 1.25f) - f.turn_rate) * std::min(1.0f, dt_sec * 4.2f);
-        f.speed += (f.target_speed - f.speed) * std::min(1.0f, dt_sec * 2.5f);
+        // 4.7 最小转弯半径约束（正常 R_min ≈ 0.5 L，低速掉头/悬停允许小半径转向）
+        const float r_min = 0.50f * body_len;
+        const float max_turn_rate = (f.state == KoiState::kHover || f.state == KoiState::kTurn)
+                                        ? 1.55f
+                                        : std::clamp(f.speed / std::max(16.0f, r_min), 0.52f, 1.65f);
+        desired_turn = std::clamp(desired_turn, -max_turn_rate, max_turn_rate);
+        f.turn_rate += (desired_turn - f.turn_rate) * std::min(1.0f, dt_sec * 4.2f);
+
+        // 4.8 状态驱动的摆尾频率/幅度、推力-阻力速度耦合、胸鳍目标张角
+        float tgt_fin_l = 0.52f;
+        float tgt_fin_r = 0.52f;
+        switch (f.state) {
+            case KoiState::kCruise:
+                f.target_beat_amp = 0.96f;
+                f.target_beat_hz = 1.15f;
+                tgt_fin_l = 0.50f + gfx::FastSin(f.fin_phase) * 0.06f;
+                tgt_fin_r = 0.50f + gfx::FastSin(f.fin_phase) * 0.06f;
+                break;
+            case KoiState::kGlide:
+                f.target_beat_amp = 0.08f;
+                f.target_beat_hz = 1.05f;
+                tgt_fin_l = 0.88f;
+                tgt_fin_r = 0.88f;
+                break;
+            case KoiState::kBurst:
+                f.target_beat_amp = 1.48f;
+                f.target_beat_hz = 2.05f;
+                tgt_fin_l = 0.22f;
+                tgt_fin_r = 0.22f;
+                break;
+            case KoiState::kHover: {
+                f.target_beat_amp = 0.24f;
+                f.target_beat_hz = 0.48f;
+                // 悬停时左右胸鳍交替划水（相位差 π，40°~60°）
+                const float paddle = gfx::FastSin(f.fin_phase) * 0.18f;
+                tgt_fin_l = 0.86f + paddle;
+                tgt_fin_r = 0.86f - paddle;
+                break;
+            }
+            case KoiState::kTurn:
+                f.target_beat_amp = 0.85f;
+                f.target_beat_hz = 1.05f;
+                if (f.turn_rate >= 0.0f) {
+                    // 右转：右鳍内侧张开刹车，左鳍外侧收起
+                    tgt_fin_r = 1.14f;
+                    tgt_fin_l = 0.26f;
+                } else {
+                    tgt_fin_l = 1.14f;
+                    tgt_fin_r = 0.26f;
+                }
+                break;
+            case KoiState::kFeed:
+                if (braking_for_food) {
+                    f.target_beat_amp = 0.42f;
+                    f.target_beat_hz = 0.85f;
+                    tgt_fin_l = 1.24f;
+                    tgt_fin_r = 1.24f;
+                } else {
+                    f.target_beat_amp = 1.22f;
+                    f.target_beat_hz = 1.65f;
+                    tgt_fin_l = 0.34f;
+                    tgt_fin_r = 0.34f;
+                }
+                break;
+        }
+
+        if (depth_changing) {
+            f.target_beat_amp *= 1.12f;
+        }
+        // 转弯叠加内侧胸鳍微微张开辅助转向
+        if (f.state == KoiState::kCruise || f.state == KoiState::kGlide) {
+            if (f.turn_rate > 0.25f) {
+                tgt_fin_r = std::max(tgt_fin_r, 0.96f);
+                tgt_fin_l = std::min(tgt_fin_l, 0.36f);
+            } else if (f.turn_rate < -0.25f) {
+                tgt_fin_l = std::max(tgt_fin_l, 0.96f);
+                tgt_fin_r = std::min(tgt_fin_r, 0.36f);
+            }
+        }
+
+        const float fin_alpha = std::min(1.0f, dt_sec * 5.2f);
+        f.fin_left_ang += (tgt_fin_l - f.fin_left_ang) * fin_alpha;
+        f.fin_right_ang += (tgt_fin_r - f.fin_right_ang) * fin_alpha;
+
+        // 推力-阻力速度模型：摆尾强推力大，滑行时推力消失自然减速
+        const float size_factor = 1.12f - f.scale * 0.25f;
+        const float c_thrust = 24.6f * size_factor;
+        constexpr float c_drag = 1.45f;
+        const float thrust = c_thrust * f.beat_amp * f.beat_hz;
+        f.speed = std::max(1.4f, f.speed + (thrust - c_drag * f.speed) * dt_sec);
 
         StepKoiSpine(f, dt_sec);
 
-        // 4.7 浅层锦鲤偶尔轻拖一圈极柔和尾波
+        // 4.9 浅层锦鲤偶尔轻拖一圈极柔和尾波
         f.wake_timer -= dt_sec;
         if (f.wake_timer <= 0.0f) {
             f.wake_timer = RandF(2.4f, 4.4f);
-            if (f.depth < 0.22f && f.speed > 21.0f &&
-                f.render_x[6] > 18.0f && f.render_x[6] < width_ - 18.0f &&
-                f.render_y[6] > 18.0f && f.render_y[6] < height_ - 18.0f) {
-                EmitRipple(f.render_x[6], f.render_y[6], 20.0f, 15.0f, 92, false);
+            const float tx = f.render_x[kSpineNodes - 2];
+            const float ty = f.render_y[kSpineNodes - 2];
+            if (f.depth < 0.24f && f.speed > 20.0f &&
+                tx > 18.0f && tx < width_ - 18.0f &&
+                ty > 18.0f && ty < height_ - 18.0f) {
+                EmitRipple(tx, ty, 20.0f, 15.0f, 92, false);
             }
         }
     }

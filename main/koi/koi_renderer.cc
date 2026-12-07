@@ -499,27 +499,30 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
     const auto* pond_bg_asset = store.Get(KoiAssetId::kPondBg);
     const uint16_t* pond_bg_px = pond_bg_asset ? pond_bg_asset->rgb565 : nullptr;
 
-    // 2. 独立双胸鳍（根部位于约 0.22 L 处的局部切线位置，贴图内原静态胸鳍已剥离）
+    // 2. 独立双胸鳍（按状态独立控制左右张角，根部位于约 0.22 L 处局部切线位置）
     if (const auto* fin = store.Get(KoiAssetId::kPectoralFin)) {
         const float sx = rx[3] * 0.70f + rx[4] * 0.30f;
         const float sy = ry[3] * 0.70f + ry[4] * 0.30f;
         const float fin_nx = nx[3] * 0.70f + nx[4] * 0.30f;
         const float fin_ny = ny[3] * 0.70f + ny[4] * 0.30f;
         const float body_ang = std::atan2f(ry[2] - ry[4], rx[2] - rx[4]);
-        const float row_wave = gfx::FastSin(fish.fin_phase) * 0.18f;
-        const float turn_bias = std::clamp(fish.turn_rate * 0.15f, -0.16f, 0.16f);
-        const float shoulder_off = 5.2f * eff_scale;
+        // 贴图自身胸鳍前缘已约呈 0.30 rad 外展角：
+        // 右侧鳍（+fin_n, mirror_y=false）外展需减小角度；左侧鳍（-fin_n, mirror_y=true）外展需增大角度
+        constexpr float kFinBaseSpread = 0.30f;
+        const float right_delta = fish.fin_right_ang - kFinBaseSpread;
+        const float left_delta = fish.fin_left_ang - kFinBaseSpread;
+        const float shoulder_off = 5.0f * eff_scale;
         const float fin_scale = eff_scale * 0.88f;
         const uint8_t fin_alpha = static_cast<uint8_t>(192 - static_cast<int>(fish.depth * 68.0f));
         const uint16_t fin_tint = kSpeciesFinTint[species];
 
         BlitPectoralFin(canvas, *fin,
                         sx + fin_nx * shoulder_off, sy + fin_ny * shoulder_off,
-                        body_ang + row_wave - turn_bias, fin_scale, false,
+                        body_ang - right_delta, fin_scale, false,
                         fin_tint, haze_exp, haze_w, fin_alpha, clip_y0, clip_y1);
         BlitPectoralFin(canvas, *fin,
                         sx - fin_nx * shoulder_off, sy - fin_ny * shoulder_off,
-                        body_ang - row_wave - turn_bias, fin_scale, true,
+                        body_ang + left_delta, fin_scale, true,
                         fin_tint, haze_exp, haze_w, fin_alpha, clip_y0, clip_y1);
     }
 

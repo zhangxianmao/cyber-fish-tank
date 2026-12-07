@@ -95,7 +95,7 @@ public:
     void BlitRgba565(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                      int dx, int dy, bool flip_x = false, uint8_t global_alpha = 255);
 
-    // 鱼体保留浮点投影，尾部以水平收放为主。
+    // 鱼体保留浮点投影；rigid_pitch 启用局部摆尾后的刚体俯仰。
     void BlitFish(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
                   float center_x, float center_y, float turn_side,
                   float wave_phase, float wave_amp, float scale_x, float scale_y,
@@ -103,7 +103,14 @@ public:
                   const uint32_t* alpha_blocks = nullptr, const uint32_t* expanded_colors = nullptr,
                   float tail_swish_amp = 0.14f, float fin_phase = 0.0f, float fin_amp = 0.0f,
                   uint8_t light = 128, uint8_t red_gain = 128,
-                  int clip_y0 = 0, int clip_y1 = -1);
+                  int clip_y0 = 0, int clip_y1 = -1, bool rigid_pitch = false);
+
+    // Small independently articulated fin: no per-column scratch buffer.
+    void BlitFishFin(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                     float cx, float cy, float rot_cos, float rot_sin,
+                     float scale_x, float scale_y, bool mirror,
+                     uint16_t haze_color, uint8_t haze_amount, uint8_t light, uint8_t red_gain,
+                     int clip_y0, int clip_y1);
 
     // 写实鱼类真 3D 透视 + 脊椎 S 型摆尾渲染（full_body_wave=true 时用于鲸鲨全身优雅波浪游动）
     void BlitSwimWave(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,

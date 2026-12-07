@@ -170,6 +170,116 @@ struct FishLightParams {
 constexpr int kFishYPrecision = 12;
 constexpr int kFishYUnit = 1 << kFishYPrecision;
 
+template <bool kLit>
+inline __attribute__((always_inline)) void WriteFishSample(
+    uint16_t& dst, FishSample sample, const FishLightParams& lp) {
+    if (sample.alpha < 4) return;
+    uint32_t color;
+    if constexpr (kLit) {
+        uint32_t cr = (((sample.color >> 11) & 0x1FU) * lp.r_mul + lp.tint_r) >> 5;
+        uint32_t cg = (((sample.color >> 21) & 0x3FU) * lp.gb_mul + lp.tint_g) >> 5;
+        uint32_t cb = ((sample.color & 0x1FU) * lp.gb_mul + lp.tint_b) >> 5;
+        if (cr > 0x1FU) cr = 0x1FU;
+        if (cg > 0x3FU) cg = 0x3FU;
+        if (cb > 0x1FU) cb = 0x1FU;
+        color = (cg << 21) | (cr << 11) | cb;
+    } else {
+        color = ((sample.color * lp.fish_weight + lp.tint) >> 5) & detail::kRgb565BlendMask;
+    }
+    const uint32_t mixed = sample.alpha >= 252
+                               ? color
+                               : detail::BlendExpandedRgb565(detail::ExpandRgb565(dst), color,
+                                                             (sample.alpha + 4) >> 3);
+    dst = detail::CollapseRgb565(mixed);
+}
+
+// 鱼身先在局部坐标摆尾和摆鳍，再按屏幕俯仰角刚体旋转。
+struct FishPitchColumn {
+    int swish;
+    int bend;
+    int fin;
+};
+
+constexpr int kMaxFishColumns = 320;
+constexpr int kMaxPitchColumns = kMaxFishColumns + 4;
+
+inline int FishFixed(float value) {
+    const float scaled = value * kFishYUnit;
+    return static_cast<int>(scaled + (scaled < 0.0f ? -0.5f : 0.5f));
+}
+
+template <bool kCached, typename Color>
+inline FishSample SamplePitchedFish(const Color* rgb, const uint8_t* alpha,
+                                    const uint32_t* alpha_blocks, int sw, int sh,
+                                    int x_fp, int y_fp) {
+    const int sx = x_fp >> kFishYPrecision;
+    const int sy = y_fp >> kFishYPrecision;
+    if (sx < -1 || sx >= sw || sy < -1 || sy >= sh) return {};
+    const uint16_t fx = (x_fp >> (kFishYPrecision - 8)) & 255;
+    const uint8_t fy = (y_fp >> (kFishYPrecision - 8)) & 255;
+    const FishColumn col{0, static_cast<uint16_t>(sx + 1),
+                         static_cast<uint16_t>(std::max(sx, 0)),
+                         static_cast<uint16_t>(std::min(sx + 1, sw - 1)), fx};
+    const uint32_t packed = kCached ? alpha_blocks[(sy + 1) * (sw + 1) + col.block_x]
+                                    : ReadFishAlpha(alpha, sw, sh, col, sy);
+    return SampleFish<false>(rgb, packed, sw, col, sy, fy);
+}
+
+struct FishPitchRaster {
+    float cx, cy, cos_pitch, sin_pitch;
+    float hx, hy, inv_scale_x, inv_scale_y;
+    int table_half, source_cx, source_cy;
+    int y0, y1;
+};
+
+template <bool kCached, typename Color>
+void IRAM_ATTR __attribute__((noinline)) DrawFishPitchRows(uint16_t* pixels, int canvas_width, const Color* rgb,
+                                 const uint8_t* alpha, const uint32_t* alpha_blocks,
+                                 int sw, int sh, const FishPitchColumn* offsets,
+                                 const FishPitchRaster& r, const FishLightParams& lp) {
+    const float inv_cos = 1.0f / r.cos_pitch;
+    const float inv_sin = 1.0f / std::fabs(r.sin_pitch);
+    const float y_x_ratio = r.sin_pitch < 0.0f ? -1.0f : 1.0f;
+    const int x_step = FishFixed(r.cos_pitch);
+    const int sx_step = FishFixed(r.cos_pitch * r.inv_scale_x);
+    const int sy_step = FishFixed(-r.sin_pitch * r.inv_scale_y);
+    const int min_table = -r.table_half;
+    const int max_table = r.table_half;
+    // 用旋转后的矩形与扫描线求交，避免透明包围盒角落进热循环。
+    for (int y = r.y0; y < r.y1; ++y) {
+        const float dy = static_cast<float>(y) - r.cy;
+        const float a_center = -r.sin_pitch * dy * inv_cos;
+        const float b_center = r.cos_pitch * dy * inv_sin * y_x_ratio;
+        const float a_half = r.hx * inv_cos;
+        const float b_half = r.hy * inv_sin;
+        const int x0 = std::max(0, static_cast<int>(std::ceil(r.cx + std::max(a_center - a_half, b_center - b_half))));
+        const int x1 = std::min(canvas_width, static_cast<int>(std::ceil(r.cx + std::min(a_center + a_half, b_center + b_half))));
+        if (x0 >= x1) continue;
+        const float dx = static_cast<float>(x0) - r.cx;
+        const float u = r.cos_pitch * dx + r.sin_pitch * dy;
+        const float v = -r.sin_pitch * dx + r.cos_pitch * dy;
+        int local_x = FishFixed(u);
+        int sx = FishFixed(u * r.inv_scale_x);
+        int sy = FishFixed(v * r.inv_scale_y);
+        uint16_t* dst = pixels + y * canvas_width + x0;
+        for (int x = x0; x < x1; ++x, ++dst, local_x += x_step, sx += sx_step, sy += sy_step) {
+            const int i = std::clamp((local_x + kFishYUnit / 2) >> kFishYPrecision, min_table, max_table);
+            const auto& d = offsets[i + r.table_half];
+            const int warped_y = r.source_cy + sy - d.bend - (sy >= 0 ? d.fin : 0);
+            FishSample sample = SamplePitchedFish<kCached>(
+                rgb, alpha, alpha_blocks, sw, sh, r.source_cx + sx - d.swish, warped_y);
+            if (lp.reverse_mix) {
+                const auto& opposite = offsets[-i + r.table_half];
+                const int opp_y = r.source_cy + sy - opposite.bend - (sy >= 0 ? opposite.fin : 0);
+                const auto other = SamplePitchedFish<kCached>(
+                    rgb, alpha, alpha_blocks, sw, sh, r.source_cx - sx - opposite.swish, opp_y);
+                sample = FilterFishSamples(sample, other, lp.reverse_mix);
+            }
+            WriteFishSample<true>(*dst, sample, lp);
+        }
+    }
+}
+
 // 将最热的鱼体像素内循环放入 IRAM，消除双核并发光栅时的 Flash 32KB I-Cache 抖动。
 template <bool kCached, bool kTurning, bool kLit, typename Color>
 void IRAM_ATTR DrawFishRows(uint16_t* pixels, int canvas_width, const Color* colors,
@@ -196,24 +306,7 @@ void IRAM_ATTR DrawFishRows(uint16_t* pixels, int canvas_width, const Color* col
                 sample = FilterFishSamples(sample, SampleFish<true>(colors, opposite, sw, mirrored, sy, fy),
                                            lp.reverse_mix);
             }
-            if (sample.alpha < 4) continue;
-            uint32_t color;
-            if constexpr (kLit) {
-                uint32_t cr = (((sample.color >> 11) & 0x1FU) * lp.r_mul + lp.tint_r) >> 5;
-                uint32_t cg = (((sample.color >> 21) & 0x3FU) * lp.gb_mul + lp.tint_g) >> 5;
-                uint32_t cb = ((sample.color & 0x1FU) * lp.gb_mul + lp.tint_b) >> 5;
-                if (cr > 0x1FU) cr = 0x1FU;
-                if (cg > 0x3FU) cg = 0x3FU;
-                if (cb > 0x1FU) cb = 0x1FU;
-                color = (cg << 21) | (cr << 11) | cb;
-            } else {
-                color = ((sample.color * lp.fish_weight + lp.tint) >> 5) & detail::kRgb565BlendMask;
-            }
-            const uint32_t mixed = sample.alpha >= 252
-                                       ? color
-                                       : detail::BlendExpandedRgb565(detail::ExpandRgb565(dst[x]), color,
-                                                                     (sample.alpha + 4) >> 3);
-            dst[x] = detail::CollapseRgb565(mixed);
+            WriteFishSample<kLit>(dst[x], sample, lp);
         }
     }
 }
@@ -531,7 +624,7 @@ void IRAM_ATTR Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int s
                                 const uint32_t* alpha_blocks, const uint32_t* expanded_colors,
                                 float tail_swish_amp, float fin_phase, float fin_amp,
                                 uint8_t light, uint8_t red_gain,
-                                int clip_y0, int clip_y1)
+                                int clip_y0, int clip_y1, bool rigid_pitch)
 {
     if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x <= 0.1f || scale_y <= 0.1f) return;
 
@@ -539,19 +632,84 @@ void IRAM_ATTR Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int s
     const int max_y = (clip_y1 < 0) ? height_ : std::min(height_, clip_y1);
     if (min_y >= max_y) return;
 
-    constexpr int kMaxColumns = 320;
+    constexpr int kMaxColumns = kMaxFishColumns;
     scale_x = std::min(scale_x, (kMaxColumns - 1) / static_cast<float>(sw + 1));
     // 掉头最窄时让两个侧面逐渐交接，避免单帧镜像跳变。
     const float side_weight = std::min(1.0f, std::fabs(turn_side) / 0.40f);
-    const auto reverse_mix = static_cast<uint8_t>((1.0f - side_weight) * 128.0f + 0.5f);
+    const float mix_side_weight = rigid_pitch ? std::min(1.0f, std::fabs(turn_side) / 0.22f)
+                                              : side_weight;
+    const auto reverse_mix = static_cast<uint8_t>((1.0f - mix_side_weight) * 128.0f + 0.5f);
     constexpr float kHalfPi = 1.5707963f;
     const float swish = (0.5f - 0.5f * SampleSineTable(wave_phase * 2.0f + kHalfPi)) *
                         tail_swish_amp * side_weight * (sw - 1);
     const float head_recoil = -0.25f * SampleSineTable(wave_phase) * side_weight;
-    center_x += turn_side < 0.0f ? -head_recoil : head_recoil;
+    const float recoil = turn_side < 0.0f ? -head_recoil : head_recoil;
     wave_amp *= 0.30f * side_weight;
     const float source_cx = (sw - 1) * 0.5f;
     const float source_cy = (sh - 1) * 0.5f;
+    union {
+        FishColumn columns[kMaxColumns];
+        FishPitchColumn pitch_columns[kMaxPitchColumns];
+    } scratch;
+    // 在插值、雾化和写屏混合之间保持每个 RGB565 通道展开，最后才压回 16 位。
+    const uint32_t haze_weight = (haze_amount + 4) >> 3;
+    const uint32_t fish_weight = 32 - haze_weight;
+    const bool lit = (light != 128) || (red_gain != 128);
+    const FishLightParams lp = {
+        detail::ExpandRgb565(haze_color) * haze_weight,
+        fish_weight,
+        (fish_weight * light + 64U) >> 7,
+        (fish_weight * light * red_gain + 8192U) >> 14,
+        ((haze_color >> 11) & 0x1FU) * haze_weight,
+        ((haze_color >> 5) & 0x3FU) * haze_weight,
+        (haze_color & 0x1FU) * haze_weight,
+        reverse_mix,
+    };
+
+    // 小于约 1° 时用原预计算列的快速路径，避免持续增加满缸渲染成本。
+    if (rigid_pitch && std::fabs(screen_pitch) >= 0.018f) {
+        const float cos_pitch = 1.0f / std::sqrt(1.0f + screen_pitch * screen_pitch);
+        const float sin_pitch = screen_pitch * cos_pitch;
+        center_x += cos_pitch * recoil;
+        center_y += sin_pitch * recoil;
+        const float hx = (source_cx + 1.0f) * scale_x;
+        const float hy = (source_cy + 1.0f) * scale_y + std::fabs(wave_amp) + std::fabs(fin_amp);
+        const float extent_y = std::fabs(sin_pitch) * hx + cos_pitch * hy;
+        const int y0 = std::max(min_y, static_cast<int>(std::ceil(center_y - extent_y)));
+        const int y1 = std::min(max_y, static_cast<int>(std::ceil(center_y + extent_y)));
+        if (y0 >= y1) return;
+        const int half_table = std::min((kMaxPitchColumns - 1) / 2,
+                                        static_cast<int>(std::ceil(hx)));
+        const float inv_x = (turn_side < 0.0f ? -1.0f : 1.0f) / scale_x;
+        const float inv_y = 1.0f / scale_y;
+        const float inv_tail_length = 1.0f / static_cast<float>(std::max(1, sw - 1));
+        const float fin_motion = fin_amp > 0.0f ? fin_amp * SampleSineTable(fin_phase) : 0.0f;
+        for (int i = -half_table; i <= half_table; ++i) {
+            const float source_x = source_cx + i * inv_x;
+            const float tail_weight = std::max(0.0f, 1.0f - 2.0f * source_x * inv_tail_length);
+            const float x_warp = swish * tail_weight * tail_weight;
+            const float toward_tail = 1.0f - std::clamp((source_x - x_warp) * inv_tail_length, 0.0f, 1.0f);
+            const float flex = std::max(0.0f, (toward_tail - 0.30f) / 0.70f);
+            const float bend = SampleSineTable(wave_phase - toward_tail * 4.2f) * wave_amp * flex * flex;
+            const float fin_weight = std::max(0.0f, 1.0f - 10.0f * std::fabs(toward_tail - 0.35f));
+            scratch.pitch_columns[i + half_table] = {
+                FishFixed(x_warp), FishFixed(bend * inv_y), FishFixed(fin_motion * fin_weight * inv_y)};
+        }
+        const FishPitchRaster raster{center_x, center_y, cos_pitch, sin_pitch, hx, hy, inv_x, inv_y,
+                                     half_table, FishFixed(source_cx), FishFixed(source_cy), y0, y1};
+        // 俯仰路径合用一套逐通道光照，避免为未受光的贴图扩大 IRAM 代码体积。
+        if (alpha_blocks && expanded_colors) {
+            DrawFishPitchRows<true>(pixels_, width_, expanded_colors, alpha, alpha_blocks,
+                                   sw, sh, scratch.pitch_columns, raster, lp);
+        } else {
+            DrawFishPitchRows<false>(pixels_, width_, rgb, alpha, alpha_blocks,
+                                    sw, sh, scratch.pitch_columns, raster, lp);
+        }
+        return;
+    }
+
+    center_x += recoil;
+    if (rigid_pitch) screen_pitch = 0.0f;
     const float half_width = (source_cx + 1.0f) * scale_x;
     const float half_height = (source_cy + 1.0f) * scale_y + wave_amp + fin_amp +
                               std::fabs(screen_pitch) * half_width;
@@ -561,7 +719,7 @@ void IRAM_ATTR Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int s
     const int y1 = std::min(max_y, static_cast<int>(std::ceil(center_y + half_height)));
     if (x0 >= x1 || y0 >= y1) return;
 
-    FishColumn columns[kMaxColumns];
+    auto* columns = scratch.columns;
     const float inv_scale_x = (turn_side < 0.0f ? -1.0f : 1.0f) / scale_x;
     const float inv_scale_y = kFishYUnit / scale_y;
     const int y_step = static_cast<int>(inv_scale_y + 0.5f);
@@ -586,20 +744,6 @@ void IRAM_ATTR Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int s
                           static_cast<uint16_t>(fx)};
     };
 
-    // 在插值、雾化和写屏混合之间保持每个 RGB565 通道展开，最后才压回 16 位。
-    const uint32_t haze_weight = (haze_amount + 4) >> 3;
-    const uint32_t fish_weight = 32 - haze_weight;
-    const bool lit = (light != 128) || (red_gain != 128);
-    const FishLightParams lp = {
-        detail::ExpandRgb565(haze_color) * haze_weight,
-        fish_weight,
-        (fish_weight * light + 64U) >> 7,
-        (fish_weight * light * red_gain + 8192U) >> 14,
-        ((haze_color >> 11) & 0x1FU) * haze_weight,
-        ((haze_color >> 5) & 0x3FU) * haze_weight,
-        (haze_color & 0x1FU) * haze_weight,
-        reverse_mix,
-    };
     // 掉头时每段并排存储两个面的列参数，维持原来的栈缓冲尺寸。
     const int chunk_width = reverse_mix ? kMaxColumns / 2 : kMaxColumns;
     const int fin_row = std::clamp(static_cast<int>(std::ceil(center_y)), y0, y1);
@@ -652,6 +796,47 @@ void IRAM_ATTR Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int s
         else
         {
             render_rows(y0, y1, 0.0f);
+        }
+    }
+}
+
+void Canvas::BlitFishFin(const uint16_t* rgb, const uint8_t* alpha, int sw, int sh,
+                         float cx, float cy, float c, float s,
+                         float scale_x, float scale_y, bool mirror,
+                         uint16_t haze_color, uint8_t haze_amount, uint8_t light, uint8_t red_gain,
+                         int clip_y0, int clip_y1)
+{
+    if (!rgb || !alpha || sw <= 0 || sh <= 0 || scale_x < 0.10f || scale_y < 0.10f) return;
+    const float hx = (sw+1)*0.5f*scale_x, hy = (sh+1)*0.5f*scale_y;
+    const float ex = std::fabs(c)*hx + std::fabs(s)*hy;
+    const float ey = std::fabs(s)*hx + std::fabs(c)*hy;
+    const int x0 = std::max(0, static_cast<int>(std::ceil(cx-ex)));
+    const int x1 = std::min(width_, static_cast<int>(std::ceil(cx+ex)));
+    const int y0 = std::max(std::max(0,clip_y0), static_cast<int>(std::ceil(cy-ey)));
+    const int y1 = std::min(clip_y1<0 ? height_ : std::min(height_,clip_y1),
+                            static_cast<int>(std::ceil(cy+ey)));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const uint32_t haze_weight = (haze_amount+4u)>>3;
+    const uint32_t fish_weight = 32u-haze_weight;
+    const FishLightParams lp = {
+        0, fish_weight,
+        (fish_weight*light+64u)>>7, (fish_weight*light*red_gain+8192u)>>14,
+        ((haze_color>>11)&31u)*haze_weight, ((haze_color>>5)&63u)*haze_weight,
+        (haze_color&31u)*haze_weight, 0,
+    };
+    const float inv_x = (mirror ? -1.0f : 1.0f)/scale_x;
+    const float inv_y = 1.0f/scale_y;
+    const float uh = (sw-1)*0.5f, vh = (sh-1)*0.5f;
+    const float dx = static_cast<float>(x0)-cx;
+    const int sx_step = FishFixed(c*inv_x), sy_step = FishFixed(-s*inv_y);
+    for (int y=y0; y<y1; ++y) {
+        const float dy = static_cast<float>(y)-cy;
+        int sx = FishFixed(uh+(c*dx+s*dy)*inv_x);
+        int sy = FishFixed(vh+(-s*dx+c*dy)*inv_y);
+        auto* dst = pixels_+y*width_+x0;
+        for (int x=x0; x<x1; ++x,++dst,sx+=sx_step,sy+=sy_step) {
+            WriteFishSample<true>(*dst,SamplePitchedFish<false>(rgb,alpha,nullptr,sw,sh,sx,sy),lp);
         }
     }
 }

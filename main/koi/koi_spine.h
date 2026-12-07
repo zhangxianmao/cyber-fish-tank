@@ -4,6 +4,8 @@
 
 namespace koi {
 
+class KoiAssetStore;
+
 constexpr int kSpineNodes = 10;
 
 enum class KoiState : uint8_t {
@@ -68,7 +70,7 @@ struct KoiFish {
 // 初始化一条位于 (x, y) 朝向 heading 的直线舒展脊柱锦鲤
 void InitKoiSpine(KoiFish& fish, float x, float y, float heading, float scale, float depth);
 
-// 推进跟随路径（follow-the-leader）约束脊柱 + 亚鲹科关节角度行波
-void StepKoiSpine(KoiFish& fish, float dt_sec);
+// 推进跟随路径（follow-the-leader）约束脊柱 + 亚鲹科关节角度行波 + 全身 SDF 防穿模约束
+void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store = nullptr);
 
 }  // namespace koi

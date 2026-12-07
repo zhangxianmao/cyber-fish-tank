@@ -376,8 +376,15 @@ def extract_botanical_grid(rgba: np.ndarray) -> List[Tuple[str, np.ndarray, int]
         x0, x1 = col * cell_w, (col + 1) * cell_w
         cell = rgba[y0:y1, x0:x1, :].copy()
 
-        # 先剥离 2px 洋红 JPEG 外沿并外扩实体真色，彻底杜绝白/紫边
+        # 先剥离 2px 洋红 JPEG 外沿并只保留最大连通主叶/花朵，消除底边 1px 孤立杂点
+        from scipy.ndimage import label as nd_label
         cell[:, :, 3] = erode_alpha_mask(cell[:, :, 3], pixels=2)
+        lbl, num = nd_label(cell[:, :, 3] > 20)
+        if num > 1:
+            sizes = np.bincount(lbl.ravel())
+            sizes[0] = 0
+            keep_lbl = int(np.argmax(sizes))
+            cell[:, :, 3] = np.where(lbl == keep_lbl, cell[:, :, 3], 0)
         cell = bleed_edge_colors(cell, solid_thresh=230, iters=6)
 
         mask = cell[:, :, 3] > 20
@@ -525,13 +532,13 @@ def save_preview_composite(
     Image.fromarray(np.clip(vis, 0, 255).astype(np.uint8)).save(PREVIEW_DIR / "fg_mask_check.png")
 
     comp = Image.fromarray(bg_rgb, mode="RGB").convert("RGBA")
-    # 绘入多条锦鲤（含左下从石板桥下穿过、右上在荷叶下穿过）
+    # 绘入多条锦鲤（展示在方形开阔池及右上/左下荷花荷叶下游动效果）
     for k_idx, cx, cy, sc, deg in [
         (0, 152, 108, 0.58, -14),
         (4, 212, 148, 0.55, 168),
-        (2, 68, 198, 0.53, 28),   # 正从左下石板桥下方穿出
-        (3, 228, 66, 0.54, -155), # 正游入右上荷叶湾
-        (6, 178, 184, 0.50, 12),
+        (2, 74, 174, 0.53, 24),   # 左下荷叶湾附近
+        (3, 236, 60, 0.54, -155), # 右上荷花湾荷叶下穿过
+        (6, 178, 198, 0.50, 12),
         (7, 134, 152, 0.52, -8),
     ]:
         k_im = Image.fromarray(kois[k_idx][1], mode="RGBA")
@@ -540,14 +547,17 @@ def save_preview_composite(
         k_im = k_im.resize((kw, kh), Image.Resampling.LANCZOS).rotate(deg, expand=True, resample=Image.Resampling.BICUBIC)
         comp.alpha_composite(k_im, (cx - k_im.width // 2, cy - k_im.height // 2))
 
-    # 绘入右上荷叶湾的动态荷叶与睡莲（位于鱼上层、前景下层）
+    # 绘入右上角与左下角假山旁的动态荷花与荷叶（位于鱼上层、假山前景下层）
     bot_map = {name: Image.fromarray(rgba, mode="RGBA") for name, rgba, _ in botanicals}
     for b_name, bx, by in [
-        ("lotus_large", 232, 54),
-        ("lotus_medium", 264, 68),
-        ("water_lily", 252, 46),
-        ("lotus_small", 210, 44),
-        ("lotus_medium", 82, 56),
+        ("lotus_large", 232, 46),
+        ("lotus_medium", 264, 66),
+        ("water_lily", 252, 34),
+        ("lotus_small", 206, 30),
+        ("water_lily", 282, 92),
+        ("lotus_medium", 78, 198),
+        ("water_lily", 62, 178),
+        ("lotus_small", 104, 214),
     ]:
         b_im = bot_map[b_name]
         comp.alpha_composite(b_im, (bx - b_im.width // 2, by - b_im.height // 2))

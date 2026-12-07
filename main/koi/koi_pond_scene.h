@@ -35,7 +35,7 @@ private:
     static constexpr int kMaxPellets = 18;
     static constexpr int kMaxRipples = 20;
     static constexpr int kMaxLeaves = 3;
-    static constexpr int kMaxLotus = 6;
+    static constexpr int kMaxLotus = 8;
     static constexpr int kMaxSparkles = 20;
 
     struct Pellet {

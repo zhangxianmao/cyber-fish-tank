@@ -132,7 +132,7 @@ bool KoiPondScene::Init(int width, int height, gfx::BandWorker* worker) {
     // 保留 1 片从右下红枫自然飘落的小红枫叶点缀水面
     SpawnDriftingLeaf(false);
 
-    ESP_LOGI(kTag, "Chinese Koi Pond (Enclosed Garden Pond) ready | Koi=%d/%d | Lotus=%d | DualRender=%s",
+    ESP_LOGI(kTag, "Chinese Koi Pond (Square 4-Corner Garden Pond) ready | Koi=%d/%d | Lotus=%d | DualRender=%s",
              ActiveKoiCount(), kMaxKoi, kMaxLotus, (worker_ && worker_->IsRunning()) ? "CPU0+CPU1" : "CPU0-only");
     return true;
 }
@@ -153,16 +153,16 @@ int KoiPondScene::ActiveKoiCount() const {
 void KoiPondScene::PickOpenWaterPoint(float& out_x, float& out_y, float min_shore_dist) const {
     const auto& store = KoiAssetStore::GetInstance();
     for (int tries = 0; tries < 40; ++tries) {
-        const float x = RandF(26.0f, static_cast<float>(width_ - 26));
-        const float y = RandF(22.0f, static_cast<float>(height_ - 22));
+        const float x = RandF(20.0f, static_cast<float>(width_ - 20));
+        const float y = RandF(18.0f, static_cast<float>(height_ - 18));
         if (store.SampleShoreDistance(x, y) >= min_shore_dist) {
             out_x = x;
             out_y = y;
             return;
         }
     }
-    out_x = 174.0f + RandF(-24.0f, 24.0f);
-    out_y = 124.0f + RandF(-20.0f, 20.0f);
+    out_x = 160.0f + RandF(-28.0f, 28.0f);
+    out_y = 120.0f + RandF(-22.0f, 22.0f);
 }
 
 void KoiPondScene::InitLotusCove() {
@@ -174,14 +174,16 @@ void KoiPondScene::InitLotusCove() {
         float freq;
         float rot;
     };
-    // 右上荷叶水湾主丛 + 左上湾小叶点缀，刻意避开中央主投喂区
+    // 右上角与左下角假山旁的荷花与荷叶（远离池心主要投喂区域，鱼可从花叶下游过）
     static constexpr LotusPreset kPresets[kMaxLotus] = {
-        {KoiAssetId::kLotusLarge,  234.0f, 56.0f, 0.92f, 0.07f, 0.4f},
-        {KoiAssetId::kLotusMedium, 265.0f, 70.0f, 0.88f, 0.10f, 1.9f},
-        {KoiAssetId::kWaterLily,   252.0f, 44.0f, 0.84f, 0.11f, 0.9f},
-        {KoiAssetId::kLotusSmall,  208.0f, 42.0f, 0.88f, 0.13f, 2.7f},
-        {KoiAssetId::kLotusMedium,  82.0f, 54.0f, 0.84f, 0.08f, -1.1f},
-        {KoiAssetId::kWaterLily,   270.0f, 94.0f, 0.76f, 0.12f, 1.4f},
+        {KoiAssetId::kLotusLarge,  232.0f,  46.0f, 0.90f, 0.07f,  0.4f},
+        {KoiAssetId::kWaterLily,   252.0f,  34.0f, 0.84f, 0.11f,  0.9f},
+        {KoiAssetId::kLotusSmall,  206.0f,  30.0f, 0.86f, 0.13f,  2.7f},
+        {KoiAssetId::kLotusMedium, 264.0f,  66.0f, 0.86f, 0.10f,  1.9f},
+        {KoiAssetId::kWaterLily,   282.0f,  92.0f, 0.78f, 0.12f,  1.4f},
+        {KoiAssetId::kWaterLily,    62.0f, 178.0f, 0.84f, 0.10f, -0.6f},
+        {KoiAssetId::kLotusSmall,   82.0f, 198.0f, 0.88f, 0.12f,  1.2f},
+        {KoiAssetId::kLotusMedium, 104.0f, 214.0f, 0.82f, 0.08f, -1.8f},
     };
     for (int i = 0; i < kMaxLotus; ++i) {
         auto& l = lotus_[i];
@@ -650,25 +652,25 @@ void KoiPondScene::Update(float dt_sec) {
         // 4.6 基于 160x120 有符号距离场（SDF）的平滑切线沿岸转向（含迎岸 C 形掉头）
         const float ca_h = std::cosf(f.heading);
         const float sa_h = std::sinf(f.heading);
-        const float probe_dist = 0.85f * body_len;
+        const float probe_dist = 0.95f * body_len;
         const float probe_x = hx + ca_h * probe_dist;
         const float probe_y = hy + sa_h * probe_dist;
         const float d_head = store.SampleShoreDistance(hx, hy);
         const float d_probe = store.SampleShoreDistance(probe_x, probe_y);
         const float d_eff = std::min(d_probe, d_head + 6.0f);
-        const float safe_dist = 0.78f * body_len;
+        const float safe_dist = 0.86f * body_len;
 
         if (d_eff < safe_dist) {
             float gx = 0.0f, gy = 0.0f;
-            if (d_head < 14.0f) {
+            if (d_head < 16.0f) {
                 store.SampleShoreGradient(hx, hy, gx, gy);
             } else {
                 store.SampleShoreGradient(probe_x, probe_y, gx, gy);
             }
 
-            // 迎头扎向岸边死角（夹角 > 105° 且近岸 < 18px）时切入 Turn 做一次优雅 C 形回身
+            // 迎头扎向岸边/四角假山（夹角 > 105° 且近岸 < 20px）时切入 Turn 做优雅 C 形回身
             const float head_dot = ca_h * gx + sa_h * gy;
-            if (d_head < 18.0f && head_dot < -0.26f && f.state != KoiState::kTurn && f.state != KoiState::kFeed) {
+            if (d_head < 20.0f && head_dot < -0.26f && f.state != KoiState::kTurn && f.state != KoiState::kFeed) {
                 f.state = KoiState::kTurn;
                 f.state_timer = RandF(0.85f, 1.30f);
                 const float cross = ca_h * gy - sa_h * gx;
@@ -790,23 +792,10 @@ void KoiPondScene::Update(float dt_sec) {
         const float thrust = c_thrust * f.beat_amp * f.beat_hz;
         f.speed = std::max(1.4f, f.speed + (thrust - c_drag * f.speed) * dt_sec);
 
-        StepKoiSpine(f, dt_sec);
+        // 推进骨骼并在物理脊柱与渲染脊柱的全 10 个节点上执行 SDF 防穿模约束（绝不甩尾穿岸）
+        StepKoiSpine(f, dt_sec, &store);
 
-        // 4.9 封闭鱼池硬安全约束：若头部接触到距离场 4.5px 内岸线，沿梯度柔推回水面，杜绝穿岸/出屏
-        const float d_now = store.SampleShoreDistance(f.node_x[0], f.node_y[0]);
-        if (d_now < 4.5f) {
-            float gx = 0.0f, gy = 0.0f;
-            store.SampleShoreGradient(f.node_x[0], f.node_y[0], gx, gy);
-            const float push = (4.5f - d_now);
-            for (int n = 0; n < kSpineNodes; ++n) {
-                f.node_x[n] += gx * push;
-                f.node_y[n] += gy * push;
-                f.render_x[n] += gx * push;
-                f.render_y[n] += gy * push;
-            }
-        }
-
-        // 4.10 浅层锦鲤偶尔轻拖一圈极柔和尾波
+        // 4.9 浅层锦鲤偶尔轻拖一圈极柔和尾波
         f.wake_timer -= dt_sec;
         if (f.wake_timer <= 0.0f) {
             f.wake_timer = RandF(2.4f, 4.4f);

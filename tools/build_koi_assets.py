@@ -454,103 +454,58 @@ def build_pectoral_fin_sprite(w: int = 22, h: int = 14) -> np.ndarray:
     return np.asarray(img, dtype=np.uint8)
 
 
-def process_wide_pond_background_and_foreground(bg_path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def process_layered_pond(
+    bg_path: Path, water_mask_path: Path, fg_mask_path: Path, depth_path: Path
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    处理无直边、仅三处边角布置假山的苏式不规则大池（A-1 右下角取景，~85% 无界开阔水面）：
-    - 左上角小巧多孔太湖石 + 青苔蕨类（保留水下暗石在背景层，仅水上岩石与蕨类进前景遮挡层）；
-    - 右上角小块苔石；
-    - 右下角青苔石尖 + 红枫叶（红枫倒影留在背景层，红枫叶片与石尖进前景遮挡层）；
-    - 四面水体完全贯通无直边限制，锦鲤可自由直游进出！
+    处理像素级对齐的四张苏式园林鱼池分层素材：
+    - 输出 320x240 背景 RGB (bg_u8) 与前景 RGBA (fg_rgba)；
+    - 输出 160x120 有符号欧氏距离场 SDF (uint8: 128=岸线, 每 1 屏 px = 2.0)；
+    - 输出 80x60 池底深度图 depth_mask (uint8: 0=极浅岸边, 255=池心深潭)。
     """
-    src = Image.open(bg_path).convert("RGB")
-    sw, sh = src.size
-    target_ratio = TARGET_W / TARGET_H
-    cur_ratio = sw / sh
-    if cur_ratio > target_ratio:
-        nw = int(round(sh * target_ratio))
-        x0 = (sw - nw) // 2
-        src = src.crop((x0, 0, x0 + nw, sh))
-    elif cur_ratio < target_ratio:
-        nh = int(round(sw / target_ratio))
-        y0 = (sh - nh) // 2
-        src = src.crop((0, y0, sw, y0 + nh))
+    from scipy.ndimage import distance_transform_edt
 
-    bg_img = src.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-    bg = np.asarray(bg_img, dtype=np.float32)
-    r, g, b = bg[:, :, 0], bg[:, :, 1], bg[:, :, 2]
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    yy, xx = np.mgrid[0:TARGET_H, 0:TARGET_W]
+    bg_img = Image.open(bg_path).convert("RGB").resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
+    bg_u8 = np.asarray(bg_img, dtype=np.uint8)
 
-    # 1. 左上角太湖石与蕨类苔藓（严格限定在左上角包络内，绝不误伤斜下方水底暗苔石）
-    in_ul_zone = (xx < 96) & (yy < 88) & ((xx * 0.85 + yy) < 118.0)
-    ul_rock = in_ul_zone & (
-        (lum > 56.0) |
-        ((g > b + 12.0) & (g > 42.0)) |
-        ((lum > 40.0) & (xx < 64) & (yy < 58))
-    )
-
-    # 2. 右上角小块苔石（x > 240, y < 34）
-    in_ur_zone = (xx > 238) & (yy < 36)
-    ur_rock = in_ur_zone & ((lum > 46.0) | ((g > b + 10.0) & (g > 38.0)))
-
-    # 3. 右下角红枫枝叶与石尖（保留红枫上方黑水倒影在背景层）
-    in_br_zone = (xx > 244) & (yy > 162)
-    br_maple = in_br_zone & ((r > g + 7.0) & (r > 30.0))
-    br_rock = (xx > 256) & (yy > 192) & ((lum > 42.0) | ((g > b + 8.0) & (g > 34.0)))
-
-    # 仅保留连通到各自角落边缘的水上实体岩石/枝叶，避免水中孤立噪点进入前景
-    fg_raw = ul_rock | ur_rock | br_maple | br_rock
-    # 轻微闭运算填平太湖石内部暗石孔（让孔洞不会漏出半截鱼头穿帮）
-    fg_closed = Image.fromarray((fg_raw.astype(np.uint8) * 255), mode="L")
-    fg_closed = fg_closed.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
-    fg_arr = np.asarray(fg_closed, dtype=np.float32)
-
-    fg_alpha = np.asarray(
-        Image.fromarray(fg_arr.astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(radius=0.65)),
-        dtype=np.float32,
-    )
-    fg_alpha = np.where(fg_alpha < 20.0, 0.0, fg_alpha)
-    fg_alpha = np.where(fg_alpha > 235.0, 255.0, fg_alpha)
-
-    # 原图水色已极具高级墨青质感，仅对水面极轻微压暗 6% 提升红白/白金锦鲤对比度
-    water_f = (1.0 - fg_alpha / 255.0)[:, :, None]
-    bg_water = bg * np.array([0.92, 0.95, 0.96], dtype=np.float32)[None, None, :]
-    bg_out = bg * (1.0 - water_f) + bg_water * water_f
-    bg_u8 = np.clip(bg_out, 0, 255).astype(np.uint8)
-
+    fg_m = Image.open(fg_mask_path).convert("L").resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
+    fg_alpha = np.asarray(fg_m, dtype=np.uint8).copy()
+    fg_alpha[fg_alpha < 12] = 0
     fg_rgba = np.zeros((TARGET_H, TARGET_W, 4), dtype=np.uint8)
-    fg_rgba[:, :, :3] = np.clip(bg, 0, 255).astype(np.uint8)
-    fg_rgba[:, :, 3] = np.clip(fg_alpha, 0, 255).astype(np.uint8)
+    fg_rgba[:, :, :3] = bg_u8
+    fg_rgba[:, :, 3] = fg_alpha
 
-    # 生成 80x60 开放水域距离场：
-    # 四条屏幕边缘全部开放贯通（允许锦鲤自然游出屏幕外折返），仅 3 处边角实体岩石形成柔和距离衰减。
-    rock_solid = (ul_rock | ur_rock | br_rock).astype(np.uint8) * 255
-    r_small = Image.fromarray(rock_solid, mode="L").resize((80, 60), Image.Resampling.BILINEAR)
-    is_water = np.asarray(r_small, dtype=np.uint8) < 96
-    dist = np.where(is_water, 999.0, 0.0).astype(np.float32)
-    for _ in range(14):
-        up = np.pad(dist[:-1, :], ((1, 0), (0, 0)), mode="edge") + 1.0
-        dn = np.pad(dist[1:, :], ((0, 1), (0, 0)), mode="edge") + 1.0
-        lf = np.pad(dist[:, :-1], ((0, 0), (1, 0)), mode="edge") + 1.0
-        rt = np.pad(dist[:, 1:], ((0, 0), (0, 1)), mode="edge") + 1.0
-        dist = np.minimum(dist, np.minimum(np.minimum(up, dn), np.minimum(lf, rt)))
-    water_mask = np.clip(dist / 9.0 * 255.0, 0, 255).astype(np.uint8)
+    # 160x120（每格 2x2 屏幕像素）有符号欧氏距离场
+    wm_160 = Image.open(water_mask_path).convert("L").resize((160, 120), Image.Resampling.BILINEAR)
+    is_water = np.asarray(wm_160, dtype=np.uint8) >= 128
+    # distance_transform_edt 计算格距，乘以 2.0 换算为 320x240 屏幕像素距离
+    d_water_px = distance_transform_edt(is_water).astype(np.float32) * 2.0
+    d_land_px = distance_transform_edt(~is_water).astype(np.float32) * 2.0
+    sdf_px = d_water_px - d_land_px
+    sdf_u8 = np.clip(np.rint(128.0 + sdf_px * 2.0), 0, 255).astype(np.uint8)
 
-    return bg_u8, fg_rgba, water_mask
+    # 80x60 池底深度图
+    dm_80 = Image.open(depth_path).convert("L").resize((80, 60), Image.Resampling.BILINEAR)
+    depth_u8 = np.asarray(dm_80, dtype=np.uint8)
+
+    return bg_u8, fg_rgba, sdf_u8, depth_u8
 
 
 def save_preview_composite(
     bg_rgb: np.ndarray,
     fg_rgba: np.ndarray,
-    water_mask: np.ndarray,
+    sdf_mask: np.ndarray,
     fin_rgba: np.ndarray,
     kois: List[Tuple[str, np.ndarray]],
     botanicals: List[Tuple[str, np.ndarray, int]],
 ) -> None:
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 每次构建都刷新水域遮罩与胸鳍预览图，保证与打包内容严格一致
-    Image.fromarray(water_mask, mode="L").save(PREVIEW_DIR / "water_mask_check.png")
+    # 每次构建都刷新 160x120 有符号距离场（用红色标出 128 岸线等值线）与胸鳍预览图
+    sdf_vis = np.stack([sdf_mask, sdf_mask, sdf_mask], axis=-1).astype(np.uint8)
+    shore_band = (sdf_mask >= 124) & (sdf_mask <= 132)
+    sdf_vis[shore_band] = [255, 80, 60]
+    Image.fromarray(sdf_vis, mode="RGB").save(PREVIEW_DIR / "water_mask_check.png")
     Image.fromarray(fin_rgba, mode="RGBA").save(PREVIEW_DIR / "pectoral_fin_check.png")
 
     # 8 品种放大 2 倍放在纯黑深水底上检验：任何 1px 白边或残余胸鳍都会无所遁形
@@ -562,7 +517,7 @@ def save_preview_composite(
         sheet.paste(im, (12 + col * (KOI_W * 2 + 16), 12 + row * (KOI_H * 2 + 12)), im)
     sheet.save(PREVIEW_DIR / "koi_8species_check.png")
 
-    # 输出前景遮挡范围检验图（半透明蓝绿标出开阔水面）
+    # 输出前景遮挡范围检验图（半透明蓝绿标出非前景覆盖区域）
     vis = bg_rgb.astype(np.float32).copy()
     a = (fg_rgba[:, :, 3:4].astype(np.float32) / 255.0)
     water_tint = np.array([15.0, 75.0, 115.0], dtype=np.float32)[None, None, :]
@@ -570,19 +525,32 @@ def save_preview_composite(
     Image.fromarray(np.clip(vis, 0, 255).astype(np.uint8)).save(PREVIEW_DIR / "fg_mask_check.png")
 
     comp = Image.fromarray(bg_rgb, mode="RGB").convert("RGBA")
+    # 绘入多条锦鲤（含左下从石板桥下穿过、右上在荷叶下穿过）
     for k_idx, cx, cy, sc, deg in [
-        (0, 145, 112, 0.58, -10),
-        (4, 215, 150, 0.55, 170),
-        (2, 86, 166, 0.53, 14),
-        (3, 190, 72, 0.54, -172),
-        (6, 258, 110, 0.50, 176),
-        (7, 140, 196, 0.52, 8),
+        (0, 152, 108, 0.58, -14),
+        (4, 212, 148, 0.55, 168),
+        (2, 68, 198, 0.53, 28),   # 正从左下石板桥下方穿出
+        (3, 228, 66, 0.54, -155), # 正游入右上荷叶湾
+        (6, 178, 184, 0.50, 12),
+        (7, 134, 152, 0.52, -8),
     ]:
         k_im = Image.fromarray(kois[k_idx][1], mode="RGBA")
         kw = int(round(k_im.width * sc))
         kh = int(round(k_im.height * sc))
         k_im = k_im.resize((kw, kh), Image.Resampling.LANCZOS).rotate(deg, expand=True, resample=Image.Resampling.BICUBIC)
         comp.alpha_composite(k_im, (cx - k_im.width // 2, cy - k_im.height // 2))
+
+    # 绘入右上荷叶湾的动态荷叶与睡莲（位于鱼上层、前景下层）
+    bot_map = {name: Image.fromarray(rgba, mode="RGBA") for name, rgba, _ in botanicals}
+    for b_name, bx, by in [
+        ("lotus_large", 232, 54),
+        ("lotus_medium", 264, 68),
+        ("water_lily", 252, 46),
+        ("lotus_small", 210, 44),
+        ("lotus_medium", 82, 56),
+    ]:
+        b_im = bot_map[b_name]
+        comp.alpha_composite(b_im, (bx - b_im.width // 2, by - b_im.height // 2))
 
     comp.alpha_composite(Image.fromarray(fg_rgba, mode="RGBA"), (0, 0))
     comp.convert("RGB").save(PREVIEW_DIR / "pond_composite_preview.png")
@@ -607,7 +575,7 @@ def pack_koi_assets(entries: List[Tuple[int, int, int, int, bytes]], out_path: P
             payload_chunks += b"\x00" * pad
             cur_offset += pad
 
-    header = struct.pack("<4sHH", b"KOIP", 1, len(entries))
+    header = struct.pack("<4sHH", b"KOIP", 2, len(entries))
     out_path.write_bytes(header + bytes(table_bytes) + bytes(payload_chunks))
     print(f"Packed {len(entries)} koi pond assets -> {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
 
@@ -619,8 +587,13 @@ def encode_rgba565a8(rgba: np.ndarray) -> bytes:
 
 
 def main() -> None:
-    print("1/4 Processing wide Suzhou Taihu pond background & foreground...")
-    bg_rgb, fg_rgba, water_mask = process_wide_pond_background_and_foreground(RAW_DIR / "suzhou_pond_bg.jpg")
+    print("1/4 Processing layered Suzhou garden pond (160x120 SDF + depth map)...")
+    bg_rgb, fg_rgba, sdf_mask, depth_mask = process_layered_pond(
+        RAW_DIR / "pond_bg_v3.png",
+        RAW_DIR / "pond_water_mask.png",
+        RAW_DIR / "pond_fg_mask.png",
+        RAW_DIR / "pond_depth.png",
+    )
 
     print("2/4 Extracting & zero-fringe normalizing 8 top-down koi species...")
     sheet1 = chroma_key_green_koi(Image.open(RAW_DIR / "koi_sheet_1.jpg"))
@@ -649,19 +622,20 @@ def main() -> None:
     botanicals = extract_botanical_grid(bot_rgba)
     fin_rgba = build_pectoral_fin_sprite(22, 14)
 
-    save_preview_composite(bg_rgb, fg_rgba, water_mask, fin_rgba, kois, botanicals)
+    save_preview_composite(bg_rgb, fg_rgba, sdf_mask, fin_rgba, kois, botanicals)
     print(f"    Saved previews -> {PREVIEW_DIR}")
 
     print("4/4 Packing spiffs_assets/koi_pond.pak ...")
     entries: List[Tuple[int, int, int, int, bytes]] = []
     entries.append((0, TARGET_W, TARGET_H, FMT_RGB565, rgb_to_rgb565(bg_rgb).astype("<u2").tobytes()))
     entries.append((1, TARGET_W, TARGET_H, FMT_RGB565A8, encode_rgba565a8(fg_rgba)))
-    entries.append((2, 80, 60, FMT_A8, water_mask.astype(np.uint8).tobytes()))
+    entries.append((2, 160, 120, FMT_A8, sdf_mask.astype(np.uint8).tobytes()))
     for idx, (_, rgba) in enumerate(kois):
         entries.append((3 + idx, KOI_W, KOI_H, FMT_RGB565A8, encode_rgba565a8(rgba)))
     entries.append((11, 22, 14, FMT_RGB565A8, encode_rgba565a8(fin_rgba)))
     for idx, (_, rgba, sz) in enumerate(botanicals):
         entries.append((12 + idx, sz, sz, FMT_RGB565A8, encode_rgba565a8(rgba)))
+    entries.append((18, 80, 60, FMT_A8, depth_mask.astype(np.uint8).tobytes()))
 
     pack_koi_assets(entries, OUT_PAK)
 

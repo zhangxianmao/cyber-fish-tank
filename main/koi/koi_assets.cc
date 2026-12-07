@@ -2,6 +2,7 @@
 #include "gfx/canvas.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <esp_heap_caps.h>
@@ -70,8 +71,8 @@ esp_err_t KoiAssetStore::Init() {
     }
 
     const auto* hdr = reinterpret_cast<const KoiPakHeader*>(pak_buf_);
-    if (std::memcmp(hdr->magic, "KOIP", 4) != 0 || hdr->version != 1) {
-        ESP_LOGE(kTag, "Invalid KOIP header");
+    if (std::memcmp(hdr->magic, "KOIP", 4) != 0 || hdr->version != 2) {
+        ESP_LOGE(kTag, "Invalid KOIP header (expected v2, got v%u)", hdr->version);
         return ESP_ERR_INVALID_RESPONSE;
     }
 
@@ -169,13 +170,80 @@ const uint32_t* KoiAssetStore::ExpandedKoiColors(int species_idx) const {
     return expanded_koi_[species_idx];
 }
 
-uint8_t KoiAssetStore::SampleWaterOpenness(float x, float y) const {
+namespace {
+
+inline float SampleBilinearField(const KoiAsset& a, float fx, float fy) {
+    const int w = static_cast<int>(a.width);
+    const int h = static_cast<int>(a.height);
+    const float cx = std::clamp(fx - 0.5f, 0.0f, static_cast<float>(w - 1));
+    const float cy = std::clamp(fy - 0.5f, 0.0f, static_cast<float>(h - 1));
+    const int x0 = static_cast<int>(cx);
+    const int y0 = static_cast<int>(cy);
+    const int x1 = std::min(w - 1, x0 + 1);
+    const int y1 = std::min(h - 1, y0 + 1);
+    const float tx = cx - static_cast<float>(x0);
+    const float ty = cy - static_cast<float>(y0);
+
+    const float v00 = static_cast<float>(a.alpha[y0 * w + x0]);
+    const float v10 = static_cast<float>(a.alpha[y0 * w + x1]);
+    const float v01 = static_cast<float>(a.alpha[y1 * w + x0]);
+    const float v11 = static_cast<float>(a.alpha[y1 * w + x1]);
+    const float top = v00 + (v10 - v00) * tx;
+    const float bot = v01 + (v11 - v01) * tx;
+    return top + (bot - top) * ty;
+}
+
+}  // namespace
+
+float KoiAssetStore::SampleShoreDistance(float x, float y) const {
     const auto* mask = Get(KoiAssetId::kWaterMask);
-    if (!mask || !mask->alpha) return 255;
-    // 320x240 -> 80x60（比例 1/4）
-    const int mx = std::clamp(static_cast<int>(x * 0.25f), 0, static_cast<int>(mask->width) - 1);
-    const int my = std::clamp(static_cast<int>(y * 0.25f), 0, static_cast<int>(mask->height) - 1);
-    return mask->alpha[my * mask->width + mx];
+    if (!mask || !mask->alpha) return 40.0f;
+
+    // 若越出 320x240 屏幕，附加向屏外增大的负惩罚，确保梯度指回池内
+    float out_pen = 0.0f;
+    if (x < 0.0f) out_pen += -x;
+    else if (x > 320.0f) out_pen += (x - 320.0f);
+    if (y < 0.0f) out_pen += -y;
+    else if (y > 240.0f) out_pen += (y - 240.0f);
+
+    // 320x240 -> 160x120 (比例 0.5)，编码 128 = 0 px，每 1 屏 px = 2.0
+    const float sx = std::clamp(x, 0.0f, 320.0f) * 0.5f;
+    const float sy = std::clamp(y, 0.0f, 240.0f) * 0.5f;
+    const float val = SampleBilinearField(*mask, sx, sy);
+    return (val - 128.0f) * 0.5f - out_pen;
+}
+
+void KoiAssetStore::SampleShoreGradient(float x, float y, float& gx, float& gy) const {
+    constexpr float kStep = 2.0f;
+    const float dx = SampleShoreDistance(x + kStep, y) - SampleShoreDistance(x - kStep, y);
+    const float dy = SampleShoreDistance(x, y + kStep) - SampleShoreDistance(x, y - kStep);
+    const float len2 = dx * dx + dy * dy;
+    if (len2 > 1e-4f) {
+        const float inv = 1.0f / std::sqrtf(len2);
+        gx = dx * inv;
+        gy = dy * inv;
+    } else {
+        // 梯度退化时回退指向池心 (172, 122)
+        const float cx = 172.0f - x;
+        const float cy = 122.0f - y;
+        const float inv = 1.0f / std::max(1.0f, std::sqrtf(cx * cx + cy * cy));
+        gx = cx * inv;
+        gy = cy * inv;
+    }
+}
+
+float KoiAssetStore::SamplePondDepth(float x, float y) const {
+    const auto* dm = Get(KoiAssetId::kPondDepth);
+    if (!dm || !dm->alpha) return 0.5f;
+    // 320x240 -> 80x60 (比例 0.25)
+    const float val = SampleBilinearField(*dm, x * 0.25f, y * 0.25f);
+    return std::clamp(val * (1.0f / 255.0f), 0.0f, 1.0f);
+}
+
+uint8_t KoiAssetStore::SampleWaterOpenness(float x, float y) const {
+    const float d = SampleShoreDistance(x, y);
+    if (d <= 0.0f) return 0;
+    return static_cast<uint8_t>(std::clamp(d * (255.0f / 24.0f), 0.0f, 255.0f));
 }
 
 }  // namespace koi

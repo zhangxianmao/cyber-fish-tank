@@ -213,6 +213,24 @@ float KoiAssetStore::SampleShoreDistance(float x, float y) const {
     return (val - 128.0f) * 0.5f - out_pen;
 }
 
+float KoiAssetStore::SamplePixelShoreDistance(int x, int y) const {
+    const auto* mask = Get(KoiAssetId::kWaterMask);
+    if (!mask || !mask->alpha) return 40.0f;
+
+    // 屏幕像素中心落在半分辨率 SDF 网格的 1/4 或 3/4 处。
+    const int x0 = std::min((x - 1) / 2, mask->width - 1);
+    const int x1 = std::min((x + 1) / 2, mask->width - 1);
+    const int y0 = std::min((y - 1) / 2, mask->height - 1);
+    const int y1 = std::min((y + 1) / 2, mask->height - 1);
+    const int fx = (x & 1) ? 1 : 3;
+    const int fy = (y & 1) ? 1 : 3;
+    const uint8_t* top_row = mask->alpha + y0 * mask->width;
+    const uint8_t* bottom_row = mask->alpha + y1 * mask->width;
+    const int top = top_row[x0] * (4 - fx) + top_row[x1] * fx;
+    const int bottom = bottom_row[x0] * (4 - fx) + bottom_row[x1] * fx;
+    return (top * (4 - fy) + bottom * fy - 128 * 16) * (1.0f / 32.0f);
+}
+
 void KoiAssetStore::SampleShoreGradient(float x, float y, float& gx, float& gy) const {
     constexpr float kStep = 6.0f;
     const float dx = SampleShoreDistance(x + kStep, y) - SampleShoreDistance(x - kStep, y);

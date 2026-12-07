@@ -72,6 +72,8 @@ public:
 
     // 基于 160x120 SDF 双线性插值返回有符号距离（屏幕像素，水中 > 0，岸上 < 0）
     float SampleShoreDistance(float x, float y) const;
+    // 屏内整数像素的中心采样，等价于 SampleShoreDistance(x + 0.5, y + 0.5)。
+    float SamplePixelShoreDistance(int x, int y) const;
 
     // 返回指向开阔水域的单位梯度向量
     void SampleShoreGradient(float x, float y, float& gx, float& gy) const;

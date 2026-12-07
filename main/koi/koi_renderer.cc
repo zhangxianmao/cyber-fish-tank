@@ -26,6 +26,16 @@ constexpr uint16_t kSpeciesFinTint[8] = {
 };
 
 constexpr int kRenderNodes = kMeasuredProfileNodes;  // 16 点 Catmull-Rom 加密脊柱
+constexpr float kFinShoulderOffset = 5.0f;
+constexpr float kFinBodyScale = 0.88f;
+constexpr float kFinRasterRadius = 20.0f;
+constexpr float kMaxBodyHalfWidth = [] {
+    float width = 0.0f;
+    for (const auto& profile : kSpeciesHalfV) {
+        for (float half_width : profile) width = std::max(width, half_width);
+    }
+    return width;
+}();
 
 // 沿物理脊柱执行 Catmull-Rom 样条插值加密，彻底消除大角度弯曲时的折角与贴图撕裂
 inline void BuildCatmullRomSpine(const KoiFish& fish, float* rx, float* ry) {
@@ -83,6 +93,71 @@ struct TriVertex {
     float u;
     float v;
 };
+
+struct ScanEdge {
+    float x;
+    float y;
+    float dx;
+    float dy;
+    float inv_dy;
+    int first_row;
+    int end_row;
+};
+
+// 画面内的有限坐标直接转成半开像素边界，避免逐行调用 ceilf。
+inline int PixelBoundary(float coordinate) {
+    const float center = coordinate - 0.5f;
+    const int truncated = static_cast<int>(center);
+    return truncated + (center > static_cast<float>(truncated));
+}
+
+inline int BuildScanEdges(const TriVertex& v0, const TriVertex& v1, const TriVertex& v2,
+                          int y_start, int y_end, ScanEdge (&edges)[3]) {
+    const TriVertex* vertices[] = {&v0, &v1, &v2, &v0};
+    int count = 0;
+    for (int i = 0; i < 3; ++i) {
+        const auto& a = *vertices[i];
+        const auto& b = *vertices[i + 1];
+        const int first = std::max(y_start, PixelBoundary(std::min(a.y, b.y)));
+        const int end = std::min(y_end, PixelBoundary(std::max(a.y, b.y)));
+        if (first >= end) continue;
+        // 只覆盖一行的边没有可摊销的倒数，留到该行直接除。
+        const float dy = b.y - a.y;
+        const float inv_dy = end - first > 1 ? 1.0f / dy : 0.0f;
+        edges[count++] = {a.x, a.y, b.x - a.x, dy, inv_dy, first, end};
+    }
+    return count;
+}
+
+inline bool ScanRow(const ScanEdge (&edges)[3], int count, int y, float center_y, int width,
+                    int& x_start, int& x_end) {
+    int hits[2];
+    int hit_count = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& edge = edges[i];
+        if (y < edge.first_row || y >= edge.end_row) continue;
+        const float dy = center_y - edge.y;
+        int cut;
+        if (edge.inv_dy == 0.0f) {
+            cut = PixelBoundary(edge.x + (dy / edge.dy) * edge.dx);
+        } else {
+            const float x = edge.x + (dy * edge.inv_dy) * edge.dx;
+            cut = PixelBoundary(x);
+            const float rounding = static_cast<float>(cut) - (x - 0.5f);
+            // 画面坐标接近半像素时沿用原除法，保留相邻三角形的取边规则。
+            constexpr float kEdgeRoundingGuard = 0.00025f;
+            if (rounding < kEdgeRoundingGuard || rounding > 1.0f - kEdgeRoundingGuard) {
+                cut = PixelBoundary(edge.x + (dy / edge.dy) * edge.dx);
+            }
+        }
+        hits[hit_count++] = cut;
+        if (hit_count == 2) break;
+    }
+    if (hit_count < 2) return false;
+    x_start = std::max(0, std::min(hits[0], hits[1]));
+    x_end = std::min(width, std::max(hits[0], hits[1]));
+    return x_start < x_end;
+}
 
 // 2D 双线性采样（配合离线 bleed_edge_colors 边缘色外扩，彻底杜绝黑/白边晕）
 IRAM_ATTR inline void SampleKoiBilinear(const uint32_t* exp_rgb, const uint8_t* alpha,
@@ -144,6 +219,10 @@ IRAM_ATTR void RasterizeKoiShadowTriangle(uint16_t* dst, int dst_w,
                                           const uint8_t* alpha, int sw, int sh,
                                           uint32_t shadow_exp, uint32_t shadow_strength,
                                           int clip_y0, int clip_y1) {
+    const int y_start = std::max(clip_y0, PixelBoundary(std::min({v0.y, v1.y, v2.y})));
+    const int y_end = std::min(clip_y1, PixelBoundary(std::max({v0.y, v1.y, v2.y})));
+    if (y_start >= y_end) return;
+
     const float det = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
     if (std::fabs(det) < 1e-3f) return;
     const float inv_det = 1.0f / det;
@@ -156,37 +235,13 @@ IRAM_ATTR void RasterizeKoiShadowTriangle(uint16_t* dst, int dst_w,
     const int32_t du_fp = static_cast<int32_t>(du_dx * 65536.0f);
     const int32_t dv_fp = static_cast<int32_t>(dv_dx * 65536.0f);
 
-    const float min_y = std::min({v0.y, v1.y, v2.y});
-    const float max_y = std::max({v0.y, v1.y, v2.y});
-    const int y_start = std::max(clip_y0, static_cast<int>(std::ceilf(min_y - 0.5f)));
-    const int y_end = std::min(clip_y1, static_cast<int>(std::ceilf(max_y - 0.5f)));
-    if (y_start >= y_end) return;
-
-    const TriVertex* verts[3] = {&v0, &v1, &v2};
-
+    ScanEdge edges[3];
+    const int edge_count = BuildScanEdges(v0, v1, v2, y_start, y_end, edges);
     for (int y = y_start; y < y_end; ++y) {
         const float py = static_cast<float>(y) + 0.5f;
-        float x_hits[2];
-        int hit_cnt = 0;
-
-        for (int e = 0; e < 3; ++e) {
-            const auto& a = *verts[e];
-            const auto& b = *verts[(e + 1) % 3];
-            if ((a.y <= py && py < b.y) || (b.y <= py && py < a.y)) {
-                const float t = (py - a.y) / (b.y - a.y);
-                x_hits[hit_cnt++] = a.x + t * (b.x - a.x);
-                if (hit_cnt == 2) break;
-            }
-        }
-        if (hit_cnt < 2) continue;
-
-        float xl = x_hits[0];
-        float xr = x_hits[1];
-        if (xl > xr) std::swap(xl, xr);
-
-        const int x_start = std::max(0, static_cast<int>(std::ceilf(xl - 0.5f)));
-        const int x_end = std::min(dst_w, static_cast<int>(std::ceilf(xr - 0.5f)));
-        if (x_start >= x_end) continue;
+        int x_start;
+        int x_end;
+        if (!ScanRow(edges, edge_count, y, py, dst_w, x_start, x_end)) continue;
 
         const float dx0 = (static_cast<float>(x_start) + 0.5f) - v0.x;
         const float dy0 = py - v0.y;
@@ -224,6 +279,10 @@ IRAM_ATTR void RasterizeKoiTriangle(uint16_t* dst, const uint16_t* pond_bg, int 
                                     const uint32_t* exp_rgb, const uint8_t* alpha, int sw, int sh,
                                     uint32_t haze_exp, uint32_t haze_w, uint32_t surface_veil_w,
                                     int clip_y0, int clip_y1) {
+    const int y_start = std::max(clip_y0, PixelBoundary(std::min({v0.y, v1.y, v2.y})));
+    const int y_end = std::min(clip_y1, PixelBoundary(std::max({v0.y, v1.y, v2.y})));
+    if (y_start >= y_end) return;
+
     const float det = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
     if (std::fabs(det) < 1e-3f) return;
     const float inv_det = 1.0f / det;
@@ -236,37 +295,13 @@ IRAM_ATTR void RasterizeKoiTriangle(uint16_t* dst, const uint16_t* pond_bg, int 
     const int32_t du_fp = static_cast<int32_t>(du_dx * 65536.0f);
     const int32_t dv_fp = static_cast<int32_t>(dv_dx * 65536.0f);
 
-    const float min_y = std::min({v0.y, v1.y, v2.y});
-    const float max_y = std::max({v0.y, v1.y, v2.y});
-    const int y_start = std::max(clip_y0, static_cast<int>(std::ceilf(min_y - 0.5f)));
-    const int y_end = std::min(clip_y1, static_cast<int>(std::ceilf(max_y - 0.5f)));
-    if (y_start >= y_end) return;
-
-    const TriVertex* verts[3] = {&v0, &v1, &v2};
-
+    ScanEdge edges[3];
+    const int edge_count = BuildScanEdges(v0, v1, v2, y_start, y_end, edges);
     for (int y = y_start; y < y_end; ++y) {
         const float py = static_cast<float>(y) + 0.5f;
-        float x_hits[2];
-        int hit_cnt = 0;
-
-        for (int e = 0; e < 3; ++e) {
-            const auto& a = *verts[e];
-            const auto& b = *verts[(e + 1) % 3];
-            if ((a.y <= py && py < b.y) || (b.y <= py && py < a.y)) {
-                const float t = (py - a.y) / (b.y - a.y);
-                x_hits[hit_cnt++] = a.x + t * (b.x - a.x);
-                if (hit_cnt == 2) break;
-            }
-        }
-        if (hit_cnt < 2) continue;
-
-        float xl = x_hits[0];
-        float xr = x_hits[1];
-        if (xl > xr) std::swap(xl, xr);
-
-        const int x_start = std::max(0, static_cast<int>(std::ceilf(xl - 0.5f)));
-        const int x_end = std::min(dst_w, static_cast<int>(std::ceilf(xr - 0.5f)));
-        if (x_start >= x_end) continue;
+        int x_start;
+        int x_end;
+        if (!ScanRow(edges, edge_count, y, py, dst_w, x_start, x_end)) continue;
 
         const float dx0 = (static_cast<float>(x_start) + 0.5f) - v0.x;
         const float dy0 = py - v0.y;
@@ -317,19 +352,18 @@ IRAM_ATTR void BlitPectoralFin(gfx::Canvas& canvas, const KoiAsset& fin,
                                uint16_t tint_color, uint32_t haze_exp, uint32_t haze_w,
                                uint8_t alpha_scale, int clip_y0, int clip_y1) {
     if (!fin.rgb565 || !fin.alpha) return;
-    const float ca = std::cosf(angle_rad);
-    const float sa = std::sinf(angle_rad);
-    const float inv_s = 1.0f / std::max(0.15f, scale);
-
     const float src_ox = 15.8f;
     const float src_oy = 2.0f;
-    const float rad = 20.0f * scale;
+    const float rad = kFinRasterRadius * scale;
     const int x0 = std::max(0, static_cast<int>(std::floorf(pivot_x - rad)));
     const int x1 = std::min(canvas.width() - 1, static_cast<int>(std::ceilf(pivot_x + rad)));
     const int y0 = std::max(clip_y0, static_cast<int>(std::floorf(pivot_y - rad)));
     const int y1 = std::min(clip_y1 - 1, static_cast<int>(std::ceilf(pivot_y + rad)));
     if (x0 > x1 || y0 > y1) return;
 
+    const float ca = std::cosf(angle_rad);
+    const float sa = std::sinf(angle_rad);
+    const float inv_s = 1.0f / std::max(0.15f, scale);
     const int sw = fin.width;
     const int sh = fin.height;
     const uint32_t tint_r = (tint_color >> 11) & 0x1F;
@@ -395,6 +429,22 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
     if (!sprite || !sprite->alpha || !exp_rgb) return;
 
     const float eff_scale = fish.scale * (1.0f - fish.depth * 0.13f);
+    const float sh_off = 2.2f + (1.0f - fish.depth) * 4.8f;
+    const float sh_dy = sh_off * 0.90f;
+
+    float min_y = fish.render_y[0];
+    float max_y = min_y;
+    float max_node_step = 0.0f;
+    for (int i = 1; i < kSpineNodes; ++i) {
+        min_y = std::min(min_y, fish.render_y[i]);
+        max_y = std::max(max_y, fish.render_y[i]);
+        max_node_step = std::max(max_node_step, std::fabs(fish.render_y[i] - fish.render_y[i - 1]));
+    }
+    // Catmull-Rom 的切线项最多外扩 1/4 个节点步长，再计入鱼宽、投影和胸鳍。
+    const float body_padding = kMaxBodyHalfWidth * eff_scale + std::fabs(sh_dy);
+    const float fin_padding = (kFinShoulderOffset + kFinRasterRadius * kFinBodyScale) * eff_scale + 1.0f;
+    const float padding = 0.25f * max_node_step + std::max(body_padding, fin_padding) + 0.01f;
+    if (max_y + padding < clip_y0 || min_y - padding >= clip_y1) return;
 
     // 0. 16 点 Catmull-Rom 加密脊柱 + 累计弧长参数化
     float rx[kRenderNodes];
@@ -460,9 +510,7 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
     const int dst_w = canvas.width();
 
     // 1. 真实连贯弯曲鱼身剪影阴影（15 段无缝网格，呈现沉在水体中的纵深感）
-    const float sh_off = 2.2f + (1.0f - fish.depth) * 4.8f;
     const float sh_dx = sh_off * 0.72f;
-    const float sh_dy = sh_off * 0.90f;
     const uint32_t shadow_exp = gfx::detail::ExpandRgb565(kBottomShadowColor);
     const uint32_t shadow_strength = static_cast<uint32_t>(
         std::clamp(11.5f * (1.0f - fish.depth * 0.55f), 3.0f, 12.0f));
@@ -514,8 +562,8 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
         constexpr float kFinBaseSpread = 0.30f;
         const float right_delta = fish.fin_right_ang - kFinBaseSpread;
         const float left_delta = fish.fin_left_ang - kFinBaseSpread;
-        const float shoulder_off = 5.0f * eff_scale;
-        const float fin_scale = eff_scale * 0.88f;
+        const float shoulder_off = kFinShoulderOffset * eff_scale;
+        const float fin_scale = eff_scale * kFinBodyScale;
         const uint8_t fin_alpha = static_cast<uint8_t>(192 - static_cast<int>(fish.depth * 68.0f));
         const uint16_t fin_tint = kSpeciesFinTint[species];
 

@@ -16,10 +16,14 @@ constexpr float kPi = 3.1415927f;
 constexpr float kTwoPi = 6.2831853f;
 constexpr float kFoodNoticePx = 210.0f;
 constexpr float kFoodCompetitionPx = 26.0f;
+constexpr float kTapStartlePx = 18.0f;
 constexpr float kBiteRadiusPx = 11.0f;
 constexpr float kFoodBrakePx = 22.0f;
 constexpr float kFoodFullBoostPx = 50.0f;
-constexpr float kFoodThrustBoost = 0.04f;
+constexpr float kFoodThrustBoost = 0.24f;
+constexpr float kFeedStartSeconds = 0.55f;
+constexpr float kFoodStartThrustBoost = 0.08f;
+constexpr float kFoodStartTailBoost = 0.18f;
 
 constexpr float kShoreFadePx = 6.0f;
 constexpr float kMistShoreFadePx = 12.0f;
@@ -106,14 +110,14 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
             const float dx = (static_cast<float>(x) + 0.5f) - cx;
             const float d2 = dx * dx + dy2;
             if (d2 < r_in2 || d2 > r_out2) continue;
-            const float shore = store.SampleShoreDistance(x + 0.5f, y + 0.5f);
-            if (shore <= 0.0f) continue;
 
             const float d = std::sqrtf(d2);
             const float rel = d - radius;
             const float u = 1.0f - std::fabs(rel) * inv_hw;
             const float env = u * u * amp_scale;
             if (env < 0.025f) continue;
+            const float shore = store.SamplePixelShoreDistance(x, y);
+            if (shore <= 0.0f) continue;
 
             const float wave = gfx::FastSin(rel * wave_freq);
             const float inv_d = 1.0f / d;
@@ -463,11 +467,11 @@ void KoiPondScene::OnTouch(int x, int y) {
         const float dx = fx - f.node_x[0];
         const float dy = fy - f.node_y[0];
         const float d2 = dx * dx + dy * dy;
-        if (d2 < 34.0f * 34.0f) {
-            // 手指直触鱼身附近：轻惊冲刺一段再回巡游
+        if (d2 < kTapStartlePx * kTapStartlePx) {
+            // 点到鱼头附近才短暂惊游，周围的鱼可立即追食。
             f.state = KoiState::kBurst;
-            f.state_timer = RandF(0.8f, 1.25f);
-            f.spook_timer = 1.2f;
+            f.state_timer = RandF(0.40f, 0.60f);
+            f.spook_timer = f.state_timer;
         } else if (d2 < kFoodNoticePx * kFoodNoticePx) {
             f.target_depth = RandF(0.04f, 0.14f);
             f.depth_timer = RandF(4.5f, 7.5f);
@@ -667,7 +671,10 @@ void KoiPondScene::Update(float dt_sec) {
         const bool depth_changing = std::fabs(f.target_depth - f.depth) > 0.10f;
 
         if (food_idx >= 0) {
-            f.state = KoiState::kFeed;
+            if (f.state != KoiState::kFeed) {
+                f.state = KoiState::kFeed;
+                f.state_timer = kFeedStartSeconds;
+            }
         } else if (f.state == KoiState::kFeed) {
             f.state = KoiState::kHover;
             f.state_timer = RandF(1.6f, 3.2f);
@@ -863,9 +870,12 @@ void KoiPondScene::Update(float dt_sec) {
 
         // 4.7 严格速度受限最小转弯半径（r_min = 0.62 L，所有状态一致生效，杜绝原地急拧麻花）
         const float r_min = 0.62f * body_len;
-        const float max_turn_rate = std::clamp(f.speed / std::max(20.0f, r_min), 0.18f, 1.05f);
+        const bool turning_to_food = feeding && f.avoid_dir == 0;
+        const float turn_rate_cap = turning_to_food ? 1.20f : 1.05f;
+        const float turn_response = turning_to_food ? 4.2f : 3.2f;
+        const float max_turn_rate = std::clamp(f.speed / std::max(20.0f, r_min), 0.18f, turn_rate_cap);
         desired_turn = std::clamp(desired_turn, -max_turn_rate, max_turn_rate);
-        f.turn_rate += (desired_turn - f.turn_rate) * std::min(1.0f, dt_sec * 3.2f);
+        f.turn_rate += (desired_turn - f.turn_rate) * std::min(1.0f, dt_sec * turn_response);
 
         // 4.8 状态驱动的摆尾频率/幅度、推力-阻力速度耦合、胸鳍目标张角
         float tgt_fin_l = 0.52f;
@@ -943,16 +953,21 @@ void KoiPondScene::Update(float dt_sec) {
         f.fin_left_ang += (tgt_fin_l - f.fin_left_ang) * fin_alpha;
         f.fin_right_ang += (tgt_fin_r - f.fin_right_ang) * fin_alpha;
 
+        const float brake = feeding ? std::clamp((avoid.brake - 0.33f) / 0.55f, 0.0f, 1.0f) : avoid.brake;
+        constexpr float kBoostStart2 = kFoodBrakePx * kFoodBrakePx;
+        constexpr float kBoostRange2 = kFoodFullBoostPx * kFoodFullBoostPx - kBoostStart2;
+        const float pursuit = feeding ? std::clamp((best_d2 - kBoostStart2) / kBoostRange2, 0.0f, 1.0f) : 0.0f;
+        // 起步的推力和摆尾增量一起淡出，近食或避让时提前收力。
+        const float boost = pursuit * (1.0f - brake);
+        const float start_boost = boost * std::max(0.0f, f.state_timer / kFeedStartSeconds);
+        f.target_beat_amp += kFoodStartTailBoost * start_boost;
+
         // 推力-阻力速度模型：摆尾强推力大，滑行时推力消失自然减速
         const float size_factor = 1.12f - f.scale * 0.25f;
         const float c_thrust = 24.6f * size_factor;
         constexpr float c_drag = 1.45f;
-        const float brake = feeding ? std::clamp((avoid.brake - 0.33f) / 0.55f, 0.0f, 1.0f) : avoid.brake;
-        // 追食途中稍加推力，越接近食粒或需要避让，增量越小。
-        constexpr float kBoostStart2 = kFoodBrakePx * kFoodBrakePx;
-        constexpr float kBoostRange2 = kFoodFullBoostPx * kFoodFullBoostPx - kBoostStart2;
-        const float boost = feeding ? std::clamp((best_d2 - kBoostStart2) / kBoostRange2, 0.0f, 1.0f) : 0.0f;
-        const float thrust = c_thrust * f.beat_amp * f.beat_hz * (1.0f + kFoodThrustBoost * boost * (1.0f - brake));
+        const float thrust_gain = kFoodThrustBoost * boost + kFoodStartThrustBoost * start_boost;
+        const float thrust = c_thrust * f.beat_amp * f.beat_hz * (1.0f + thrust_gain);
         f.speed = std::max(1.4f, f.speed + (thrust - c_drag * f.speed) * dt_sec);
         const float speed_limit = brake > 0.0f ? 48.0f - 41.0f * brake : f.speed;
         if (f.speed > speed_limit) {
@@ -1050,9 +1065,9 @@ void KoiPondScene::InitSurfaceTiles(const KoiAssetStore& store) {
             float max_dist = 0.0f;
             for (int dy = 0; dy < kSurfaceTileSize; ++dy) {
                 for (int dx = 0; dx < kSurfaceTileSize; ++dx) {
-                    const float x = col * kSurfaceTileSize + dx + 0.5f;
-                    const float y = row * kSurfaceTileSize + dy + 0.5f;
-                    const float dist = store.SampleShoreDistance(x, y);
+                    const int x = col * kSurfaceTileSize + dx;
+                    const int y = row * kSurfaceTileSize + dy;
+                    const float dist = store.SamplePixelShoreDistance(x, y);
                     min_dist = std::min(min_dist, dist);
                     max_dist = std::max(max_dist, dist);
                 }
@@ -1123,7 +1138,7 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
             for (int x = x0; x < x1; ++x, alpha_acc += right - left) {
                 int alpha = (alpha_acc + kBilinearScale / 2) / kBilinearScale;
                 if (tile == SurfaceTile::kShore && alpha > 0) {
-                    const float dist = store.SampleShoreDistance(x + 0.5f, y + 0.5f);
+                    const float dist = store.SamplePixelShoreDistance(x, y);
                     const float water = std::clamp(dist / kMistShoreFadePx, 0.0f, 1.0f);
                     const float fade = water * water * (3.0f - 2.0f * water);
                     alpha = static_cast<int>(alpha * fade + 0.5f);
@@ -1245,11 +1260,11 @@ void KoiPondScene::Render(gfx::Canvas& canvas, bool background_ready) const {
 
     PrepareWaterSurface(snapshot_);
 
-    // 无界全屏大池，双核按中线 y=120 完美均分
+    // 上半区还有水面反光和薄雾，由 CPU0 绘制。CPU1 同时负责 LCD 刷屏。
     constexpr int kSplitY = 120;
     if (worker_ && worker_->IsRunning() &&
-        worker_->Dispatch(BandWorkerEntry, const_cast<KoiPondScene*>(this), 0, kSplitY)) {
-        RenderBand(snapshot_, kSplitY, height_);
+        worker_->Dispatch(BandWorkerEntry, const_cast<KoiPondScene*>(this), kSplitY, height_)) {
+        RenderBand(snapshot_, 0, kSplitY);
         if (!worker_->WaitDone(1000)) {
             ESP_LOGE(kTag, "CPU1 render worker timed out on KoiPondScene!");
         }

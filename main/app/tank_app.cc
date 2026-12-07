@@ -10,13 +10,68 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <nvs.h>
 
 namespace app {
 
 namespace {
 constexpr const char* kTag = "TankApp";
 constexpr int64_t kFpsWindowUs = 8000000;
+constexpr const char* kNvsNamespace = "tank_cfg";
+constexpr const char* kNvsSceneKey = "scene_mode";
 }  // namespace
+
+SceneMode TankApp::LoadSavedSceneMode() const {
+    nvs_handle_t handle = 0;
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return SceneMode::kKoiPond;
+    }
+    uint8_t val = static_cast<uint8_t>(SceneMode::kKoiPond);
+    const esp_err_t err = nvs_get_u8(handle, kNvsSceneKey, &val);
+    nvs_close(handle);
+    if (err != ESP_OK || val > static_cast<uint8_t>(SceneMode::kFreshwaterPlanted)) {
+        return SceneMode::kKoiPond;
+    }
+    return static_cast<SceneMode>(val);
+}
+
+void TankApp::SaveSceneMode(SceneMode mode) const {
+    nvs_handle_t handle = 0;
+    if (nvs_open(kNvsNamespace, NVS_READWRITE, &handle) != ESP_OK) return;
+    nvs_set_u8(handle, kNvsSceneKey, static_cast<uint8_t>(mode));
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+const uint16_t* TankApp::ActiveBackgroundPixels() const {
+    if (scene_mode_ == SceneMode::kKoiPond && koi_ready_) {
+        return koi_pond_.BackgroundPixels();
+    }
+    return tank_.BackgroundPixels();
+}
+
+const char* TankApp::ActiveSceneName() const {
+    if (scene_mode_ == SceneMode::kKoiPond && koi_ready_) {
+        return koi_pond_.SceneName();
+    }
+    return tank_.CurrentBiomeName();
+}
+
+void TankApp::SwitchToScene(SceneMode mode, bool persist) {
+    if (mode == SceneMode::kKoiPond && !koi_ready_) {
+        mode = SceneMode::kMarineReef;
+    }
+    scene_mode_ = mode;
+    if (mode == SceneMode::kMarineReef) {
+        tank_.SetBiome(sim::BiomeMode::kMarineReef);
+    } else if (mode == SceneMode::kFreshwaterPlanted) {
+        tank_.SetBiome(sim::BiomeMode::kFreshwaterPlanted);
+    }
+    if (persist) {
+        SaveSceneMode(mode);
+    }
+    ESP_LOGI(kTag, "Active scene -> %s", ActiveSceneName());
+}
 
 bool TankApp::Init() {
     if (assets::AssetStore::GetInstance().Init() != ESP_OK) {
@@ -29,17 +84,28 @@ bool TankApp::Init() {
         return false;
     }
 
-    if (!tank_.Init(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT)) {
+    band_worker_.Start();
+
+    if (!tank_.Init(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT, &band_worker_)) {
         ESP_LOGE(kTag, "RealisticTank init failed");
         return false;
     }
+
+    koi_ready_ = koi_pond_.Init(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT, &band_worker_);
+    if (!koi_ready_) {
+        ESP_LOGW(kTag, "KoiPondScene unavailable (missing koi_pond.pak?), falling back to 3D tank");
+    }
+
+    SwitchToScene(LoadSavedSceneMode(), false);
 
     Render();
     bsp::Board::GetInstance().FlushFrame(canvas_.data(), canvas_.width(), canvas_.height());
     bsp::Board::GetInstance().SetBacklight(95);
 
-    ESP_LOGI(kTag, "3D Realistic Aquarium running (Biome=%s, Fish=%d, Benthic=%d)",
-             tank_.CurrentBiomeName(), tank_.EdibleFishCount(), tank_.BenthicCount());
+    ESP_LOGI(kTag, "Aquarium running | Scene=%s | Koi=%d | Fish=%d | internal_free=%u B",
+             ActiveSceneName(), koi_ready_ ? koi_pond_.ActiveKoiCount() : 0,
+             tank_.EdibleFishCount(),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     return true;
 }
 
@@ -47,15 +113,27 @@ void TankApp::HandleButtons(float dt_sec) {
     const bool pressed = bsp::Board::GetInstance().IsBootButtonPressed();
     if (pressed) {
         boot_hold_sec_ += dt_sec;
-        // 长按 BOOT (>= 0.8s)：在海水礁缸和淡水草缸之间切换。
+        // 长按 BOOT (>= 0.8s)：在中式锦鲤池 -> 海水礁缸 -> 淡水草缸之间循环切换并记忆
         if (!boot_long_handled_ && boot_hold_sec_ >= 0.8f) {
             boot_long_handled_ = true;
-            tank_.NextBiome();
+            SceneMode next = SceneMode::kKoiPond;
+            if (scene_mode_ == SceneMode::kKoiPond) {
+                next = SceneMode::kMarineReef;
+            } else if (scene_mode_ == SceneMode::kMarineReef) {
+                next = SceneMode::kFreshwaterPlanted;
+            } else {
+                next = koi_ready_ ? SceneMode::kKoiPond : SceneMode::kMarineReef;
+            }
+            SwitchToScene(next, true);
         }
     } else if (prev_boot_pressed_) {
-        // 短按 BOOT：海水缸召唤鲨鱼（在场时补鱼），淡水缸补鱼。
+        // 短按 BOOT：锦鲤池触发红枫/微雨意境事件；海水缸召唤鲨鱼/补鱼；淡水缸补鱼
         if (!boot_long_handled_ && boot_hold_sec_ >= 0.04f) {
-            tank_.TriggerSharkOrSpawn();
+            if (scene_mode_ == SceneMode::kKoiPond && koi_ready_) {
+                koi_pond_.TriggerZenEvent();
+            } else {
+                tank_.TriggerSharkOrSpawn();
+            }
         }
         boot_hold_sec_ = 0.0f;
         boot_long_handled_ = false;
@@ -66,14 +144,26 @@ void TankApp::HandleButtons(float dt_sec) {
 void TankApp::Update(float dt_sec) {
     bsp::TouchPoint tap{};
     while (bsp::Board::GetInstance().PopTouchTap(tap)) {
-        tank_.OnTouch(static_cast<int>(tap.x), static_cast<int>(tap.y));
+        if (scene_mode_ == SceneMode::kKoiPond && koi_ready_) {
+            koi_pond_.OnTouch(static_cast<int>(tap.x), static_cast<int>(tap.y));
+        } else {
+            tank_.OnTouch(static_cast<int>(tap.x), static_cast<int>(tap.y));
+        }
     }
 
-    tank_.Update(dt_sec);
+    if (scene_mode_ == SceneMode::kKoiPond && koi_ready_) {
+        koi_pond_.Update(dt_sec);
+    } else {
+        tank_.Update(dt_sec);
+    }
 }
 
 void TankApp::Render(bool background_ready) {
-    tank_.Render(canvas_, background_ready);
+    if (scene_mode_ == SceneMode::kKoiPond && koi_ready_) {
+        koi_pond_.Render(canvas_, background_ready);
+    } else {
+        tank_.Render(canvas_, background_ready);
+    }
 }
 
 /*
@@ -118,7 +208,7 @@ void TankApp::RunLoop()
         }
 
         HandleButtons(dt_sec);
-        const bool bg_started = board.StartBackgroundCopy(canvas_.data(), tank_.BackgroundPixels());
+        const bool bg_started = board.StartBackgroundCopy(canvas_.data(), ActiveBackgroundPixels());
         Update(dt_sec);
         const int64_t after_update_us = esp_timer_get_time();
         const bool background_ready = board.FinishBackgroundCopy(bg_started);
@@ -139,7 +229,9 @@ void TankApp::RunLoop()
         }
 
         ++frame_count;
-        shark_frame_count += tank_.IsSharkActive();
+        if (scene_mode_ != SceneMode::kKoiPond) {
+            shark_frame_count += tank_.IsSharkActive();
+        }
         const int64_t window_end_us = esp_timer_get_time();
         const int64_t window_us = window_end_us - fps_window_start_us;
         if (window_us >= kFpsWindowUs)
@@ -155,24 +247,41 @@ void TankApp::RunLoop()
             uint32_t flush_stk = 0;
             uint32_t touch_stk = 0;
             board.GetTaskStackWatermarks(flush_stk, touch_stk);
-            ESP_LOGI(kTag,
-                     "FPS %.1f | CPU0 upd=%.2f draw=%.2f wait=%.2f bg_wait=%.2f ms "
-                     "| CPU1 total=%.2f diff=%.2f pack=%.2f dma_wait=%.2f ms frames=%u "
-                     "| dirty=%.1f%% | Biome:%s Fish:%d/%d Benthic:%d Shark:%s (%u/%u frames) "
-                     "Replenish:%s | internal_free=%u B | stk(r1/fl/tc)=%u/%u/%u B",
-                     fps, update_accum_us * cpu0_ms, draw_accum_us * cpu0_ms,
-                     submit_wait_accum_us * cpu0_ms, background_wait_accum_us * cpu0_ms,
-                     flush.total_us * cpu1_ms,
-                     flush.diff_us * cpu1_ms, flush.pack_us * cpu1_ms, flush.dma_wait_us * cpu1_ms,
-                     static_cast<unsigned>(flush.frames), dirty_pct, tank_.CurrentBiomeName(),
-                     tank_.EdibleFishCount(), sim::RealisticTank::MaxEdibleFish(), tank_.BenthicCount(),
-                     tank_.IsSharkActive() ? "HUNT" : "idle",
-                     static_cast<unsigned>(shark_frame_count), static_cast<unsigned>(frame_count),
-                     tank_.IsReplenishing() ? "ON" : "off",
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                     static_cast<unsigned>(tank_.RenderWorkerStackFreeBytes()),
-                     static_cast<unsigned>(flush_stk),
-                     static_cast<unsigned>(touch_stk));
+            if (scene_mode_ == SceneMode::kKoiPond && koi_ready_) {
+                ESP_LOGI(kTag,
+                         "FPS %.1f | CPU0 upd=%.2f draw=%.2f wait=%.2f bg_wait=%.2f ms "
+                         "| CPU1 total=%.2f diff=%.2f pack=%.2f dma_wait=%.2f ms frames=%u "
+                         "| dirty=%.1f%% | Scene:%s Koi:%d/%d | internal_free=%u B | stk(r1/fl/tc)=%u/%u/%u B",
+                         fps, update_accum_us * cpu0_ms, draw_accum_us * cpu0_ms,
+                         submit_wait_accum_us * cpu0_ms, background_wait_accum_us * cpu0_ms,
+                         flush.total_us * cpu1_ms,
+                         flush.diff_us * cpu1_ms, flush.pack_us * cpu1_ms, flush.dma_wait_us * cpu1_ms,
+                         static_cast<unsigned>(flush.frames), dirty_pct, ActiveSceneName(),
+                         koi_pond_.ActiveKoiCount(), koi::KoiPondScene::MaxKoi(),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(band_worker_.StackFreeBytes()),
+                         static_cast<unsigned>(flush_stk),
+                         static_cast<unsigned>(touch_stk));
+            } else {
+                ESP_LOGI(kTag,
+                         "FPS %.1f | CPU0 upd=%.2f draw=%.2f wait=%.2f bg_wait=%.2f ms "
+                         "| CPU1 total=%.2f diff=%.2f pack=%.2f dma_wait=%.2f ms frames=%u "
+                         "| dirty=%.1f%% | Biome:%s Fish:%d/%d Benthic:%d Shark:%s (%u/%u frames) "
+                         "Replenish:%s | internal_free=%u B | stk(r1/fl/tc)=%u/%u/%u B",
+                         fps, update_accum_us * cpu0_ms, draw_accum_us * cpu0_ms,
+                         submit_wait_accum_us * cpu0_ms, background_wait_accum_us * cpu0_ms,
+                         flush.total_us * cpu1_ms,
+                         flush.diff_us * cpu1_ms, flush.pack_us * cpu1_ms, flush.dma_wait_us * cpu1_ms,
+                         static_cast<unsigned>(flush.frames), dirty_pct, tank_.CurrentBiomeName(),
+                         tank_.EdibleFishCount(), sim::RealisticTank::MaxEdibleFish(), tank_.BenthicCount(),
+                         tank_.IsSharkActive() ? "HUNT" : "idle",
+                         static_cast<unsigned>(shark_frame_count), static_cast<unsigned>(frame_count),
+                         tank_.IsReplenishing() ? "ON" : "off",
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(band_worker_.StackFreeBytes()),
+                         static_cast<unsigned>(flush_stk),
+                         static_cast<unsigned>(touch_stk));
+            }
             frame_count = 0;
             shark_frame_count = 0;
             update_accum_us = 0;

@@ -1,13 +1,11 @@
 #pragma once
 
 #include "assets/asset_store.h"
+#include "gfx/band_worker.h"
 #include "gfx/canvas.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
 
 namespace sim {
 
@@ -21,7 +19,7 @@ public:
     RealisticTank() = default;
     ~RealisticTank();
 
-    bool Init(int width, int height);
+    bool Init(int width, int height, gfx::BandWorker* worker = nullptr);
     void Update(float dt_sec);
     void Render(gfx::Canvas& canvas, bool background_ready = false) const;
     const uint16_t* BackgroundPixels() const { return baked_bg_; }
@@ -34,6 +32,7 @@ public:
 
     // BOOT 长按：在海水礁缸和淡水草缸之间切换。
     void NextBiome();
+    void SetBiome(BiomeMode mode);
 
     int EdibleFishCount() const;
     static constexpr int MaxEdibleFish() { return kMaxEdibleFish; }
@@ -347,7 +346,7 @@ private:
     void BuildBubbleSprites();
     void RenderBand(const RenderJob& job, int clip_y0, int clip_y1) const;
     void RenderSmallElements(gfx::Canvas& canvas) const;
-    static void RenderWorkerTask(void* arg);
+    static void BandWorkerEntry(void* ctx, int clip_y0, int clip_y1);
 
     struct CachedSpriteTexture {
         uint32_t* alpha_blocks = nullptr;
@@ -456,10 +455,8 @@ private:
     FoodPellet food_[kMaxFoodPellets] = {};
     Ripple ripple_ = {};
 
-    // 双核并行水平分带渲染（CPU1 渲染上半屏 [0, split_y)，CPU0 渲染下半屏 [split_y, height_)）
-    SemaphoreHandle_t worker_start_sem_ = nullptr;
-    SemaphoreHandle_t worker_done_sem_ = nullptr;
-    TaskHandle_t render_worker_task_ = nullptr;
+    // 双核并行水平分带渲染（复用 TankApp 统一管理的 CPU1 工作线程）
+    gfx::BandWorker* worker_ = nullptr;
     mutable RenderJob render_job_ = {};
 };
 

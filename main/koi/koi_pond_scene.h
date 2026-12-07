@@ -1,0 +1,133 @@
+#pragma once
+
+#include "gfx/band_worker.h"
+#include "gfx/canvas.h"
+#include "koi_assets.h"
+#include "koi_spine.h"
+
+#include <cstdint>
+
+namespace koi {
+
+class KoiPondScene {
+public:
+    KoiPondScene() = default;
+
+    bool Init(int width, int height, gfx::BandWorker* worker);
+    void Update(float dt_sec);
+    void Render(gfx::Canvas& canvas, bool background_ready = false) const;
+
+    const uint16_t* BackgroundPixels() const;
+    const char* SceneName() const { return "ChineseKoiPond"; }
+
+    // 轻触水面：激起双圈涟漪并撒下浮水锦鲤粮，吸引周围锦鲤上浮抢食
+    void OnTouch(int x, int y);
+
+    // 短按 BOOT：触发诗意小事件（落红枫叶或庭院细雨涟漪）
+    void TriggerZenEvent();
+
+    int ActiveKoiCount() const;
+    static constexpr int MaxKoi() { return kMaxKoi; }
+
+private:
+    static constexpr int kMaxKoi = 12;
+    static constexpr int kInitialKoi = 10;
+    static constexpr int kMaxPellets = 18;
+    static constexpr int kMaxRipples = 20;
+    static constexpr int kMaxLeaves = 3;
+    static constexpr int kMaxSparkles = 20;
+
+    struct Pellet {
+        bool active = false;
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float age = 0.0f;
+        float phase = 0.0f;
+        uint16_t color = 0;
+    };
+
+    struct Ripple {
+        bool active = false;
+        float x = 0.0f;
+        float y = 0.0f;
+        float radius = 2.0f;
+        float max_radius = 36.0f;
+        float speed = 26.0f;
+        uint8_t peak_alpha = 110;
+        bool double_ring = false;
+    };
+
+    struct FloatingLotus {
+        KoiAssetId asset = KoiAssetId::kLotusLarge;
+        float base_x = 0.0f;
+        float base_y = 0.0f;
+        float x = 0.0f;
+        float y = 0.0f;
+        float rot = 0.0f;
+        float scale = 1.0f;
+        float phase = 0.0f;
+    };
+
+    struct DriftingLeaf {
+        bool active = false;
+        KoiAssetId asset = KoiAssetId::kMapleLeafLarge;
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float rot = 0.0f;
+        float vrot = 0.0f;
+        float age = 0.0f;
+        float lifespan = 25.0f;
+    };
+
+    struct Sparkle {
+        bool active = false;
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float ttl = 0.0f;
+        float max_ttl = 0.4f;
+        uint16_t color = 0;
+    };
+
+    struct RenderSnapshot {
+        gfx::Canvas* canvas = nullptr;
+        int sorted_koi[kMaxKoi] = {};
+        int koi_count = 0;
+    };
+
+    void SpawnInitialKoi();
+    void RespawnKoiFromEdge(KoiFish& f);
+    void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
+    void EmitSplashSparkles(float x, float y);
+    void SpawnDriftingLeaf(bool from_edge);
+    void PickOpenWaterPoint(float& out_x, float& out_y, uint8_t min_openness = 90) const;
+
+    void RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_y1) const;
+    void RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
+    void RenderPelletsAndSparklesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
+
+    static void BandWorkerEntry(void* ctx, int clip_y0, int clip_y1);
+
+    int width_ = 320;
+    int height_ = 240;
+    gfx::BandWorker* worker_ = nullptr;
+    float elapsed_sec_ = 0.0f;
+    float ambient_drop_timer_ = 4.0f;
+    float drizzle_timer_ = 0.0f;
+    int drizzle_drops_left_ = 0;
+
+    KoiFish koi_[kMaxKoi] = {};
+    Pellet pellets_[kMaxPellets] = {};
+    Ripple ripples_[kMaxRipples] = {};
+    DriftingLeaf leaves_[kMaxLeaves] = {};
+    Sparkle sparkles_[kMaxSparkles] = {};
+
+    mutable RenderSnapshot snapshot_ = {};
+};
+
+}  // namespace koi

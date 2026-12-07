@@ -223,18 +223,6 @@ void CompositeSubmergedHardscape(uint16_t* dst_buf, int dst_w, int dst_h,
 }  // namespace
 
 RealisticTank::~RealisticTank() {
-    if (render_worker_task_) {
-        vTaskDelete(render_worker_task_);
-        render_worker_task_ = nullptr;
-    }
-    if (worker_start_sem_) {
-        vSemaphoreDelete(worker_start_sem_);
-        worker_start_sem_ = nullptr;
-    }
-    if (worker_done_sem_) {
-        vSemaphoreDelete(worker_done_sem_);
-        worker_done_sem_ = nullptr;
-    }
     ClearSpriteTextureCache();
     if (baked_bg_) {
         heap_caps_free(baked_bg_);
@@ -266,9 +254,10 @@ int RealisticTank::SandFloorScreenY(float wz) const {
     return static_cast<int>(184.0f + t * 42.0f);  // 远沙 184 -> 近沙 226
 }
 
-bool RealisticTank::Init(int width, int height) {
+bool RealisticTank::Init(int width, int height, gfx::BandWorker* worker) {
     width_ = width;
     height_ = height;
+    worker_ = worker;
     elapsed_sec_ = 0.0f;
     biome_ = BiomeMode::kMarineReef;
 
@@ -329,29 +318,10 @@ bool RealisticTank::Init(int width, int height) {
         };
     }
 
-    worker_start_sem_ = xSemaphoreCreateBinary();
-    worker_done_sem_ = xSemaphoreCreateBinary();
-    if (worker_start_sem_ && worker_done_sem_) {
-        // BlitFish 调用链约占用 ~4.7 KB 栈空间，工作线程栈设 8 KB 留足 3 KB+ 给中断嵌套余量；
-        // 优先级 4 低于 CPU1 刷屏任务 (5)、高于触摸任务 (3)，在 SPI DMA 等待间隙无缝接管上半屏渲染。
-        constexpr uint32_t kRenderWorkerStackBytes = 8192;
-        constexpr UBaseType_t kRenderWorkerPriority = 4;
-        if (xTaskCreatePinnedToCore(RenderWorkerTask, "tank_render1",
-                                    kRenderWorkerStackBytes, this,
-                                    kRenderWorkerPriority, &render_worker_task_, 1) != pdPASS) {
-            render_worker_task_ = nullptr;
-            ESP_LOGW(kTag, "Dual-core render worker creation failed, falling back to CPU0");
-        }
-    }
-    if (!render_worker_task_) {
-        if (worker_start_sem_) { vSemaphoreDelete(worker_start_sem_); worker_start_sem_ = nullptr; }
-        if (worker_done_sem_) { vSemaphoreDelete(worker_done_sem_); worker_done_sem_ = nullptr; }
-    }
-
     ESP_LOGI(kTag, "3D Aquarium ready | Biome=%s | Fish=%d | Benthic=%d | Shark in %.1fs | WhalePair in %.1fs | DualRender=%s | internal_free=%u B",
              CurrentBiomeName(), EdibleFishCount(), BenthicCount(),
              shark_.cooldown_sec, whale_pair_.cooldown_sec,
-             render_worker_task_ ? "CPU0+CPU1" : "CPU0-only",
+             (worker_ && worker_->IsRunning()) ? "CPU0+CPU1" : "CPU0-only",
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     return true;
 }
@@ -361,11 +331,12 @@ const char* RealisticTank::CurrentBiomeName() const {
 }
 
 uint32_t RealisticTank::RenderWorkerStackFreeBytes() const {
-    return render_worker_task_ ? static_cast<uint32_t>(uxTaskGetStackHighWaterMark(render_worker_task_)) : 0;
+    return worker_ ? worker_->StackFreeBytes() : 0;
 }
 
-void RealisticTank::NextBiome() {
-    biome_ = biome_ == BiomeMode::kMarineReef ? BiomeMode::kFreshwaterPlanted : BiomeMode::kMarineReef;
+void RealisticTank::SetBiome(BiomeMode mode) {
+    if (biome_ == mode) return;
+    biome_ = mode;
     RebuildSceneBackdrop();
     PopulateInitialEcosystem();
     shark_ = {};
@@ -377,6 +348,10 @@ void RealisticTank::NextBiome() {
     ambient_spawn_timer_ = RandF(2.2f, 4.0f);
     ESP_LOGI(kTag, "Switched 3D biome -> %s (Fish=%d, Benthic=%d)",
              CurrentBiomeName(), EdibleFishCount(), BenthicCount());
+}
+
+void RealisticTank::NextBiome() {
+    SetBiome(biome_ == BiomeMode::kMarineReef ? BiomeMode::kFreshwaterPlanted : BiomeMode::kMarineReef);
 }
 
 void RealisticTank::RebuildSceneBackdrop() {
@@ -2598,14 +2573,9 @@ void RealisticTank::Update(float dt_sec) {
     }
 }
 
-void RealisticTank::RenderWorkerTask(void* arg) {
-    auto* self = static_cast<RealisticTank*>(arg);
-    while (true) {
-        if (xSemaphoreTake(self->worker_start_sem_, portMAX_DELAY) == pdTRUE) {
-            self->RenderBand(self->render_job_, 0, self->render_job_.split_y);
-            xSemaphoreGive(self->worker_done_sem_);
-        }
-    }
+void RealisticTank::BandWorkerEntry(void* ctx, int clip_y0, int clip_y1) {
+    const auto* self = static_cast<const RealisticTank*>(ctx);
+    self->RenderBand(self->render_job_, clip_y0, clip_y1);
 }
 
 void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
@@ -2658,10 +2628,10 @@ void RealisticTank::Render(gfx::Canvas& canvas, bool background_ready) const {
     constexpr int kDualSplitY = 104;
     job.split_y = std::clamp(kDualSplitY, 0, height_);
 
-    if (render_worker_task_ && worker_start_sem_ && worker_done_sem_) {
-        xSemaphoreGive(worker_start_sem_);
+    if (worker_ && worker_->IsRunning() &&
+        worker_->Dispatch(BandWorkerEntry, const_cast<RealisticTank*>(this), 0, job.split_y)) {
         RenderBand(job, job.split_y, height_);
-        if (xSemaphoreTake(worker_done_sem_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        if (!worker_->WaitDone(1000)) {
             ESP_LOGE(kTag, "Dual-core render worker timeout (1000 ms)");
         }
     } else {

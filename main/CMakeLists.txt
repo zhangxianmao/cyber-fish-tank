@@ -3,8 +3,13 @@ idf_component_register(
         "main.cc"
         "bsp/board.cc"
         "assets/asset_store.cc"
+        "gfx/band_worker.cc"
         "gfx/canvas.cc"
         "sim/realistic_tank.cc"
+        "koi/koi_assets.cc"
+        "koi/koi_spine.cc"
+        "koi/koi_renderer.cc"
+        "koi/koi_pond_scene.cc"
         "app/tank_app.cc"
     INCLUDE_DIRS
         "."
@@ -12,6 +17,7 @@ idf_component_register(
         "assets"
         "gfx"
         "sim"
+        "koi"
         "app"
     EMBED_FILES "fish_turn_atlas.bin" "fish_pectoral_rigs.bin"
     PRIV_REQUIRES

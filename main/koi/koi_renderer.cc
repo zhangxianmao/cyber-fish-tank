@@ -451,8 +451,9 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
             hv *= (1.0f - tail_w * tail_foreshorten);
         }
         const float hw = hv * eff_scale;
-        top_v[i] = {rx[i] - nx[i] * hw, ry[i] - ny[i] * hw, u, mid_v - hv};
-        bot_v[i] = {rx[i] + nx[i] * hw, ry[i] + ny[i] * hw, u, mid_v + hv};
+        const float hv_signed = fish.mirror_v ? -hv : hv;
+        top_v[i] = {rx[i] - nx[i] * hw, ry[i] - ny[i] * hw, u, mid_v - hv_signed};
+        bot_v[i] = {rx[i] + nx[i] * hw, ry[i] + ny[i] * hw, u, mid_v + hv_signed};
     }
 
     uint16_t* dst = canvas.data();

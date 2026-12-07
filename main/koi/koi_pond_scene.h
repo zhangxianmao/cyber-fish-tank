@@ -31,9 +31,9 @@ public:
 
 private:
     static constexpr int kMaxKoi = 12;
-    static constexpr int kInitialKoi = 8;
+    static constexpr int kInitialKoi = 12;
     static constexpr int kMaxPellets = 18;
-    static constexpr int kMaxRipples = 20;
+    static constexpr int kMaxRipples = 28;
     static constexpr int kMaxLeaves = 3;
     static constexpr int kMaxLotus = 8;
     static constexpr int kMaxSparkles = 20;
@@ -104,6 +104,11 @@ private:
         gfx::Canvas* canvas = nullptr;
         int sorted_koi[kMaxKoi] = {};
         int koi_count = 0;
+        uint16_t wave_row_p1[240] = {};
+        uint16_t wave_row_p2[240] = {};
+        uint16_t wave_row_pw[240] = {};
+        int16_t wave_band_cx0[240] = {};
+        int16_t wave_band_cx1[240] = {};
     };
 
     void SpawnInitialKoi();
@@ -114,6 +119,7 @@ private:
     void PickOpenWaterPoint(float& out_x, float& out_y, float min_shore_dist = 16.0f) const;
 
     void RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_y1) const;
+    void RenderAmbientWaterWavesBand(const RenderSnapshot& snap, gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
     void RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
     void RenderPelletsAndSparklesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
 

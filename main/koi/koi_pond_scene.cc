@@ -15,6 +15,33 @@ constexpr const char* kTag = "KoiPond";
 constexpr float kPi = 3.1415927f;
 constexpr float kTwoPi = 6.2831853f;
 
+// 256 点整数正弦查表（幅值 -127..+127），用于 IRAM 双核实时三波干涉活水层
+constexpr int8_t kWaveSin256[256] = {
+       0,    3,    6,    9,   12,   16,   19,   22,   25,   28,   31,   34,   37,   40,   43,   46,
+      49,   51,   54,   57,   60,   63,   65,   68,   71,   73,   76,   78,   81,   83,   85,   88,
+      90,   92,   94,   96,   98,  100,  102,  104,  106,  107,  109,  111,  112,  113,  115,  116,
+     117,  118,  120,  121,  122,  122,  123,  124,  125,  125,  126,  126,  126,  127,  127,  127,
+     127,  127,  127,  127,  126,  126,  126,  125,  125,  124,  123,  122,  122,  121,  120,  118,
+     117,  116,  115,  113,  112,  111,  109,  107,  106,  104,  102,  100,   98,   96,   94,   92,
+      90,   88,   85,   83,   81,   78,   76,   73,   71,   68,   65,   63,   60,   57,   54,   51,
+      49,   46,   43,   40,   37,   34,   31,   28,   25,   22,   19,   16,   12,    9,    6,    3,
+       0,   -3,   -6,   -9,  -12,  -16,  -19,  -22,  -25,  -28,  -31,  -34,  -37,  -40,  -43,  -46,
+     -49,  -51,  -54,  -57,  -60,  -63,  -65,  -68,  -71,  -73,  -76,  -78,  -81,  -83,  -85,  -88,
+     -90,  -92,  -94,  -96,  -98, -100, -102, -104, -106, -107, -109, -111, -112, -113, -115, -116,
+    -117, -118, -120, -121, -122, -122, -123, -124, -125, -125, -126, -126, -126, -127, -127, -127,
+    -127, -127, -127, -127, -126, -126, -126, -125, -125, -124, -123, -122, -122, -121, -120, -118,
+    -117, -116, -115, -113, -112, -111, -109, -107, -106, -104, -102, -100,  -98,  -96,  -94,  -92,
+     -90,  -88,  -85,  -83,  -81,  -78,  -76,  -73,  -71,  -68,  -65,  -63,  -60,  -57,  -54,  -51,
+     -49,  -46,  -43,  -40,  -37,  -34,  -31,  -28,  -25,  -22,  -19,  -16,  -12,   -9,   -6,   -3,
+};
+
+constexpr int32_t kWaveDx1 = 920;    // 主风向细长波纹 X 步进
+constexpr int32_t kWaveDy1 = 4200;
+constexpr int32_t kWaveDx2 = -1680;  // 35° 斜交细长波纹 X 步进
+constexpr int32_t kWaveDy2 = 3150;
+constexpr int32_t kWaveDxW = 760;    // 慢速相位弯曲调制波
+constexpr int32_t kWaveDyW = -520;
+
 inline float RandF(float lo, float hi) {
     return lo + (static_cast<float>(esp_random() & 0xFFFFU) / 65535.0f) * (hi - lo);
 }
@@ -213,12 +240,22 @@ void KoiPondScene::SpawnInitialKoi() {
         5,  // 白金
         6,  // 浅黄（偏深水层）
         7,  // 金鳞墨鲤（深水层）
+        1,  // 大正三色（新增花色锦鲤，镜像斑纹）
+        2,  // 昭和三色（新增花色锦鲤，镜像斑纹）
+        0,  // 红白（新增花色锦鲤，镜像斑纹）
+        1,  // 灵动小三色（新增花色锦鲤）
     };
     static constexpr float kInitialScale[kInitialKoi] = {
         0.58f, 0.56f, 0.54f, 0.53f, 0.52f, 0.50f, 0.52f, 0.54f,
+        0.57f, 0.55f, 0.50f, 0.46f,
     };
     static constexpr float kInitialDepth[kInitialKoi] = {
         0.16f, 0.22f, 0.28f, 0.36f, 0.18f, 0.46f, 0.68f, 0.76f,
+        0.14f, 0.20f, 0.24f, 0.30f,
+    };
+    static constexpr bool kInitialMirrorV[kInitialKoi] = {
+        false, false, false, false, false, false, false, false,
+        true, true, true, false,
     };
 
     const auto& store = KoiAssetStore::GetInstance();
@@ -230,9 +267,32 @@ void KoiPondScene::SpawnInitialKoi() {
         auto& f = koi_[i];
         f.active = true;
         f.species = kInitialSpecies[i];
+        f.mirror_v = kInitialMirrorV[i];
         float sx = 174.0f;
         float sy = 124.0f;
-        PickOpenWaterPoint(sx, sy, 22.0f);
+        float best_min_d2 = -1.0f;
+        for (int tries = 0; tries < 48; ++tries) {
+            float cx = 160.0f;
+            float cy = 120.0f;
+            PickOpenWaterPoint(cx, cy, 24.0f);
+            float min_d2 = 1e9f;
+            for (int j = 0; j < i; ++j) {
+                const float dx = cx - koi_[j].node_x[0];
+                const float dy = cy - koi_[j].node_y[0];
+                const float d2 = dx * dx + dy * dy;
+                if (d2 < min_d2) min_d2 = d2;
+            }
+            if (min_d2 >= 28.0f * 28.0f) {
+                sx = cx;
+                sy = cy;
+                break;
+            }
+            if (min_d2 > best_min_d2) {
+                best_min_d2 = min_d2;
+                sx = cx;
+                sy = cy;
+            }
+        }
 
         const float body_len = 108.0f * kInitialScale[i];
         float heading = RandF(-kPi, kPi);
@@ -511,7 +571,7 @@ void KoiPondScene::Update(float dt_sec) {
         } else if (f.depth_timer <= 0.0f) {
             f.depth_timer = RandF(7.0f, 16.0f);
             const bool prefers_deep = (f.species == 6 || f.species == 7);
-            f.target_depth = prefers_deep ? RandF(0.42f, 0.84f) : RandF(0.16f, 0.62f);
+            f.target_depth = prefers_deep ? RandF(0.42f, 0.84f) : RandF(0.14f, 0.52f);
         }
         // 浅水卵石区限制不能深潜
         f.target_depth = std::min(f.target_depth, std::max(0.08f, local_depth * 0.92f));
@@ -817,15 +877,20 @@ void KoiPondScene::Update(float dt_sec) {
         // 推进骨骼并在物理脊柱与渲染脊柱的全 10 个节点上执行 SDF 防穿模约束（绝不甩尾穿岸）
         StepKoiSpine(f, dt_sec, &store);
 
-        // 4.9 浅层锦鲤偶尔轻拖一圈极柔和尾波
+        // 4.9 浅层锦鲤游动与冲刺分水尾波互动
         f.wake_timer -= dt_sec;
         if (f.wake_timer <= 0.0f) {
-            f.wake_timer = RandF(2.4f, 4.4f);
+            const bool bursting = (f.state == KoiState::kBurst);
+            f.wake_timer = bursting ? RandF(0.45f, 0.75f) : RandF(0.95f, 1.75f);
             const float tx = f.render_x[kSpineNodes - 2];
             const float ty = f.render_y[kSpineNodes - 2];
-            if (f.depth < 0.24f && f.speed > 20.0f &&
-                store.SampleShoreDistance(tx, ty) > 12.0f) {
-                EmitRipple(tx, ty, 20.0f, 15.0f, 92, false);
+            if (f.depth < 0.36f && f.speed > 13.5f &&
+                store.SampleShoreDistance(tx, ty) > 10.0f) {
+                if (bursting) {
+                    EmitRipple(tx, ty, 28.0f, 20.0f, 112, false);
+                } else {
+                    EmitRipple(tx, ty, RandF(18.0f, 26.0f), RandF(14.0f, 18.0f), 78, false);
+                }
             }
         }
     }
@@ -892,6 +957,101 @@ void KoiPondScene::BandWorkerEntry(void* ctx, int clip_y0, int clip_y1) {
     self->RenderBand(self->snapshot_, clip_y0, clip_y1);
 }
 
+IRAM_ATTR void KoiPondScene::RenderAmbientWaterWavesBand(const RenderSnapshot& snap,
+                                                       gfx::Canvas& canvas,
+                                                       int clip_y0, int clip_y1) const {
+    const int w = canvas.width();
+    const int y0 = std::max(0, clip_y0);
+    const int y1 = std::min(canvas.height(), clip_y1);
+    uint16_t* pixels = canvas.data();
+
+    static constexpr uint8_t kDither2x2[2][2] = {{0, 6}, {4, 2}};
+    constexpr int32_t kDx1_2 = kWaveDx1 * 2;
+    constexpr int32_t kDx2_2 = kWaveDx2 * 2;
+    constexpr int32_t kDxW_2 = kWaveDxW * 2;
+    constexpr int kBandHalfW = 38;
+
+    for (int y = y0; y < y1; ++y) {
+        const int x_off = y & 1;
+        uint16_t* row = pixels + y * w;
+        const uint8_t* dith_row = kDither2x2[y & 1];
+        const int sky_y = std::max(12, 24 - (y * 10) / 240);
+        const int centers[2] = {snap.wave_band_cx0[y], snap.wave_band_cx1[y]};
+
+        for (int b = 0; b < 2; ++b) {
+            const int cx = centers[b];
+            int x_start = std::max(0, cx - kBandHalfW);
+            const int x_end = std::min(w - 1, cx + kBandHalfW);
+            if ((x_start & 1) != x_off) ++x_start;
+            if (x_start >= x_end) continue;
+
+            uint16_t p1 = static_cast<uint16_t>(snap.wave_row_p1[y] + x_start * kWaveDx1);
+            uint16_t p2 = static_cast<uint16_t>(snap.wave_row_p2[y] + x_start * kWaveDx2);
+            uint16_t pw = static_cast<uint16_t>(snap.wave_row_pw[y] + x_start * kWaveDxW);
+
+            for (int x = x_start; x < x_end; x += 2) {
+                const int env = kBandHalfW - std::abs(x - cx);  // 1..38 钟形包络
+                const int warp = kWaveSin256[pw >> 8];
+                const uint16_t ph1 = static_cast<uint16_t>(p1 + (warp << 7));
+                const uint16_t ph2 = static_cast<uint16_t>(p2 - (warp << 6));
+                const int raw = kWaveSin256[ph1 >> 8] + ((kWaveSin256[ph2 >> 8] * 3) >> 2);
+                const int wave = (raw * env) >> 5;  // ~[-263..263]
+
+                p1 = static_cast<uint16_t>(p1 + kDx1_2);
+                p2 = static_cast<uint16_t>(p2 + kDx2_2);
+                pw = static_cast<uint16_t>(pw + kDxW_2);
+
+                if (wave <= 64 && wave >= -76) continue;
+
+                if (wave > 64) {
+                    const int ex = wave - 64;
+                    const int sky_gain = std::max(10, sky_y - (x > 180 ? ((x - 180) >> 4) : 0));
+                    const int val = (ex * sky_gain) >> 6;
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int px_x = x + dx;
+                        uint16_t px = row[px_x];
+                        // 波峰核心处用 16-bit 快速半位混合实现 25% 水下微折射
+                        if (ex > 52 && px_x > 1 && y > y0) {
+                            const uint16_t nbr = pixels[(y - 1) * w + (px_x - 1)];
+                            const uint16_t half_mix = ((px & 0xF7DEU) >> 1) + ((nbr & 0xF7DEU) >> 1);
+                            px = ((px & 0xF7DEU) >> 1) + ((half_mix & 0xF7DEU) >> 1);
+                        }
+                        const int a = (val + dith_row[px_x & 1]) >> 2;
+                        if (a > 0) {
+                            uint32_t r = ((px >> 11) & 0x1FU) + static_cast<uint32_t>((a * 5) >> 4);
+                            uint32_t g = ((px >> 5) & 0x3FU) + static_cast<uint32_t>((a * 8) >> 3);
+                            uint32_t b_c = (px & 0x1FU) + static_cast<uint32_t>((a * 8) >> 4);
+                            if (r > 0x1FU) r = 0x1FU;
+                            if (g > 0x3FU) g = 0x3FU;
+                            if (b_c > 0x1FU) b_c = 0x1FU;
+                            row[px_x] = static_cast<uint16_t>((r << 11) | (g << 5) | b_c);
+                        } else if (ex > 52) {
+                            row[px_x] = px;
+                        }
+                    }
+                } else {
+                    const int ex = (-wave) - 76;
+                    const int val = (ex * 11) >> 6;
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int px_x = x + dx;
+                        const int a = (val + dith_row[px_x & 1]) >> 2;
+                        if (a > 0) {
+                            const uint32_t px = row[px_x];
+                            int r = static_cast<int>((px >> 11) & 0x1FU) - ((a * 2) >> 4);
+                            int g = static_cast<int>((px >> 5) & 0x3FU) - ((a * 4) >> 3);
+                            int b_c = static_cast<int>(px & 0x1FU) - ((a * 4) >> 4);
+                            if (r < 0) r = 0;
+                            if (g < 0) g = 0;
+                            if (b_c < 0) b_c = 0;
+                            row[px_x] = static_cast<uint16_t>((r << 11) | (g << 5) | b_c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void KoiPondScene::RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const {
     const auto& store = KoiAssetStore::GetInstance();
     for (const auto& r : ripples_) {
@@ -945,11 +1105,14 @@ void KoiPondScene::RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_
         RenderKoiBand(canvas, koi_[snap.sorted_koi[k]], store, clip_y0, clip_y1);
     }
 
-    // 2. 物理明暗折射水波 + 浮水锦鲤粮与水花
+    // 2. 实时三波干涉流动水纹与微折射（掠过水下锦鲤背部，彻底打破照片静态感）
+    RenderAmbientWaterWavesBand(snap, canvas, clip_y0, clip_y1);
+
+    // 3. 局部涟漪水波 + 浮水锦鲤粮与水花
     RenderRipplesBand(canvas, clip_y0, clip_y1);
     RenderPelletsAndSparklesBand(canvas, clip_y0, clip_y1);
 
-    // 3. 荷叶与睡莲（位于鱼与水波之上、前景石桥之下，锦鲤可从叶底游过）
+    // 4. 荷叶与睡莲（位于鱼与水波之上、前景假山之下，锦鲤可从叶底游过）
     for (const auto& l : lotus_) {
         if (!l.active) continue;
         const auto* sp = store.Get(l.asset);
@@ -957,7 +1120,7 @@ void KoiPondScene::RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_
         RenderBotanicalBand(canvas, *sp, l.x, l.y, l.rot, l.scale, true, 255, clip_y0, clip_y1);
     }
 
-    // 4. 从右下红枫偶落水面的零星飘叶
+    // 5. 从右下红枫偶落水面的零星飘叶
     for (const auto& lf : leaves_) {
         if (!lf.active) continue;
         const auto* sp = store.Get(lf.asset);
@@ -969,7 +1132,7 @@ void KoiPondScene::RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_
                             static_cast<uint8_t>(fade * 240.0f), clip_y0, clip_y1);
     }
 
-    // 5. 前景遮挡层（左下青石板平桥、四周悬挑太湖石檐、右下红枫枝叶）
+    // 6. 四角前景假山悬檐与右下红枫枝叶
     RenderPondForegroundBand(canvas, store, clip_y0, clip_y1);
 }
 
@@ -997,6 +1160,24 @@ void KoiPondScene::Render(gfx::Canvas& canvas, bool background_ready) const {
         snapshot_.sorted_koi[j + 1] = key;
     }
     snapshot_.koi_count = cnt;
+
+    // 预计算斜向清风拂水微澜带相位与水平带中心（按 10 Hz 量化相位降低 SPI 脏区，稳锁 30 FPS）
+    const float t_q = std::floorf(elapsed_sec_ * 10.0f) * (1.0f / 10.0f);
+    const int32_t t1 = static_cast<int32_t>(t_q * -2150.0f);
+    const int32_t t2 = static_cast<int32_t>(t_q * -1680.0f);
+    const int32_t tw = static_cast<int32_t>(t_q * 920.0f);
+    const float band_base = std::fmod(t_q * 15.0f + 60.0f, 480.0f);
+    for (int y = 0; y < height_ && y < 240; ++y) {
+        snapshot_.wave_row_p1[y] = static_cast<uint16_t>(t1 + y * kWaveDy1);
+        snapshot_.wave_row_p2[y] = static_cast<uint16_t>(t2 + y * kWaveDy2);
+        snapshot_.wave_row_pw[y] = static_cast<uint16_t>(tw + y * kWaveDyW);
+        // 两条循环斜带：随时间从左上缓缓飘向右下（回绕区置于屏外 [-80, 400]，消除接缝）
+        const float wob = gfx::FastSin(y * 0.032f + t_q * 0.65f) * 16.0f;
+        const float cx0 = std::fmod(band_base + static_cast<float>(y) * 0.56f, 480.0f) - 80.0f;
+        const float cx1 = std::fmod(band_base + 240.0f + static_cast<float>(y) * 0.56f, 480.0f) - 80.0f;
+        snapshot_.wave_band_cx0[y] = static_cast<int16_t>(cx0 + wob);
+        snapshot_.wave_band_cx1[y] = static_cast<int16_t>(cx1 - wob);
+    }
 
     // 无界全屏大池，双核按中线 y=120 完美均分
     constexpr int kSplitY = 120;

@@ -20,6 +20,7 @@ enum class KoiState : uint8_t {
 struct KoiFish {
     bool active = false;
     uint8_t species = 0;  // 0..7 对应 8 个经典中式品种
+    bool mirror_v = false;
     KoiState state = KoiState::kCruise;
 
     // 尺寸与水深（depth: 0.0 = 贴近水面明亮清晰，1.0 = 深水幽暗略小）

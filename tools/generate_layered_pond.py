@@ -62,9 +62,47 @@ def keep_corner_component(mask: np.ndarray, corner_y: int, corner_x: int) -> np.
 
 
 def build_seamless_water_base(suzhou_img: Image.Image) -> np.ndarray:
-    """直接使用 suzhou_pond_bg.jpg 作为原生底图（仅极轻微修补右上边角），保留左上角太湖石与水下暗石无缝一体过渡。"""
+    """
+    彻底洗去 suzhou_pond_bg.jpg 原照片中定格的高频水面波纹、上方/左上方冻结灰白反光与锯齿倒影：
+    提取超低频庭院深潭水色场并压平高光，调校为温润纯净的池底渐变（仅隐约保留水下暗苔石柔和体积感），
+    将所有动态波纹与高光交给运行时实时三波干涉活水层渲染！
+    """
     src = np.asarray(suzhou_img.resize((W, H), Image.Resampling.LANCZOS).convert("RGB"), dtype=np.float32)
-    return np.clip(src, 0, 255)
+
+    # 1. 对水体提取超低频大尺度水色场（sigma=48 完全洗平一切照片静态波纹与锯齿倒影）
+    macro = gaussian_filter(src, sigma=(48.0, 48.0, 0.0))
+
+    # 2. 压平上方 (y < 280) 与左上方 (x < 340, y < 480) 原照片残余的灰蓝天光亮斑，
+    #    构建温润均匀的园林墨玉青池底基色
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    nx = (xx - W * 0.5) / (W * 0.5)
+    ny = (yy - H * 0.5) / (H * 0.5)
+    radial = np.clip(np.sqrt(nx * nx * 0.85 + ny * ny * 0.95), 0.0, 1.2)
+    # 浅绿墨青底色：中心幽暗温润 (8, 25, 29)，周边略微通透 (16, 42, 42)
+    base_tone = np.zeros((H, W, 3), dtype=np.float32)
+    base_tone[:, :, 0] = 8.0 + 7.5 * np.clip(radial, 0.0, 1.0)
+    base_tone[:, :, 1] = 25.0 + 17.0 * np.clip(radial, 0.0, 1.0)
+    base_tone[:, :, 2] = 29.0 + 13.0 * np.clip(radial, 0.0, 1.0)
+
+    # 只保留 25% 极柔和的宏观色调倾向（压平一切过亮区域），使全池底平滑连贯
+    macro_clamped = np.minimum(macro, np.array([22.0, 46.0, 48.0], dtype=np.float32)[None, None, :])
+    water = base_tone * 0.72 + macro_clamped * 0.28
+
+    # 3. 隐约保留原图池底 3 处水下青苔暗石的柔和体积轮廓（sigma=7.5 滤掉其表面的高频照片水纹）
+    submerged = gaussian_filter(src, sigma=(7.5, 7.5, 0.0))
+    # 仅保留绿苔明显高于周围暗水且远离上方/左上方亮蓝反光区的水下苔石体积
+    g_dom = submerged[:, :, 1] - np.maximum(submerged[:, :, 0], submerged[:, :, 2]) * 0.92
+    in_bed_zone = (xx > 150.0) & (xx < 640.0) & (yy > 165.0) & (yy < 630.0)
+    moss_stone_mask = np.clip((g_dom - 4.5) / 10.0, 0.0, 1.0) * in_bed_zone.astype(np.float32)
+    moss_stone_mask = gaussian_filter(moss_stone_mask, sigma=10.0) * 0.55
+    moss_tone = submerged * np.array([0.75, 0.88, 0.72], dtype=np.float32)[None, None, :]
+    water = water * (1.0 - moss_stone_mask[:, :, None]) + moss_tone * moss_stone_mask[:, :, None]
+
+    # 右下红枫树荫下柔和略暗一点，保留幽静层次
+    br_shade = np.clip(((xx - 580.0) / 360.0), 0.0, 1.0) * np.clip(((yy - 360.0) / 360.0), 0.0, 1.0)
+    water *= (1.0 - 0.18 * br_shade)[:, :, None]
+
+    return np.clip(water, 0, 255)
 
 
 def build_pebble_bed_texture(hardscape_img: Image.Image) -> np.ndarray:
@@ -99,16 +137,10 @@ def build_pebble_bed_texture(hardscape_img: Image.Image) -> np.ndarray:
 
     bed = np.asarray(canvas.convert("RGB"), dtype=np.float32)
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    dx = 3.5 * np.sin(yy * 0.042 + xx * 0.017) + 1.8 * np.cos(yy * 0.085)
-    dy = 3.5 * np.cos(xx * 0.038 - yy * 0.019)
-    ry = np.clip(yy + dy, 0, H - 1)
-    rx = np.clip(xx + dx, 0, W - 1)
-    warped = np.zeros_like(bed)
-    for c in range(3):
-        warped[:, :, c] = map_coordinates(bed[:, :, c], [ry, rx], order=1, mode="reflect")
-    warped = gaussian_filter(warped, sigma=(1.4, 1.4, 0))
-    mottle = 0.85 + 0.15 * np.sin(xx * 0.011 + 0.6) * np.cos(yy * 0.014 - 0.3)
-    return np.clip(warped * mottle[:, :, None], 0, 255)
+    # 不再叠加固定的正弦折射扭曲（把水波折射晃动留给运行时实时活水波），仅保留水下柔焦与柔和斑驳
+    soft_bed = gaussian_filter(bed, sigma=(1.8, 1.8, 0))
+    mottle = 0.86 + 0.14 * np.sin(xx * 0.011 + 0.6) * np.cos(yy * 0.014 - 0.3)
+    return np.clip(soft_bed * mottle[:, :, None], 0, 255)
 
 
 def build_natural_corner_rockeries(
@@ -240,15 +272,25 @@ def main() -> None:
     depth_norm = np.where(~solid_rock_bin, depth_norm, 0.0)
     pond_depth_u8 = np.clip(np.rint(depth_norm * 255.0), 0, 255).astype(np.uint8)
 
-    shallow_vis = np.exp(-((dist_from_rock / 62.0) ** 1.55)) * 0.44
-    pebble_tinted = pebbles * np.array([0.52, 0.64, 0.56], dtype=np.float32)[None, None, :]
-    shallow_tint = np.array([22.0, 54.0, 52.0], dtype=np.float32)[None, None, :]
-    water_toned = water_base * (1.0 - 0.34 * shallow_vis[:, :, None]) + shallow_tint * (0.34 * shallow_vis[:, :, None])
+    shallow_vis = np.exp(-((dist_from_rock / 68.0) ** 1.55)) * 0.48
+    pebble_tinted = pebbles * np.array([0.52, 0.66, 0.58], dtype=np.float32)[None, None, :]
+    shallow_tint = np.array([18.0, 48.0, 46.0], dtype=np.float32)[None, None, :]
+    water_toned = water_base * (1.0 - 0.35 * shallow_vis[:, :, None]) + shallow_tint * (0.35 * shallow_vis[:, :, None])
     water_with_bed = water_toned * (1.0 - shallow_vis[:, :, None]) + pebble_tinted * shallow_vis[:, :, None]
 
     # 假山入水线处极轻微立体投影（仅 6~8 px 贴紧岩脚）
     shore_ao = 1.0 - 0.42 * np.exp(-((dist_from_rock / 7.0) ** 1.5))
     water_final = water_with_bed * shore_ao[:, :, None]
+
+    # 4x4 有序 Bayer 抖动（幅度 ±1.2）消除 RGB565 深潭大面积平滑渐变色带
+    bayer4 = (np.array([
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ], dtype=np.float32) / 16.0 - 0.5) * 2.4
+    bayer_tile = np.tile(bayer4, (H // 4 + 1, W // 4 + 1))[:H, :W]
+    water_final = np.clip(water_final + bayer_tile[:, :, None], 0, 255)
 
     print("3/4 Compositing corner rockeries & overhanging maple branches onto pond...")
     bg_comp = water_final * (1.0 - rock_alpha[:, :, None]) + rock_rgb * rock_alpha[:, :, None]

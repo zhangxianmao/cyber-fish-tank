@@ -24,9 +24,9 @@ constexpr uint16_t kSpeciesFinTint[8] = {
     gfx::Rgb565(138, 118, 88),   // 7 金鳞墨鲤：古铜烟灰
 };
 
-// 沿脊柱 8 节点的紧致半宽（基于 112x36 精灵，半高 = 18.0）
+// 沿脊柱 10 节点的暂态半宽（Commit 2 将替换为贴图测量表 + 16 点插值）
 constexpr float kNodeHalfV[kSpineNodes] = {
-    10.5f, 15.5f, 18.0f, 18.0f, 15.5f, 11.5f, 15.5f, 18.0f,
+    10.5f, 14.5f, 17.5f, 18.0f, 17.0f, 14.5f, 11.5f, 13.0f, 16.0f, 18.0f,
 };
 
 struct TriVertex {

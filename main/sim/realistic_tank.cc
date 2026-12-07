@@ -1560,7 +1560,7 @@ int RealisticTank::FindSharkTarget(const WorldPoint& mouth) const
         const float dz = f.wz - mouth.z;
         const float cone = dx * 0.7002f;
         const float d2 = dx * dx + dy * dy + dz * dz;
-        if (dx <= 0.0f || d2 > 140.0f * 140.0f || std::fabs(dz) > 40.0f ||
+        if (dx <= 0.0f || d2 > 140.0f * 140.0f || std::fabs(dz) > 22.0f ||
             dy * dy + dz * dz > cone * cone) continue;
         const auto p = Project3D(f.wx, f.wy, f.wz);
         if (p.sx < 4 || p.sx >= width_ - 4 || p.sy < 4 || p.sy >= height_ - 4) continue;
@@ -1600,9 +1600,9 @@ void RealisticTank::SetSharkState(SharkState state, float distance)
     };
     shark_.state = state;
     shark_.state_timer = 0.0f;
-    ESP_LOGI(kTag, "SHARK state=%s target=#%d dist=%.0f speed=%.0f hunger=%.2f",
+    ESP_LOGI(kTag, "SHARK state=%s target=#%d dist=%.0f z=%.0f scale=%.2f speed=%.0f hunger=%.2f",
              kStateNames[static_cast<unsigned>(state)], shark_.prey_idx,
-             distance, shark_.speed, shark_.hunger);
+             distance, shark_.wz, shark_.sprite_scale, shark_.speed, shark_.hunger);
 }
 
 /*
@@ -1621,7 +1621,7 @@ float RealisticTank::SharkCooldown() const
  * 函数名称：RealisticTank::StartSharkRaid
  * 输入参数：无
  * 返回参数：无
- * 功能介绍：从侧面或深水斜向入场，按景深初始化路线
+ * 功能介绍：在随机景深平面侧向入场，并在整趟出场期间固定 Z 轴深度与体型
  * 使用说明：海水缸中鲨鱼隐藏时调用
  */
 void RealisticTank::StartSharkRaid()
@@ -1630,7 +1630,7 @@ void RealisticTank::StartSharkRaid()
     shark_ = {};
     shark_.hunger = hunger;
     const uint32_t entry_roll = esp_random() % 100;
-    shark_.approach_from_depth = (esp_random() % 100) < 30;
+    shark_.approach_from_depth = false;
     shark_.facing_right = (esp_random() & 1U) == 0;
     shark_.turn_side = shark_.facing_right ? 1.0f : -1.0f;
     shark_.wave_phase = RandF(0.0f, 6.2831853f);
@@ -1640,12 +1640,7 @@ void RealisticTank::StartSharkRaid()
     shark_.route_z = entry_roll < 30 ? RandF(206.0f, 235.0f)
         : (entry_roll >= 80 ? RandF(385.0f, 430.0f) : RandF(260.0f, 340.0f));
     shark_.wz = shark_.route_z;
-    if (shark_.approach_from_depth)
-    {
-        shark_.route_z = RandF(255.0f, 285.0f);
-        shark_.wz = RandF(440.0f, 460.0f);
-        shark_.vz = RandF(-80.0f, -60.0f);
-    }
+    shark_.vz = 0.0f;
     shark_.sprite_scale = std::clamp(Project3D(0.0f, shark_.wy, shark_.wz).scale * 1.10f,
                                      0.52f, 1.56f);
     shark_.use_hires = shark_.sprite_scale > 0.98f;
@@ -1826,17 +1821,11 @@ void RealisticTank::UpdateShark(float dt_sec)
     const float cruise_t = 0.5f + 0.5f * gfx::FastSin(s.route_timer * 0.9f);
     s.target_speed = std::lerp(tuning::kSharkCruiseMin, tuning::kSharkCruiseMax, cruise_t);
     float desired_vy = (s.route_y + gfx::FastSin(s.route_timer * 0.5f) * 12.0f - s.wy) * 1.3f;
-    float desired_vz = (s.route_z + gfx::FastSin(s.route_timer * 0.3f) * 15.0f - s.wz) * 1.3f;
-    if (s.state == SharkState::kEntering && s.approach_from_depth)
-    {
-        desired_vz = std::max(-80.0f, (s.route_z - s.wz) * 1.55f);
-    }
     auto* prey = s.prey_idx >= 0 ? &swimmers_[s.prey_idx] : nullptr;
     if (prey && !prey->active) prey = nullptr;
     if (prey && (s.state == SharkState::kStalking || s.state == SharkState::kLunging))
     {
         desired_vy = std::clamp((prey->wy - previous_mouth.y) * 2.3f, -45.0f, 45.0f);
-        desired_vz = std::clamp((prey->wz - previous_mouth.z) * 2.0f, -42.0f, 42.0f);
     }
     if (s.state == SharkState::kLunging) s.target_speed = tuning::kSharkLungeSpeed;
     if (s.state == SharkState::kBiting || s.state == SharkState::kShaking ||
@@ -1846,13 +1835,11 @@ void RealisticTank::UpdateShark(float dt_sec)
     s.speed += std::clamp(s.target_speed - s.speed, -accel, accel);
     s.vx = s.turn_side * s.speed;
     s.vy += std::clamp(desired_vy - s.vy, -40.0f * dt_sec, 40.0f * dt_sec);
-    s.vz += std::clamp(desired_vz - s.vz, -30.0f * dt_sec, 30.0f * dt_sec);
+    // 鲨鱼入场后严格锁定 Z 轴，避免屏内游动或追猎时出现体型忽大忽小。
+    s.vz = 0.0f;
     s.wx += s.vx * dt_sec;
     s.wy = std::clamp(s.wy + s.vy * dt_sec, -52.0f, 68.0f);
-    s.wz = std::clamp(s.wz + s.vz * dt_sec, kNearZ, kFarZ);
-    s.sprite_scale = std::clamp(Project3D(s.wx, s.wy, s.wz).scale * 1.10f, 0.52f, 1.56f);
-    if (!s.use_hires && s.sprite_scale > 1.05f) s.use_hires = true;
-    else if (s.use_hires && s.sprite_scale < 0.90f) s.use_hires = false;
+    s.wz = s.route_z;
     s.pitch = std::clamp(-s.vy / s.speed * 0.3f, -0.12f, 0.12f);
     if (s.state == SharkState::kShaking)
     {
@@ -1885,7 +1872,7 @@ void RealisticTank::UpdateShark(float dt_sec)
     switch (s.state)
     {
         case SharkState::kEntering:
-            if (mouth_visible && (!s.approach_from_depth || s.wz <= s.route_z + 20.0f))
+            if (mouth_visible)
                 SetSharkState(SharkState::kCruising);
             break;
         case SharkState::kCruising:
@@ -1903,7 +1890,7 @@ void RealisticTank::UpdateShark(float dt_sec)
             }
             break;
         case SharkState::kStalking:
-            if (!prey || distance > 180.0f || dx * s.turn_side < -25.0f)
+            if (!prey || distance > 180.0f || dx * s.turn_side < -25.0f || std::fabs(dz) > 30.0f)
             {
                 s.prey_idx = -1;
                 SetSharkState(SharkState::kCruising, distance);
@@ -1922,7 +1909,7 @@ void RealisticTank::UpdateShark(float dt_sec)
             const float t = std::clamp((dx * x + dy * y + dz * z) /
                                       (x * x + y * y + z * z + 0.001f), 0.0f, 1.0f);
             const float mx = dx - t * x, my = dy - t * y, mz = dz - t * z;
-            const float swept_sq = mx * mx + my * my + mz * mz;
+            const float swept_sq = mx * mx + my * my + (mz * 0.8f) * (mz * 0.8f);
             if (prey && mouth_visible && swept_sq < 22.0f * 22.0f)
             {
                 if (RandF(0.0f, 1.0f) < tuning::kSharkBaseSuccess + s.hunger * 0.3f)

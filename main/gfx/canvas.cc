@@ -110,8 +110,12 @@ inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
     if (alpha == 0) return {};
     const unsigned fx = col.fraction;
     if (alpha == UINT32_MAX) {
-        const Color* row = rgb + (sy + (fy > 128)) * sw;
-        return {SampleFishColor(row, col, fx), 255};
+        const unsigned wy = (fy + 4) >> 3;
+        if (wy == 0) return {SampleFishColor(rgb + sy * sw, col, fx), 255};
+        if (wy >= 32) return {SampleFishColor(rgb + (sy + 1) * sw, col, fx), 255};
+        const uint32_t top_c = SampleFishColor(rgb + sy * sw, col, fx);
+        const uint32_t bot_c = SampleFishColor(rgb + (sy + 1) * sw, col, fx);
+        return {detail::BlendExpandedRgb565(top_c, bot_c, wy), 255};
     }
 
     const int a0 = alpha & 255;
@@ -121,19 +125,14 @@ inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
     const int top_delta = a1 - a0;
     const int bottom_delta = a3 - a2;
     if constexpr (!kTurning) {
-        // RGB565 混合权重以 8 为步长，覆盖度 >=252 时等效为完全覆盖。
+        // RGB565 混合权重以 8 为步长，覆盖度 >=252 时等效为完全覆盖；同时做 X/Y 真双线性插值消除水平细条纹摩尔纹。
         if ((alpha & 0xfcfcfcfcU) == 0xfcfcfcfcU) {
-            bool use_top = fy < 128;
-            if (fy == 128) {
-                const int top_alpha = a0 * 256 + top_delta * static_cast<int>(fx);
-                const int bottom_alpha = a2 * 256 + bottom_delta * static_cast<int>(fx);
-                use_top = top_alpha >= bottom_alpha;
-            }
-            // 此时两像素 Alpha 最多相差 3，颜色权重偏差不足 1。
-            // 只有正好在取整边界且左像素更实，才需要下调一档。
-            const int delta = use_top ? top_delta : bottom_delta;
-            const unsigned fraction = fx - ((fx & 7U) == 4U && delta < 0);
-            return {SampleFishColor(rgb + (sy + !use_top) * sw, col, fraction), 255};
+            const unsigned wy = (fy + 4) >> 3;
+            if (wy == 0) return {SampleFishColor(rgb + sy * sw, col, fx), 255};
+            if (wy >= 32) return {SampleFishColor(rgb + (sy + 1) * sw, col, fx), 255};
+            const uint32_t top_c = SampleFishColor(rgb + sy * sw, col, fx);
+            const uint32_t bot_c = SampleFishColor(rgb + (sy + 1) * sw, col, fx);
+            return {detail::BlendExpandedRgb565(top_c, bot_c, wy), 255};
         }
     }
 

@@ -40,7 +40,8 @@ constexpr float kClamOpeningSec = 0.95f;
 constexpr float kClamClosingSec = 1.20f;
 
 bool UseHiResSprite(bool use_hires, float scale) {
-    return use_hires ? scale >= 0.95f : scale > 1.15f;
+    // 抬高 L0 2x 滞回下限至 1.04，确保 2x 贴图在屏幕上的步长严格小于 2 个源像素，防止水平细条纹缩放拍频。
+    return use_hires ? scale >= 1.04f : scale > 1.22f;
 }
 
 /*

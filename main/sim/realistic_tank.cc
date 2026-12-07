@@ -93,13 +93,15 @@ struct SpeciesTraits {
     float swish_amp;
     float glide_ratio;
     uint8_t school;
+    float life_min;
+    float life_max;
 };
 
 /*
  * 函数名称：GetSpeciesTraits
  * 输入参数：id，鱼类素材 ID
- * 返回参数：品种的速度、尾鳍、滑行和群游参数
- * 功能介绍：集中维护品种之间的运动差异
+ * 返回参数：品种的速度、尾鳍、滑行、群游与寿命参数
+ * 功能介绍：集中维护品种之间的运动与寿命差异（约 1~2 分钟）
  * 使用说明：鱼群初始化、模拟和绘制使用同一份参数
  */
 SpeciesTraits GetSpeciesTraits(assets::AssetId id)
@@ -107,23 +109,23 @@ SpeciesTraits GetSpeciesTraits(assets::AssetId id)
     using assets::AssetId;
     switch (id)
     {
-        case AssetId::kFishBoxfish:           return {13, 26, true,  2.2f, 0.10f, 0.24f, 0};
-        case AssetId::kFishCardinalfish:      return {14, 29, true,  2.8f, 0.13f, 0.34f, 2};
-        case AssetId::kFishFlameHawkfish:     return {15, 29, true,  2.5f, 0.12f, 0.22f, 0};
-        case AssetId::kFishDiscus:            return {16, 31, true,  1.8f, 0.08f, 0.20f, 0};
-        case AssetId::kFishPurpleFirefish:    return {17, 32, true,  3.6f, 0.16f, 0.38f, 1};
-        case AssetId::kFishAngelfish:        return {17, 33, true,  1.8f, 0.08f, 0.20f, 0};
-        case AssetId::kFishGoldfish:         return {19, 36, false, 2.6f, 0.13f, 0.30f, 1};
-        case AssetId::kFishRoyalGramma:      return {20, 37, true,  3.1f, 0.13f, 0.32f, 1};
-        case AssetId::kFishClownfish:        return {23, 45, false, 3.2f, 0.14f, 0.28f, 1};
-        case AssetId::kFishEmperorAngelfish: return {25, 44, false, 1.8f, 0.08f, 0.20f, 0};
-        case AssetId::kFishButterflyfish:    return {25, 46, true,  1.8f, 0.08f, 0.23f, 1};
-        case AssetId::kFishCorydoras:        return {22, 42, false, 3.0f, 0.13f, 0.30f, 1};
-        case AssetId::kFishYellowTang:       return {34, 60, false, 3.2f, 0.13f, 0.45f, 1};
-        case AssetId::kFishGuppy:            return {36, 66, false, 4.5f, 0.16f, 0.40f, 2};
-        case AssetId::kFishBlueTang:         return {42, 76, false, 3.2f, 0.15f, 0.45f, 2};
-        case AssetId::kFishNeonTetra:        return {45, 80, false, 4.5f, 0.16f, 0.45f, 2};
-        default:                            return {26, 50, false, 3.0f, 0.14f, 0.30f, 1};
+        case AssetId::kFishBoxfish:           return {13, 26, true,  2.2f, 0.10f, 0.24f, 0,  82.0f, 112.0f};
+        case AssetId::kFishCardinalfish:      return {14, 29, true,  2.8f, 0.13f, 0.34f, 2,  68.0f,  95.0f};
+        case AssetId::kFishFlameHawkfish:     return {15, 29, true,  2.5f, 0.12f, 0.22f, 0,  75.0f, 102.0f};
+        case AssetId::kFishDiscus:            return {16, 31, true,  1.8f, 0.08f, 0.20f, 0,  96.0f, 124.0f};
+        case AssetId::kFishPurpleFirefish:    return {17, 32, true,  3.6f, 0.16f, 0.38f, 1,  62.0f,  88.0f};
+        case AssetId::kFishAngelfish:        return {17, 33, true,  1.8f, 0.08f, 0.20f, 0,  92.0f, 120.0f};
+        case AssetId::kFishGoldfish:         return {19, 36, false, 2.6f, 0.13f, 0.30f, 1,  90.0f, 118.0f};
+        case AssetId::kFishRoyalGramma:      return {20, 37, true,  3.1f, 0.13f, 0.32f, 1,  65.0f,  92.0f};
+        case AssetId::kFishClownfish:        return {23, 45, false, 3.2f, 0.14f, 0.28f, 1,  78.0f, 106.0f};
+        case AssetId::kFishEmperorAngelfish: return {25, 44, false, 1.8f, 0.08f, 0.20f, 0, 100.0f, 128.0f};
+        case AssetId::kFishButterflyfish:    return {25, 46, true,  1.8f, 0.08f, 0.23f, 1,  80.0f, 108.0f};
+        case AssetId::kFishCorydoras:        return {22, 42, false, 3.0f, 0.13f, 0.30f, 1,  72.0f,  98.0f};
+        case AssetId::kFishYellowTang:       return {34, 60, false, 3.2f, 0.13f, 0.45f, 1,  95.0f, 122.0f};
+        case AssetId::kFishGuppy:            return {36, 66, false, 4.5f, 0.16f, 0.40f, 2,  58.0f,  82.0f};
+        case AssetId::kFishBlueTang:         return {42, 76, false, 3.2f, 0.15f, 0.45f, 2,  98.0f, 125.0f};
+        case AssetId::kFishNeonTetra:        return {45, 80, false, 4.5f, 0.16f, 0.45f, 2,  55.0f,  78.0f};
+        default:                            return {26, 50, false, 3.0f, 0.14f, 0.30f, 1,  75.0f, 105.0f};
     }
 }
 
@@ -305,6 +307,7 @@ bool RealisticTank::Init(int width, int height) {
     shark_.cooldown_sec = SharkCooldown();
     replenishing_ = false;
     replenish_timer_ = 0.0f;
+    ambient_spawn_timer_ = RandF(2.2f, 4.0f);
     benthic_refresh_timer_ = RandF(18.0f, 30.0f);
 
     // 鲸鲨母子：开机后 10~15 秒首次优雅现身，之后每随机 28~55 秒游过一次
@@ -371,6 +374,7 @@ void RealisticTank::NextBiome() {
     for (auto& flash : flashes_) flash.active = false;
     for (auto& pellet : food_) pellet.active = false;
     replenishing_ = false;
+    ambient_spawn_timer_ = RandF(2.2f, 4.0f);
     ESP_LOGI(kTag, "Switched 3D biome -> %s (Fish=%d, Benthic=%d)",
              CurrentBiomeName(), EdibleFishCount(), BenthicCount());
 }
@@ -581,12 +585,13 @@ void RealisticTank::PopulateInitialEcosystem() {
     wake_bubble_cooldown_ = 0.0f;
     wake_surface_pulses_ = 0;
 
-    // 1. 各鱼种先在画面内出现一条，其余鱼随机散布在含左右延展区的水域。
+    // 1. 初始开缸 30 条鱼：各鱼种先在画面内保底一条，其余完全随机抽取散布，后续随寿命新老交替。
     const auto species = EdibleFishSpecies(biome_);
     for (const auto id : species) {
+        if (EdibleFishCount() >= kInitialEdibleFish) break;
         SpawnEdibleFish(id, FishSpawn::kVisible);
     }
-    for (size_t i = species.size(); i < kMaxEdibleFish; ++i) {
+    for (int i = EdibleFishCount(); i < kInitialEdibleFish; ++i) {
         SpawnEdibleFish(PickEdibleFishAsset(), FishSpawn::kScattered);
     }
 
@@ -641,9 +646,14 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     const float max_wy = f.is_bottom ? -36.0f : 72.0f;
     f.wy = RandF(min_wy, max_wy);
 
+    // 严格按当前深度下鱼体真实世界半宽 + 离屏安全边放置，确保从鱼缸外侧缓缓游入，绝不凭空出现。
     const float half_vis_x = (width_ * 0.5f) * (f.wz / kFocalLen);
     if (spawn == FishSpawn::kFromEdge) {
-        f.wx = f.facing_right ? (-half_vis_x - 36.0f) : (half_vis_x + 36.0f);
+        const auto* asset = assets::AssetStore::GetInstance().Get(f.asset_id);
+        const float sprite_w = asset ? static_cast<float>(asset->width + 2) : 42.0f;
+        const float half_body = sprite_w * 0.5f * kSpriteProjectionScale * f.base_scale;
+        const float edge_offset = half_vis_x + half_body + 10.0f * (f.wz / kFocalLen);
+        f.wx = f.facing_right ? -edge_offset : edge_offset;
     } else {
         const float extent = half_vis_x * (spawn == FishSpawn::kVisible ? 0.78f : 1.25f);
         f.wx = RandF(-extent, extent);
@@ -662,6 +672,10 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     f.bob_phase = RandF(0.0f, 6.2831853f);
     f.panic_timer = 0.0f;
     f.bubble_timer = RandF(5.0f, 15.0f);
+    // 分品种差异化寿命(约 1~2 分钟)；初始缸内鱼赋予随机初始年龄以便自然错峰更替，新游入鱼从 0 岁开始。
+    f.max_life_sec = RandF(traits.life_min, traits.life_max);
+    f.life_sec = (spawn == FishSpawn::kFromEdge) ? 0.0f : RandF(0.0f, f.max_life_sec * 0.72f);
+    f.leaving = false;
     PickNewSwimmerTarget(f);
     return true;
 }
@@ -740,11 +754,17 @@ void RealisticTank::TurnFishOutsideView(Swimmer& fish) const {
     const float view_edge = (width_ * 0.5f + 6.0f) * (fish.wz / kFocalLen);
     if (forward_x < view_edge) return;
 
-    // 投影尺寸和屏幕边界转换到同一世界坐标，等整个贴图离开后再改变朝向。
+    // 投影尺寸和屏幕边界转换到同一世界坐标，等整个贴图离开后再处理：
+    // 若该鱼寿命到期正在离场，则在鱼缸外静默回收（避免屏内凭空消失）；否则折返游回。
     const auto* asset = assets::AssetStore::GetInstance().Get(fish.asset_id);
     const float sprite_width = asset ? asset->width + 1.0f : 41.0f;
     const float half_body = sprite_width * 0.5f * kSpriteProjectionScale * fish.base_scale;
     if (forward_x < view_edge + half_body) return;
+
+    if (fish.leaving) {
+        fish.active = false;
+        return;
+    }
 
     fish.facing_right = !fish.facing_right;
     fish.turn_side = fish.facing_right ? 1.0f : -1.0f;
@@ -761,7 +781,7 @@ void RealisticTank::TurnFishOutsideView(Swimmer& fish) const {
  */
 void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
 {
-    if (fish.turn_timer > 0.0f || fish.turn_cooldown > 0.0f || fish.panic_timer > 0.0f) return;
+    if (fish.leaving || fish.turn_timer > 0.0f || fish.turn_cooldown > 0.0f || fish.panic_timer > 0.0f) return;
     const auto* asset = assets::AssetStore::GetInstance().Get(fish.asset_id);
     if (!asset) return;
     const auto p = Project3D(fish.wx, fish.wy, fish.wz);
@@ -1528,7 +1548,7 @@ int RealisticTank::FindSharkTarget(const WorldPoint& mouth) const
     for (int i = 0; i < kMaxSwimmers; ++i)
     {
         const auto& f = swimmers_[i];
-        if (!f.active || !f.is_edible_fish || f.being_eaten) continue;
+        if (!f.active || !f.is_edible_fish || f.being_eaten || f.leaving) continue;
         const float dx = (f.wx - mouth.x) * shark_.turn_side;
         const float dy = f.wy - mouth.y;
         const float dz = f.wz - mouth.z;
@@ -1726,7 +1746,7 @@ void RealisticTank::OnTouch(int x, int y) {
 
     // 投食后让附近鱼群从悬停/巡航迅速响应，错落掉头聚集抢食（若正在躲避鲨鱼则优先逃命）。
     for (auto& f : swimmers_) {
-        if (!f.active || f.being_eaten || f.is_jelly) continue;
+        if (!f.active || f.being_eaten || f.is_jelly || f.leaving) continue;
         if (f.panic_timer > 0.0f || f.shark_alert > 0.55f) continue;
         if (f.cur_speed_mult < 1.15f) {
             f.cur_speed_mult = RandF(1.20f, 1.48f);
@@ -2134,7 +2154,7 @@ void RealisticTank::Update(float dt_sec) {
     }
 
     if (replenishing_) {
-        if (cur_fish >= kMaxEdibleFish) {
+        if (cur_fish >= kInitialEdibleFish) {
             replenishing_ = false;
             ESP_LOGI(kTag, "Replenish complete: reached %d edible fish!", cur_fish);
         } else {
@@ -2144,8 +2164,24 @@ void RealisticTank::Update(float dt_sec) {
                 if (SpawnEdibleFish(PickEdibleFishAsset(), FishSpawn::kFromEdge)) {
                     const int now_cnt = EdibleFishCount();
                     ESP_LOGI(kTag, "Replenished +1 fish (now %d/%d)", now_cnt, kMaxEdibleFish);
-                    if (now_cnt >= kMaxEdibleFish) replenishing_ = false;
+                    if (now_cnt >= kInitialEdibleFish) replenishing_ = false;
                 }
+            }
+        }
+    } else if (cur_fish < kMaxEdibleFish) {
+        // 常态生态新老更替：一边老鱼寿终游出缸外，一边随机抽取鱼种从鱼缸外侧游入，动态维持 28~40 条上限。
+        ambient_spawn_timer_ -= dt_sec;
+        if (ambient_spawn_timer_ <= 0.0f) {
+            int now_cnt = cur_fish;
+            if (SpawnEdibleFish(PickEdibleFishAsset(), FishSpawn::kFromEdge)) {
+                now_cnt = EdibleFishCount();
+            }
+            if (now_cnt < 28) {
+                ambient_spawn_timer_ = RandF(1.5f, 2.6f);
+            } else if (now_cnt < 36) {
+                ambient_spawn_timer_ = RandF(2.2f, 4.2f);
+            } else {
+                ambient_spawn_timer_ = RandF(3.8f, 6.2f);
             }
         }
     }
@@ -2200,6 +2236,14 @@ void RealisticTank::Update(float dt_sec) {
             UpdateFishPose(f, dt_sec);
             continue;
         }
+        // 鱼群独立寿命计时：到期后不原地消失，转为离场状态沿当前朝向优雅游出鱼缸外再回收。
+        if (f.is_edible_fish) {
+            f.life_sec += dt_sec;
+            if (!f.leaving && f.life_sec >= f.max_life_sec) {
+                f.leaving = true;
+                f.seeking_food = false;
+            }
+        }
         f.turn_cooldown -= dt_sec;
         // 惊吓逃离阶段：高速滑行逃出一段距离，前 0.9s 保持强爆发冲刺，随后平缓减速过渡回巡航
         if (f.panic_timer > 0.0f) {
@@ -2249,10 +2293,16 @@ void RealisticTank::Update(float dt_sec) {
             if (f.panic_timer <= 0.0f) {
                 // 每条鱼独立的随机变速心情：偶尔原地悬停观察、慢悠悠滑行、或轻快小窜一段
                 f.mood_timer -= dt_sec;
-                const bool may_turn = f.is_edible_fish && f.turn_timer <= 0.0f && f.turn_cooldown <= 0.0f;
+                const bool may_turn = f.is_edible_fish && !f.leaving && f.turn_timer <= 0.0f && f.turn_cooldown <= 0.0f;
                 bool turn_requested = may_turn && f.mood_timer <= 0.0f && f.cur_speed_mult < 0.4f &&
                                       (esp_random() % 4 == 0);
-                if (f.mood_timer <= 0.0f) {
+                if (f.leaving) {
+                    // 寿终离场鱼保持平稳向前游出最近朝向的缸外边缘，不再悬停或折返。
+                    if (f.cur_speed_mult < 0.90f) f.cur_speed_mult = RandF(0.92f, 1.12f);
+                    dx = direction * 180.0f;
+                    dy = 0.0f;
+                    dz = 0.0f;
+                } else if (f.mood_timer <= 0.0f) {
                     const bool hover_prone = GetSpeciesTraits(f.asset_id).hover_prone;
                     const uint32_t roll = esp_random() % 100;
                     if (roll < (hover_prone ? 36U : 16U)) {
@@ -2275,7 +2325,7 @@ void RealisticTank::Update(float dt_sec) {
                 int food_idx = -1;
                 f.seeking_food = false;
                 f.food_aim_pitch = 0.0f;
-                if (has_food && f.shark_alert < 0.55f) {
+                if (has_food && !f.leaving && f.shark_alert < 0.55f) {
                     float best_score = 220.0f * 220.0f;
                     const float mouth_x = f.wx + direction * 10.0f;
                     for (int p_idx = 0; p_idx < kMaxFoodPellets; ++p_idx) {
@@ -2324,7 +2374,7 @@ void RealisticTank::Update(float dt_sec) {
                 if (f.is_edible_fish) UpdateFishPropulsion(f, requested_speed, dt_sec);
                 const float eff_speed = f.is_edible_fish ? f.propulsion_speed : requested_speed;
                 const bool behind = !shark_present || (f.wx - shark_.wx) * shark_.turn_side < 0.0f;
-                const uint8_t school = f.is_edible_fish ? traits.school : 0;
+                const uint8_t school = (f.is_edible_fish && !f.leaving) ? traits.school : 0;
                 const float extra_cohesion = school == 2
                     ? std::max(f.shark_alert * 0.12f, behind && f.regroup_timer > 0.0f ? 0.20f : 0.0f)
                     : 0.0f;

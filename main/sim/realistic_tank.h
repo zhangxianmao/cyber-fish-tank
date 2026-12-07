@@ -36,6 +36,7 @@ public:
     void NextBiome();
 
     int EdibleFishCount() const;
+    static constexpr int MaxEdibleFish() { return kMaxEdibleFish; }
     int BenthicCount() const;
     bool IsReplenishing() const { return replenishing_; }
     bool IsSharkActive() const { return shark_.state != SharkState::kHidden; }
@@ -139,6 +140,9 @@ private:
         float panic_spread_timer = 0.0f;
         uint8_t panic_depth = 2;
         float bubble_timer = 6.0f;
+        float life_sec = 0.0f;
+        float max_life_sec = 90.0f;
+        bool leaving = false;
         float wake_previous_speed = -1.0f;
         float wake_accel = 0.0f;
         float wake_cooldown = 0.0f;
@@ -319,8 +323,10 @@ private:
         float wz;
     };
 
-    static constexpr int kMaxEdibleFish = 50;
-    static constexpr int kMaxSwimmers = 54;
+    // 初始 30 条鱼，上限 40 条（一边寿终离场一边随机边缘刷新；<=15 条触发加速补鱼）+ 预留 4 个非鱼槽位
+    static constexpr int kInitialEdibleFish = 30;
+    static constexpr int kMaxEdibleFish = 40;
+    static constexpr int kMaxSwimmers = 44;
     static constexpr int kMaxBenthic = 8;
     static constexpr int kMaxPlants = 8;
     static constexpr int kMaxRenderItems = kMaxSwimmers + kMaxBenthic + kMaxPlants + 3;
@@ -437,6 +443,7 @@ private:
 
     bool replenishing_ = false;
     float replenish_timer_ = 0.0f;
+    float ambient_spawn_timer_ = 3.0f;
 
     Bubble bubbles_[kMaxBubbles] = {};
     BubbleSprite bubble_sprites_[4] = {};

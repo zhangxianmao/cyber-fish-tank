@@ -158,14 +158,14 @@ void TankApp::RunLoop()
             ESP_LOGI(kTag,
                      "FPS %.1f | CPU0 upd=%.2f draw=%.2f wait=%.2f bg_wait=%.2f ms "
                      "| CPU1 total=%.2f diff=%.2f pack=%.2f dma_wait=%.2f ms frames=%u "
-                     "| dirty=%.1f%% | Biome:%s Fish:%d/50 Benthic:%d Shark:%s (%u/%u frames) "
+                     "| dirty=%.1f%% | Biome:%s Fish:%d/%d Benthic:%d Shark:%s (%u/%u frames) "
                      "Replenish:%s | internal_free=%u B | stk(r1/fl/tc)=%u/%u/%u B",
                      fps, update_accum_us * cpu0_ms, draw_accum_us * cpu0_ms,
                      submit_wait_accum_us * cpu0_ms, background_wait_accum_us * cpu0_ms,
                      flush.total_us * cpu1_ms,
                      flush.diff_us * cpu1_ms, flush.pack_us * cpu1_ms, flush.dma_wait_us * cpu1_ms,
                      static_cast<unsigned>(flush.frames), dirty_pct, tank_.CurrentBiomeName(),
-                     tank_.EdibleFishCount(), tank_.BenthicCount(),
+                     tank_.EdibleFishCount(), sim::RealisticTank::MaxEdibleFish(), tank_.BenthicCount(),
                      tank_.IsSharkActive() ? "HUNT" : "idle",
                      static_cast<unsigned>(shark_frame_count), static_cast<unsigned>(frame_count),
                      tank_.IsReplenishing() ? "ON" : "off",

@@ -127,6 +127,7 @@ private:
         float turn_angle = 0.0f;  // 0..pi, shared by trajectory and sprite views
         float turn_entry_width = 1.0f;
         bool turn_use_views = false;
+        bool turned_in_view = false;  // 单次进入屏幕仅允许屏内翻转一次，游出屏幕外后才重置
         float turn_depth_velocity = 0.0f;
         float turn_depth_direction = 1.0f;
         bool facing_right = true;

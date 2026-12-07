@@ -768,6 +768,7 @@ void RealisticTank::TurnFishOutsideView(Swimmer& fish) const {
 
     fish.facing_right = !fish.facing_right;
     fish.turn_side = fish.facing_right ? 1.0f : -1.0f;
+    fish.turned_in_view = false;  // 彻底游出屏幕外折返后，才允许下一次入屏再次翻转一次
     fish.vx = -fish.vx;
     PickNewSwimmerTarget(fish);
 }
@@ -776,12 +777,13 @@ void RealisticTank::TurnFishOutsideView(Swimmer& fish) const {
  * 函数名称：RealisticTank::TryStartFishTurn
  * 输入参数：fish，候选鱼；shark_head_on，鲨鱼是否从前方接近
  * 返回参数：无
- * 功能介绍：在整条鱼可见且有转向空间时启动连续掉头
+ * 功能介绍：在整条鱼可见且有转向空间时启动连续掉头（每次入屏最多翻转一次）
  * 使用说明：普通鱼悬停结束或遇到迎面目标时调用
  */
 void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
 {
-    if (fish.leaving || fish.turn_timer > 0.0f || fish.turn_cooldown > 0.0f || fish.panic_timer > 0.0f) return;
+    if (fish.leaving || fish.turned_in_view || fish.turn_timer > 0.0f ||
+        fish.turn_cooldown > 0.0f || fish.panic_timer > 0.0f) return;
     const auto* asset = assets::AssetStore::GetInstance().Get(fish.asset_id);
     if (!asset) return;
     const auto p = Project3D(fish.wx, fish.wy, fish.wz);
@@ -794,6 +796,7 @@ void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
     const float size = std::clamp((asset->width * fish.base_scale - 20.0f) / 26.0f, 0.0f, 1.0f);
     fish.turn_duration = std::lerp(tuning::kTurnMinSec, tuning::kTurnMaxSec, size);
     fish.turn_timer = fish.turn_duration;
+    fish.turned_in_view = true;
     fish.turn_cooldown = fish.turn_duration + RandF(2.4f, 5.0f);
     fish.turn_origin = fish.facing_right ? 1.0f : -1.0f;
     fish.turn_speed = std::max(std::fabs(fish.vx), kMinFishForwardSpeed);
@@ -2296,7 +2299,8 @@ void RealisticTank::Update(float dt_sec) {
             if (f.panic_timer <= 0.0f) {
                 // 每条鱼独立的随机变速心情：偶尔原地悬停观察、慢悠悠滑行、或轻快小窜一段
                 f.mood_timer -= dt_sec;
-                const bool may_turn = f.is_edible_fish && !f.leaving && f.turn_timer <= 0.0f && f.turn_cooldown <= 0.0f;
+                const bool may_turn = f.is_edible_fish && !f.leaving && !f.turned_in_view &&
+                                      f.turn_timer <= 0.0f && f.turn_cooldown <= 0.0f;
                 bool turn_requested = may_turn && f.mood_timer <= 0.0f && f.cur_speed_mult < 0.4f &&
                                       (esp_random() % 4 == 0);
                 if (f.leaving) {

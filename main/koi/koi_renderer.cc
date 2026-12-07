@@ -1,4 +1,5 @@
 #include "koi_renderer.h"
+#include "koi_generated_profiles.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,10 +25,57 @@ constexpr uint16_t kSpeciesFinTint[8] = {
     gfx::Rgb565(138, 118, 88),   // 7 金鳞墨鲤：古铜烟灰
 };
 
-// 沿脊柱 10 节点的暂态半宽（Commit 2 将替换为贴图测量表 + 16 点插值）
-constexpr float kNodeHalfV[kSpineNodes] = {
-    10.5f, 14.5f, 17.5f, 18.0f, 17.0f, 14.5f, 11.5f, 13.0f, 16.0f, 18.0f,
-};
+constexpr int kRenderNodes = kMeasuredProfileNodes;  // 16 点 Catmull-Rom 加密脊柱
+
+// 沿物理脊柱执行 Catmull-Rom 样条插值加密，彻底消除大角度弯曲时的折角与贴图撕裂
+inline void BuildCatmullRomSpine(const KoiFish& fish, float* rx, float* ry) {
+    auto eval_pt = [&](int idx, float& ox, float& oy) {
+        if (idx < 0) {
+            ox = 2.0f * fish.render_x[0] - fish.render_x[1];
+            oy = 2.0f * fish.render_y[0] - fish.render_y[1];
+        } else if (idx >= kSpineNodes) {
+            ox = 2.0f * fish.render_x[kSpineNodes - 1] - fish.render_x[kSpineNodes - 2];
+            oy = 2.0f * fish.render_y[kSpineNodes - 1] - fish.render_y[kSpineNodes - 2];
+        } else {
+            ox = fish.render_x[idx];
+            oy = fish.render_y[idx];
+        }
+    };
+
+    rx[0] = fish.render_x[0];
+    ry[0] = fish.render_y[0];
+    rx[kRenderNodes - 1] = fish.render_x[kSpineNodes - 1];
+    ry[kRenderNodes - 1] = fish.render_y[kSpineNodes - 1];
+
+    const float step = static_cast<float>(kSpineNodes - 1) / static_cast<float>(kRenderNodes - 1);
+    for (int i = 1; i < kRenderNodes - 1; ++i) {
+        const float pos = static_cast<float>(i) * step;
+        const int seg = std::min(kSpineNodes - 2, static_cast<int>(pos));
+        const float t = pos - static_cast<float>(seg);
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+
+        float x0, y0, x1, y1, x2, y2, x3, y3;
+        eval_pt(seg - 1, x0, y0);
+        eval_pt(seg, x1, y1);
+        eval_pt(seg + 1, x2, y2);
+        eval_pt(seg + 2, x3, y3);
+
+        rx[i] = 0.5f * ((2.0f * x1) + (-x0 + x2) * t +
+                        (2.0f * x0 - 5.0f * x1 + 4.0f * x2 - x3) * t2 +
+                        (-x0 + 3.0f * x1 - 3.0f * x2 + x3) * t3);
+        ry[i] = 0.5f * ((2.0f * y1) + (-y0 + y2) * t +
+                        (2.0f * y0 - 5.0f * y1 + 4.0f * y2 - y3) * t2 +
+                        (-y0 + 3.0f * y1 - 3.0f * y2 + y3) * t3);
+    }
+}
+
+inline float SampleMeasuredHalfWidth(int species, float s_arc) {
+    const float fidx = std::clamp(s_arc, 0.0f, 1.0f) * static_cast<float>(kRenderNodes - 1);
+    const int i0 = std::min(kRenderNodes - 2, static_cast<int>(fidx));
+    const float frac = fidx - static_cast<float>(i0);
+    return kSpeciesHalfV[species][i0] * (1.0f - frac) + kSpeciesHalfV[species][i0 + 1] * frac;
+}
 
 struct TriVertex {
     float x;
@@ -348,22 +396,36 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
 
     const float eff_scale = fish.scale * (1.0f - fish.depth * 0.13f);
 
-    // 预计算每个脊柱节点的单位切向与法向
-    float nx[kSpineNodes];
-    float ny[kSpineNodes];
-    for (int i = 0; i < kSpineNodes; ++i) {
+    // 0. 16 点 Catmull-Rom 加密脊柱 + 累计弧长参数化
+    float rx[kRenderNodes];
+    float ry[kRenderNodes];
+    BuildCatmullRomSpine(fish, rx, ry);
+
+    float arc[kRenderNodes];
+    arc[0] = 0.0f;
+    for (int i = 1; i < kRenderNodes; ++i) {
+        const float dx = rx[i] - rx[i - 1];
+        const float dy = ry[i] - ry[i - 1];
+        arc[i] = arc[i - 1] + std::sqrtf(dx * dx + dy * dy);
+    }
+    const float inv_total_arc = 1.0f / std::max(1.0f, arc[kRenderNodes - 1]);
+
+    // 预计算每个加密节点的单位法向
+    float nx[kRenderNodes];
+    float ny[kRenderNodes];
+    for (int i = 0; i < kRenderNodes; ++i) {
         float tx = 0.0f;
         float ty = 0.0f;
         if (i > 0) {
-            const float dx = fish.render_x[i - 1] - fish.render_x[i];
-            const float dy = fish.render_y[i - 1] - fish.render_y[i];
+            const float dx = rx[i - 1] - rx[i];
+            const float dy = ry[i - 1] - ry[i];
             const float inv = 1.0f / std::max(0.01f, std::sqrtf(dx * dx + dy * dy));
             tx += dx * inv;
             ty += dy * inv;
         }
-        if (i < kSpineNodes - 1) {
-            const float dx = fish.render_x[i] - fish.render_x[i + 1];
-            const float dy = fish.render_y[i] - fish.render_y[i + 1];
+        if (i < kRenderNodes - 1) {
+            const float dx = rx[i] - rx[i + 1];
+            const float dy = ry[i] - ry[i + 1];
             const float inv = 1.0f / std::max(0.01f, std::sqrtf(dx * dx + dy * dy));
             tx += dx * inv;
             ty += dy * inv;
@@ -377,20 +439,26 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
 
     const float sw_f = static_cast<float>(sprite->width - 1);
     const float mid_v = static_cast<float>(sprite->height) * 0.5f;
-    TriVertex top_v[kSpineNodes];
-    TriVertex bot_v[kSpineNodes];
-    for (int i = 0; i < kSpineNodes; ++i) {
-        const float u = sw_f * (1.0f - static_cast<float>(i) / static_cast<float>(kSpineNodes - 1));
-        const float hv = kNodeHalfV[i];
+    const float tail_foreshorten = 0.14f * std::fabs(gfx::FastSin(fish.wave_phase - 5.85f - 0.48f));
+    TriVertex top_v[kRenderNodes];
+    TriVertex bot_v[kRenderNodes];
+    for (int i = 0; i < kRenderNodes; ++i) {
+        const float s_arc = arc[i] * inv_total_arc;
+        const float u = sw_f * (1.0f - s_arc);
+        float hv = SampleMeasuredHalfWidth(species, s_arc);
+        if (s_arc > 0.80f) {
+            const float tail_w = std::clamp((s_arc - 0.80f) * 5.0f, 0.0f, 1.0f);
+            hv *= (1.0f - tail_w * tail_foreshorten);
+        }
         const float hw = hv * eff_scale;
-        top_v[i] = {fish.render_x[i] - nx[i] * hw, fish.render_y[i] - ny[i] * hw, u, mid_v - hv};
-        bot_v[i] = {fish.render_x[i] + nx[i] * hw, fish.render_y[i] + ny[i] * hw, u, mid_v + hv};
+        top_v[i] = {rx[i] - nx[i] * hw, ry[i] - ny[i] * hw, u, mid_v - hv};
+        bot_v[i] = {rx[i] + nx[i] * hw, ry[i] + ny[i] * hw, u, mid_v + hv};
     }
 
     uint16_t* dst = canvas.data();
     const int dst_w = canvas.width();
 
-    // 1. 真实连贯弯曲鱼身剪影阴影（收紧偏移至 2.2~7.0 px，避免“浮在空中”的悬浮错觉，呈现沉在水体中的纵深感）
+    // 1. 真实连贯弯曲鱼身剪影阴影（15 段无缝网格，呈现沉在水体中的纵深感）
     const float sh_off = 2.2f + (1.0f - fish.depth) * 4.8f;
     const float sh_dx = sh_off * 0.72f;
     const float sh_dy = sh_off * 0.90f;
@@ -398,7 +466,7 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
     const uint32_t shadow_strength = static_cast<uint32_t>(
         std::clamp(11.5f * (1.0f - fish.depth * 0.55f), 3.0f, 12.0f));
 
-    for (int s = 0; s < kSpineNodes - 1; ++s) {
+    for (int s = 0; s < kRenderNodes - 1; ++s) {
         TriVertex sa = top_v[s];
         TriVertex sb = bot_v[s];
         TriVertex sc = bot_v[s + 1];
@@ -431,31 +499,32 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
     const auto* pond_bg_asset = store.Get(KoiAssetId::kPondBg);
     const uint16_t* pond_bg_px = pond_bg_asset ? pond_bg_asset->rgb565 : nullptr;
 
-    // 2. 独立双胸鳍（画在躯干下方，从肩部两侧优雅划水）
+    // 2. 独立双胸鳍（根部位于约 0.22 L 处的局部切线位置，贴图内原静态胸鳍已剥离）
     if (const auto* fin = store.Get(KoiAssetId::kPectoralFin)) {
-        const float sx = fish.render_x[1] * 0.58f + fish.render_x[2] * 0.42f;
-        const float sy = fish.render_y[1] * 0.58f + fish.render_y[2] * 0.42f;
-        const float body_ang = std::atan2f(fish.render_y[0] - fish.render_y[2],
-                                           fish.render_x[0] - fish.render_x[2]);
+        const float sx = rx[3] * 0.70f + rx[4] * 0.30f;
+        const float sy = ry[3] * 0.70f + ry[4] * 0.30f;
+        const float fin_nx = nx[3] * 0.70f + nx[4] * 0.30f;
+        const float fin_ny = ny[3] * 0.70f + ny[4] * 0.30f;
+        const float body_ang = std::atan2f(ry[2] - ry[4], rx[2] - rx[4]);
         const float row_wave = gfx::FastSin(fish.fin_phase) * 0.18f;
         const float turn_bias = std::clamp(fish.turn_rate * 0.15f, -0.16f, 0.16f);
-        const float shoulder_off = 5.6f * eff_scale;
-        const float fin_scale = eff_scale * 0.86f;
+        const float shoulder_off = 5.2f * eff_scale;
+        const float fin_scale = eff_scale * 0.88f;
         const uint8_t fin_alpha = static_cast<uint8_t>(192 - static_cast<int>(fish.depth * 68.0f));
         const uint16_t fin_tint = kSpeciesFinTint[species];
 
         BlitPectoralFin(canvas, *fin,
-                        sx + nx[2] * shoulder_off, sy + ny[2] * shoulder_off,
+                        sx + fin_nx * shoulder_off, sy + fin_ny * shoulder_off,
                         body_ang + row_wave - turn_bias, fin_scale, false,
                         fin_tint, haze_exp, haze_w, fin_alpha, clip_y0, clip_y1);
         BlitPectoralFin(canvas, *fin,
-                        sx - nx[2] * shoulder_off, sy - ny[2] * shoulder_off,
+                        sx - fin_nx * shoulder_off, sy - fin_ny * shoulder_off,
                         body_ang - row_wave - turn_bias, fin_scale, true,
                         fin_tint, haze_exp, haze_w, fin_alpha, clip_y0, clip_y1);
     }
 
-    // 3. 7 段无缝脊柱弯曲躯干（零白边 + 菲涅尔水面覆膜真实沉水感）
-    for (int s = 0; s < kSpineNodes - 1; ++s) {
+    // 3. 15 段无缝加密脊柱弯曲躯干（零白边 + 菲涅尔水面覆膜真实沉水感）
+    for (int s = 0; s < kRenderNodes - 1; ++s) {
         const auto& a = top_v[s];
         const auto& b = bot_v[s];
         const auto& c = bot_v[s + 1];

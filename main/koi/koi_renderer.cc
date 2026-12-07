@@ -489,9 +489,11 @@ void RenderKoiBand(gfx::Canvas& canvas, const KoiFish& fish, const KoiAssetStore
                                    clip_y0, clip_y1);
     }
 
-    // 深水层墨青水雾参数 + 表层水面菲涅尔反光覆膜权重：
-    // 即使是最浅层巡游的锦鲤（depth ~ 0.16）也保有至少 8% 水下浸润与 12%+ 水面天光覆膜，彻底消除“浮在水面上”的贴纸感！
-    const float haze_t = std::clamp(0.06f + fish.depth * 0.16f + fish.depth * fish.depth * 0.52f, 0.06f, 0.64f);
+    // 深水层墨青水雾参数（按局部池深调制：浅滩卵石区鱼色更清透亮丽，池心深水更幽暗温润）+ 表层菲涅尔反光覆膜
+    const float local_pond_depth = store.SamplePondDepth(rx[7], ry[7]);
+    const float depth_clarity = 0.52f + 0.48f * local_pond_depth;
+    const float haze_t = std::clamp((0.06f + fish.depth * 0.16f + fish.depth * fish.depth * 0.52f) * depth_clarity,
+                                    0.04f, 0.64f);
     const uint32_t haze_w = static_cast<uint32_t>(haze_t * 32.0f + 0.5f);
     const uint32_t haze_exp = gfx::detail::ExpandRgb565(kDeepPondHazeColor);
     // 浅层鱼受表层水镜覆膜约 3~4/32 (~10~13%)，越深越受水体遮蔽覆膜增至 6~7/32 (~20%)

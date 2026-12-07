@@ -31,10 +31,11 @@ public:
 
 private:
     static constexpr int kMaxKoi = 12;
-    static constexpr int kInitialKoi = 10;
+    static constexpr int kInitialKoi = 8;
     static constexpr int kMaxPellets = 18;
     static constexpr int kMaxRipples = 20;
     static constexpr int kMaxLeaves = 3;
+    static constexpr int kMaxLotus = 6;
     static constexpr int kMaxSparkles = 20;
 
     struct Pellet {
@@ -60,14 +61,19 @@ private:
     };
 
     struct FloatingLotus {
+        bool active = false;
         KoiAssetId asset = KoiAssetId::kLotusLarge;
         float base_x = 0.0f;
         float base_y = 0.0f;
         float x = 0.0f;
         float y = 0.0f;
         float rot = 0.0f;
+        float base_rot = 0.0f;
         float scale = 1.0f;
         float phase = 0.0f;
+        float freq = 0.09f;
+        float kick_amp = 0.0f;
+        float kick_phase = 0.0f;
     };
 
     struct DriftingLeaf {
@@ -101,11 +107,11 @@ private:
     };
 
     void SpawnInitialKoi();
-    void RespawnKoiFromEdge(KoiFish& f);
+    void InitLotusCove();
     void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
-    void PickOpenWaterPoint(float& out_x, float& out_y, uint8_t min_openness = 90) const;
+    void PickOpenWaterPoint(float& out_x, float& out_y, float min_shore_dist = 16.0f) const;
 
     void RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_y1) const;
     void RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
@@ -124,6 +130,7 @@ private:
     KoiFish koi_[kMaxKoi] = {};
     Pellet pellets_[kMaxPellets] = {};
     Ripple ripples_[kMaxRipples] = {};
+    FloatingLotus lotus_[kMaxLotus] = {};
     DriftingLeaf leaves_[kMaxLeaves] = {};
     Sparkle sparkles_[kMaxSparkles] = {};
 

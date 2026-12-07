@@ -104,13 +104,18 @@ inline uint32_t SampleFishColor(const Color* row, const FishColumn& col, unsigne
                                        (fraction + 4) >> 3);
 }
 
+constexpr uint8_t kSharpWeightY[33] = {
+    0, 0, 0, 0, 1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16,
+    17, 18, 20, 21, 22, 23, 25, 26, 27, 28, 30, 31, 32, 32, 32, 32,
+};
+
 template <bool kTurning, typename Color>
 inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
                              const FishColumn& col, int sy, uint8_t fy) {
     if (alpha == 0) return {};
     const unsigned fx = col.fraction;
     if (alpha == UINT32_MAX) {
-        const unsigned wy = (fy + 4) >> 3;
+        const unsigned wy = kSharpWeightY[(fy + 4) >> 3];
         if (wy == 0) return {SampleFishColor(rgb + sy * sw, col, fx), 255};
         if (wy >= 32) return {SampleFishColor(rgb + (sy + 1) * sw, col, fx), 255};
         const uint32_t top_c = SampleFishColor(rgb + sy * sw, col, fx);
@@ -125,9 +130,9 @@ inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
     const int top_delta = a1 - a0;
     const int bottom_delta = a3 - a2;
     if constexpr (!kTurning) {
-        // RGB565 混合权重以 8 为步长，覆盖度 >=252 时等效为完全覆盖；同时做 X/Y 真双线性插值消除水平细条纹摩尔纹。
+        // RGB565 混合权重以 8 为步长，覆盖度 >=252 时等效为完全覆盖；采用轻锐化双线性兼顾平滑与条纹锐度。
         if ((alpha & 0xfcfcfcfcU) == 0xfcfcfcfcU) {
-            const unsigned wy = (fy + 4) >> 3;
+            const unsigned wy = kSharpWeightY[(fy + 4) >> 3];
             if (wy == 0) return {SampleFishColor(rgb + sy * sw, col, fx), 255};
             if (wy >= 32) return {SampleFishColor(rgb + (sy + 1) * sw, col, fx), 255};
             const uint32_t top_c = SampleFishColor(rgb + sy * sw, col, fx);
@@ -143,17 +148,26 @@ inline FishSample SampleFish(const Color* rgb, uint32_t alpha, int sw,
     const auto coverage = static_cast<uint8_t>((top_coverage + bottom_coverage + 32768) >> 16);
     if (coverage < (kTurning ? 1 : 4)) return {};
 
-    // 轮廓用双线性覆盖度，颜色取贡献最大的行，省去第二次 RGB565 插值。
-    const bool use_top = top_coverage >= bottom_coverage;
-    const int row = use_top ? sy : sy + 1;
-    const Color* rgb_row = rgb + row * sw;
-    const unsigned sum = use_top ? top_alpha : bottom_alpha;
-    const unsigned right = (use_top ? a1 : a3) * fx;
-    if (right == sum) return {ReadFishColor(rgb_row[col.right]), coverage};
-    if (right == 0) return {ReadFishColor(rgb_row[col.left]), coverage};
-    const bool same_alpha = (use_top ? top_delta : bottom_delta) == 0;
-    const unsigned fraction = same_alpha ? fx : (right << 8) / sum;
-    return {SampleFishColor(rgb_row, col, fraction), coverage};
+    // 边缘半透明像素按上下两行覆盖度加权做真 2D 双线性混合，消除身体外围一圈的波浪跳行，同时避免越界。
+    const auto sample_row = [&](int r_idx, int a_left, int a_right, unsigned row_alpha_sum) -> uint32_t {
+        const Color* rgb_row = rgb + r_idx * sw;
+        const unsigned right = static_cast<unsigned>(a_right) * fx;
+        if (right == row_alpha_sum) return ReadFishColor(rgb_row[col.right]);
+        if (right == 0) return ReadFishColor(rgb_row[col.left]);
+        const unsigned frac = (a_left == a_right) ? fx : (right << 8) / row_alpha_sum;
+        return SampleFishColor(rgb_row, col, frac);
+    };
+    if (bottom_coverage == 0) {
+        return {sample_row(sy, a0, a1, top_alpha), coverage};
+    }
+    if (top_coverage == 0) {
+        return {sample_row(sy + 1, a2, a3, bottom_alpha), coverage};
+    }
+    const uint32_t top_c = sample_row(sy, a0, a1, top_alpha);
+    const uint32_t bot_c = sample_row(sy + 1, a2, a3, bottom_alpha);
+    const unsigned total_cov = top_coverage + bottom_coverage;
+    const unsigned wy = (bottom_coverage * 32U + (total_cov >> 1)) / total_cov;
+    return {detail::BlendExpandedRgb565(top_c, bot_c, wy), coverage};
 }
 struct FishLightParams {
     uint32_t tint;

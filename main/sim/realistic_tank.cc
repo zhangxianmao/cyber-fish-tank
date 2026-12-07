@@ -40,8 +40,8 @@ constexpr float kClamOpeningSec = 0.95f;
 constexpr float kClamClosingSec = 1.20f;
 
 bool UseHiResSprite(bool use_hires, float scale) {
-    // 抬高 L0 2x 滞回下限至 1.04，确保 2x 贴图在屏幕上的步长严格小于 2 个源像素，防止水平细条纹缩放拍频。
-    return use_hires ? scale >= 1.04f : scale > 1.22f;
+    // 配合真 2D 双线性采样，中前景及时切入 2x L0 高清贴图可显著提升细纹鱼种的锐度。
+    return use_hires ? scale >= 0.88f : scale > 1.04f;
 }
 
 /*
@@ -901,9 +901,14 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
         f.pectoral_phase += dt_sec * kTau * rate * (rig ? rig->rate : 1.0f);
         if (f.pectoral_phase >= kTau) f.pectoral_phase -= kTau;
     }
-    // 近景使用 2x L0、远景使用 1x L1，在 [0.95, 1.15] 区间做滞回防止频繁切换。
+    // 近景/中景使用 2x L0、远景使用 1x L1；细水平条纹鱼种(皇后神仙/七彩神仙)优先启用 L0 避免 1x 糊纹。
     const float eff_scale = (kFocalLen / std::max(kNearZ, f.wz)) * f.base_scale;
-    f.use_hires = UseHiResSprite(f.use_hires, eff_scale);
+    if (f.asset_id == assets::AssetId::kFishEmperorAngelfish ||
+        f.asset_id == assets::AssetId::kFishDiscus) {
+        f.use_hires = f.use_hires ? eff_scale >= 0.68f : eff_scale > 0.78f;
+    } else {
+        f.use_hires = UseHiResSprite(f.use_hires, eff_scale);
+    }
     if (f.being_eaten) return;
 
     const float horizontal_speed = std::sqrt(horizontal_sq);

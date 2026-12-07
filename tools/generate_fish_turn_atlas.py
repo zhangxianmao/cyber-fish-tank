@@ -19,18 +19,20 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "main/fish_turn_atlas.bin"
 HEADER = ROOT / "main/gfx/fish_turn_atlas_index.h"
 PREVIEW = ROOT / "assets_realistic/turn/species_contact_sheet.png"
-ANGLES = tuple(range(18, 91, 12))
+ANGLES = tuple(range(30, 91, 12))  # 6 key yaw angles: 30, 42, 54, 66, 78, 90
 # Asset ID -> (name, body centroid from tail, broadest half-width / body height).
-# Flat discus/tangs, rounded goldfish and boxfish intentionally differ.
+# Flat discus/tangs/angelfish are thinned to match real lateral compression;
+# clownfish (8) now uses the same realistic photo-projection pipeline.
 SPECIES = {
-    2: ("Neon tetra", .56, .23), 3: ("Freshwater angelfish", .63, .15),
-    4: ("Discus", .59, .17), 5: ("Goldfish", .65, .31),
-    6: ("Guppy", .61, .23), 7: ("Corydoras", .61, .33),
-    9: ("Blue tang", .59, .23), 10: ("Yellow tang", .63, .19),
-    11: ("Butterflyfish", .55, .19), 12: ("Boxfish", .60, .45),
-    13: ("Cardinalfish", .68, .22), 40: ("Emperor angelfish", .63, .21),
-    41: ("Royal gramma", .56, .28), 42: ("Purple firefish", .59, .26),
-    43: ("Flame hawkfish", .60, .31),
+    2: ("Neon tetra", .56, .20), 3: ("Freshwater angelfish", .63, .105),
+    4: ("Discus", .59, .118), 5: ("Goldfish", .65, .28),
+    6: ("Guppy", .61, .20), 7: ("Corydoras", .61, .30),
+    8: ("Clownfish", .62, .27),
+    9: ("Blue tang", .59, .175), 10: ("Yellow tang", .63, .135),
+    11: ("Butterflyfish", .55, .135), 12: ("Boxfish", .60, .42),
+    13: ("Cardinalfish", .68, .165), 40: ("Emperor angelfish", .63, .150),
+    41: ("Royal gramma", .56, .24), 42: ("Purple firefish", .59, .22),
+    43: ("Flame hawkfish", .60, .28),
 }
 
 
@@ -41,6 +43,7 @@ DORSAL_INSERT = {
     2: (.39, .51, .73, .34), 3: (.28, .40, .70, .29),
     4: (.17, .47, .85, .14), 5: (.43, .57, .74, .31),
     6: (.27, .41, .67, .25), 7: (.42, .51, .69, .34),
+    8: (.24, .50, .78, .22),
     9: (.23, .54, .87, .14), 10: (.24, .47, .83, .16),
     11: (.18, .42, .82, .14), 12: (.24, .34, .46, .36),
     13: (.35, .52, .75, .36), 40: (.20, .46, .80, .12),
@@ -120,12 +123,12 @@ def make_volume(image, width, height, centroid, breadth, dorsal):
     ey = int(np.clip(center[ex] - min(body_h, local_h[ex])*.13, 0, h-1))
     if rad[ey,ex] <= 0:
         ey = int(center[ex])
-    eye = (ex - (w-1)*.5, ey, float(rad[ey,ex])*.81, max(2.0, min(w,h)*.032))
-    return rgba, dorsal_volume(rad, mask, xshape, dorsal, ss).astype(np.float32), eye
+    eye = (ex - (w-1)*.5, ey, float(rad[ey,ex])*.82, max(1.8, min(w,h)*.025))
+    return rgba, dorsal_volume(rad, mask, xshape, dorsal, ss).astype(np.float32), eye, xshape
 
 
 def render(volume, width, height, angle):
-    src, rad, eye = volume
+    src, rad, eye, xshape = volume
     h, w = rad.shape
     theta = np.radians(angle)
     c, s = np.cos(theta), np.sin(theta)
@@ -136,11 +139,21 @@ def render(volume, width, height, angle):
     depth = np.arange(span, -span-1, -.67, dtype=np.float32)[:, None]
     xp = u[None, :] * c + depth*s + (w-1)*.5
     zp = -u[None, :] * s + depth*c
+    # 背离视角(Rear/TailOn)给尾部增加轻柔 S 弯，打破 90° 后视笔直硬片感。
+    if angle < -48:
+        rear_w = min(1.0, (-angle - 48.0) / 42.0)
+        y_norm = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None, None]
+        tail_bend = (1.6 * rear_w * np.sin(y_norm * 2.4 + 0.5)) * (w / 120.0)
+        tail_mask = smoothstep((0.34 - xshape) / 0.20)
+        indices0 = np.floor(xp + .5).astype(np.int32).clip(0, w - 1)
+        zp_eff = zp[None, :, :] - tail_bend * tail_mask[indices0][None, :, :]
+    else:
+        zp_eff = zp[None, :, :]
     indices = np.floor(xp+.5).astype(np.int32)
     xc = indices.clip(0, w-1)
     hull = rad[:, xc]
     valid = (indices >= 0) & (indices < w)
-    hits = (hull >= abs(zp)[None,:,:]) & (hull > 0) & valid[None,:,:]
+    hits = (hull >= abs(zp_eff)) & (hull > 0) & valid[None,:,:]
     visible = hits.any(axis=1)
     hit = hits.argmax(axis=1)
     cy, cx = np.indices((h,w))
@@ -155,25 +168,41 @@ def render(volume, width, height, angle):
     a = aa[:,:,3:4]*(1-frac)
     b = bb[:,:,3:4]*frac
     rgb = (aa[:,:,:3]*a+bb[:,:,:3]*b)/np.maximum(a+b,1)
-    # A narrow highlight in the center of frontal surfaces and softer sides.
-    # Scale by yaw so the early angle stays close to the original side art.
+    # 柔和余弦曲面着色，避免中轴 zz=0 出现尖锐亮脊线。
     rz = rad[cy, xc[hit,cx]]
-    facing = np.clip(np.abs(zz)/np.maximum(rz,1),0,1)
-    shade = 1 - min(abs(s),1) * (.13*facing + (.07 if angle < 0 else -.025))
-    rgb *= shade[:,:,None]
+    lateral = np.clip(np.abs(zz)/np.maximum(rz,1),0,1)
+    curve_shade = 1.0 - min(abs(s), 1.0) * (0.14 * (lateral ** 1.6) + (0.06 if angle < 0 else -0.015))
+    rgb *= curve_shade[:,:,None]
+    # 高偏航角(>=66°)对正中拼缝附近 2~3 px 做横向柔化，消除左右镜像竖缝感。
+    if abs(angle) >= 66:
+        seam_w = min(1.0, (abs(angle) - 60.0) / 30.0)
+        center_dist = np.abs(cx - (w - 1) * 0.5)
+        seam_mask = np.clip(1.0 - center_dist / max(3.0, w * 0.045), 0.0, 1.0) * seam_w * visible
+        alpha_f = np.where(visible, np.clip((a + b)[:, :, 0], 0, 255), 0.0)
+        blur_rgb = np.zeros_like(rgb)
+        blur_w = np.zeros((h, w), dtype=np.float32)
+        for off, wt in ((-2, 0.15), (-1, 0.25), (0, 0.20), (1, 0.25), (2, 0.15)):
+            sx_i = np.clip(cx + off, 0, w - 1)
+            aw = alpha_f[cy, sx_i] * wt
+            blur_rgb += rgb[cy, sx_i] * aw[:, :, None]
+            blur_w += aw
+        blur_rgb /= np.maximum(blur_w[:, :, None], 1.0)
+        rgb = rgb * (1.0 - seam_mask[:, :, None]) + blur_rgb * seam_mask[:, :, None]
     if angle > 54:
         eye_x, eye_y, eye_z, radius = eye
-        strength = min(1, (angle-54)/22)
-        # Two small anchored pupils, clipped by the head silhouette. Early
-        # angles use only the source eye; no eye is painted on the rear view.
+        strength = min(1, (angle-54)/24) * 0.82
+        # 柔和侧生瞳孔 + 淡虹膜过渡环，消除贴纸黑点感。
         for side in (-1,1):
             screen_x = eye_x*c - side*eye_z*s + (w-1)*.5
             dx = (cx-screen_x) / radius
-            dy = (cy-eye_y) / (radius*1.12)
-            pupil = np.clip((1.05-np.hypot(dx,dy))*2.3,0,1)*strength*visible
-            rgb = rgb*(1-pupil[:,:,None]) + np.array([18.,17.,23.])*pupil[:,:,None]
-            glint = np.clip((.52-np.hypot(dx+.23,dy+.29))*2.2,0,1)*pupil
-            rgb = rgb*(1-glint[:,:,None]) + np.array([223.,225.,217.])*glint[:,:,None]
+            dy = (cy-eye_y) / (radius*1.10)
+            dist = np.hypot(dx, dy)
+            iris = np.clip((1.35 - dist) * 1.4, 0, 1) * (strength * 0.35) * visible
+            rgb = rgb * (1 - iris[:,:,None]) + (rgb * 0.55 + np.array([28., 26., 24.])) * iris[:,:,None]
+            pupil = np.clip((0.96 - dist) * 2.1, 0, 1) * strength * visible
+            rgb = rgb*(1-pupil[:,:,None]) + np.array([20.,19.,24.])*pupil[:,:,None]
+            glint = np.clip((.48-np.hypot(dx+.22,dy+.28))*2.0,0,1)*pupil
+            rgb = rgb*(1-glint[:,:,None]) + np.array([218.,222.,218.])*glint[:,:,None]
     out = np.zeros((h,w,4),np.uint8)
     out[:,:,:3] = np.clip(rgb,0,255).astype(np.uint8)
     out[:,:,3] = np.where(visible,np.clip((a+b)[:,:,0],0,255),0).astype(np.uint8)
@@ -217,7 +246,7 @@ def generate():
         index.append(f"    {{{aid}, {width}, {height}, {offset}u}},  // {name}")
         y = 27 + row*67
         labels.text((9,y+3),name,fill="#efefef")
-        for n,img in enumerate([sources[aid,1]]+[poses[i][1] for i in (1,3,6,10,13)]):
+        for n,img in enumerate([sources[aid,1]]+[poses[i][1] for i in (0,2,5,8,11)]):
             img = img.copy()
             img.thumbnail((77,64))
             x = 117 + n*83

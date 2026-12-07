@@ -18,8 +18,8 @@ struct Entry {
 
 namespace gfx::fish_turn_atlas {
 
-inline constexpr int kFrameCount = 7;
-inline constexpr int kFirstYawDeg = 18;
+inline constexpr int kFrameCount = 6;
+inline constexpr int kFirstYawDeg = 30;
 inline constexpr int kYawStepDeg = 12;
 
 extern "C" const uint8_t fish_turn_atlas_start[] asm("_binary_fish_turn_atlas_bin_start");

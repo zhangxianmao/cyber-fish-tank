@@ -666,8 +666,8 @@ void IRAM_ATTR Canvas::BlitFish(const uint16_t* rgb, const uint8_t* alpha, int s
         reverse_mix,
     };
 
-    // 小于约 1° 时用原预计算列的快速路径，避免持续增加满缸渲染成本。
-    if (rigid_pitch && std::fabs(screen_pitch) >= 0.018f) {
+    // 小于约 1° 或正在双面交叉渐变掉头(reverse_mix > 0)时走原列渲染路径，避免远景斜游掉头丢失双面过渡。
+    if (rigid_pitch && reverse_mix == 0 && std::fabs(screen_pitch) >= 0.018f) {
         const float cos_pitch = 1.0f / std::sqrt(1.0f + screen_pitch * screen_pitch);
         const float sin_pitch = screen_pitch * cos_pitch;
         center_x += cos_pitch * recoil;

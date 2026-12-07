@@ -1,8 +1,6 @@
 #include "realistic_tank.h"
 #include "tank_tuning.h"
 #include "board_config.h"
-#include "gfx/clownfish_turn_assets.h"
-#include "gfx/clownfish_pectoral_assets.h"
 #include "gfx/fish_turn_atlas.h"
 #include "gfx/fish_pectoral_rigs.h"
 
@@ -471,10 +469,6 @@ void RealisticTank::ClearSpriteTextureCache() {
         if (texture.alpha_blocks) heap_caps_free(texture.alpha_blocks);
         texture = {};
     }
-    for (auto* texture : {&clownfish_pectoral_body_texture_, &clownfish_pectoral_fin_texture_}) {
-        if (texture->alpha_blocks) heap_caps_free(texture->alpha_blocks);
-        *texture = {};
-    }
 }
 
 /*
@@ -547,16 +541,6 @@ void RealisticTank::CacheSceneTextures()
              hires_count, static_cast<unsigned>(species.size()), static_cast<unsigned>(hires_bytes));
     if (biome_ == BiomeMode::kMarineReef)
     {
-        namespace pec = gfx::clownfish_pectoral;
-        const auto* original = store.GetHiRes(assets::AssetId::kFishClownfish);
-        if (original && original->width == pec::kSideWidth && original->height == pec::kSideHeight) {
-            const assets::Asset side_body{pec::kSideWidth, pec::kSideHeight,
-                assets::PixelFormat::kRgb565A8, pec::kSideBody.rgb565, pec::kSideBody.alpha};
-            const assets::Asset fin{pec::kFinWidth, pec::kFinHeight,
-                assets::PixelFormat::kRgb565A8, pec::kFin.rgb565, pec::kFin.alpha};
-            CacheSpriteTexture(&side_body, clownfish_pectoral_body_texture_, MALLOC_CAP_SPIRAM);
-            CacheSpriteTexture(&fin, clownfish_pectoral_fin_texture_, MALLOC_CAP_SPIRAM);
-        }
         size_t shark_bytes = CacheSpriteTexture(
             store.Get(assets::AssetId::kSharkCruise),
             sprite_textures_[static_cast<size_t>(assets::AssetId::kSharkCruise)], MALLOC_CAP_SPIRAM);
@@ -795,10 +779,9 @@ void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
     fish.turn_angle = 0.0f;
     fish.turn_entry_width = fish.yaw_squash;
     // Latch at turn entry so depth/LOD cannot swap art mid-turn.
-    const bool clownfish = fish.asset_id == assets::AssetId::kFishClownfish;
     const float visible_width = asset->width * scale;
-    fish.turn_use_views = clownfish ? visible_width >= 25.0f
-        : visible_width >= 18.0f && gfx::fish_turn_atlas::Find(static_cast<uint16_t>(fish.asset_id));
+    fish.turn_use_views = visible_width >= 18.0f &&
+        gfx::fish_turn_atlas::Find(static_cast<uint16_t>(fish.asset_id)) != nullptr;
     fish.turn_depth_velocity = fish.vz;
     const float split_z = shark_head_on ? shark_.wz : 320.0f;
     fish.turn_depth_direction = (fish.wz > 425.0f || (fish.wz > 220.0f && fish.wz < split_z)) ? -1.0f : 1.0f;
@@ -932,11 +915,11 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
     }
     else f.yaw_squash += (target_width - f.yaw_squash) * std::min(1.0f, dt_sec * 4.0f);
 
-    // Derivative of Project3D, with the same depth-rate as the position
-    // integrator. The shared focal/z factor cancels in the screen slope.
-    const float screen_vx = f.vx - f.wx * (f.vz / 340.0f);
-    const float screen_vy = -f.vy + f.wy * (f.vz / 340.0f);
-    const float screen_run = std::fabs(screen_vx);
+    // 温和叠加透视速度导数，避免鱼在屏幕最左/最右边缘水平游向深处时因 screen_vx 趋零而无故大抬头。
+    const float persp_z = f.vz * (0.45f / 340.0f);
+    const float screen_vx = f.vx - f.wx * persp_z;
+    const float screen_vy = -f.vy + f.wy * persp_z;
+    const float screen_run = std::max(std::fabs(f.vx) * 0.65f, std::fabs(screen_vx));
     const float vel_pitch = screen_vy / std::max(14.0f, screen_run);
     float target_pitch = std::clamp(vel_pitch * 0.68f, -0.44f, 0.44f);
     float pitch_blend = pose_blend;
@@ -2921,30 +2904,22 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
                 // magnitude, when mirroring the sprite in screen space.
                 const float screen_pitch = f.pitch_slope * facing *
                     (f.turn_timer > 0.0f ? std::min(1.0f, std::fabs(side) * 2.5f) : 1.0f);
-                namespace pec = gfx::clownfish_pectoral;
                 namespace rigs = gfx::fish_pectoral_rigs;
-                const bool clown_rig = f.asset_id == assets::AssetId::kFishClownfish && !f.being_eaten &&
-                                      src == hires && src->width == pec::kSideWidth &&
-                                      src->height == pec::kSideHeight;
                 const auto* profile = rigs::Find(static_cast<uint16_t>(f.asset_id));
-                // The high cache contains the cleaned body when source dimensions match.
+                // 全部 16 种普通鱼（含小丑鱼）统一走写实投影转向图集与轻量独立胸鳍管线。
                 const bool generic_hires = profile && src == hires && src->width == profile->body_w &&
                                            src->height == profile->body_h;
-                const bool generic_rig = generic_hires && !f.being_eaten;
-                const bool rig = clown_rig || generic_rig;
-                const auto generic_body = generic_rig ? rigs::Body(*profile) : rigs::Sprite{};
-                const auto generic_fin = generic_rig ? rigs::Fin(*profile) : rigs::Sprite{};
-                const float side_root_x = generic_rig
-                    ? (profile->body_root_x - (src->width - 1) * 0.5f) * mip_scale_x : 7.3f;
-                const float side_root_y = generic_rig
-                    ? (profile->body_root_y - (src->height - 1) * 0.5f) * mip_scale_y : 0.1f;
-                const float axial_root = generic_rig
-                    ? profile->axial_spread * mip_scale_x : 2.65f;
+                const bool rig = generic_hires && !f.being_eaten;
+                const auto generic_body = rig ? rigs::Body(*profile) : rigs::Sprite{};
+                const auto generic_fin = rig ? rigs::Fin(*profile) : rigs::Sprite{};
+                const float side_root_x = rig
+                    ? (profile->body_root_x - (src->width - 1) * 0.5f) * mip_scale_x : 0.0f;
+                const float side_root_y = rig
+                    ? (profile->body_root_y - (src->height - 1) * 0.5f) * mip_scale_y : 0.0f;
+                const float axial_root = rig ? profile->axial_spread * mip_scale_x : 2.65f;
                 const auto draw_pectoral = [&](float root_x, float root_y, float fin_facing,
                                                 float body_facing, float fold, float phase_offset) {
-                    if (fold < 0.20f) return;
-                    // Compose the fish tilt and fin sweep, then place the sprite
-                    // by its anchor rather than rotating around its center.
+                    if (fold < 0.16f || !generic_fin.alpha) return;
                     const float phase = f.pectoral_phase + phase_offset;
                     const float stroke = 0.5f + 0.5f * gfx::FastSin(phase);
                     const float swim_angle = std::atan(screen_pitch);
@@ -2957,101 +2932,98 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
                     const float recoil = -0.25f * gfx::FastSin(f.wave_phase) * body_facing;
                     const float anchor_x = proj.subpixel_x + c * (root_x + recoil) - sn * root_y;
                     const float anchor_y = proj.subpixel_y + sn * (root_x + recoil) + c * root_y;
-                    const float sx = sc * 0.5f * fold * (0.71f + 0.29f * f.pectoral_amp);
-                    const float sy = sc * 0.5f * fold * (0.58f + 0.32f * stroke * f.pectoral_amp);
-                    const int fw = generic_rig ? generic_fin.width : pec::kFinWidth;
-                    const int fh = generic_rig ? generic_fin.height : pec::kFinHeight;
-                    const float pivot_x = generic_rig ? profile->fin_root_x : pec::kFinRootX;
-                    const float pivot_y = generic_rig ? profile->fin_root_y : pec::kFinRootY;
+                    const float sx = sc * 0.5f * fold * (0.72f + 0.28f * f.pectoral_amp);
+                    const float sy = sc * 0.5f * fold * (0.60f + 0.30f * stroke * f.pectoral_amp);
+                    const int fw = generic_fin.width;
+                    const int fh = generic_fin.height;
+                    const float pivot_x = profile->fin_root_x;
+                    const float pivot_y = profile->fin_root_y;
                     const float dx = ((fw - 1) * 0.5f - pivot_x) * sx * fin_facing;
                     const float dy = ((fh - 1) * 0.5f - pivot_y) * sy;
                     const float fin_x = anchor_x + rot_cos * dx - rot_sin * dy;
                     const float fin_y = anchor_y + rot_sin * dx + rot_cos * dy;
-                    if (generic_rig) {
-                        canvas.BlitFishFin(generic_fin.rgb565, generic_fin.alpha, fw, fh,
-                            fin_x, fin_y, rot_cos, rot_sin, sx, sy, fin_facing < 0,
-                            water_haze_color_, fish_haze, light, red_gain, clip_y0, clip_y1);
-                    } else {
-                        const auto& cache = clownfish_pectoral_fin_texture_;
-                        canvas.BlitFish(pec::kFin.rgb565, pec::kFin.alpha, fw, fh,
-                            fin_x, fin_y, fin_facing, 0.0f, 0.0f, sx, sy, water_haze_color_, fish_haze,
-                            rot_sin / rot_cos, cache.alpha_blocks, cache.expanded_colors,
-                            0.0f, 0.0f, 0.0f, light, red_gain, clip_y0, clip_y1, true);
-                    }
+                    canvas.BlitFishFin(generic_fin.rgb565, generic_fin.alpha, fw, fh,
+                        fin_x, fin_y, rot_cos, rot_sin, sx, sy, fin_facing < 0,
+                        water_haze_color_, fish_haze, light, red_gain, clip_y0, clip_y1);
                 };
                 if (f.turn_use_views && f.turn_timer > 0.0f && !f.being_eaten) {
                     namespace views = gfx::fish_turn_atlas;
-                    namespace clown = gfx::clownfish_turn;
-                    static_assert(views::kFrameCount == clown::kFrameCount &&
-                                  views::kFirstYawDeg == clown::kFirstYawDeg &&
-                                  views::kYawStepDeg == clown::kYawStepDeg);
                     const float view_deg = std::min(f.turn_angle, kFishTurnPi - f.turn_angle) *
                                            (180.0f / kFishTurnPi);
-                    // Use the nearest authored angle. Retain the existing
-                    // side art as the zero-degree pose.
-                    if (view_deg >= 0.75f * views::kFirstYawDeg) {
+                    // 0°~24° 由原侧身图配合连续 yaw_squash 流畅承载；>=24° 切入 6 档 3D 转向图集。
+                    if (view_deg >= 24.0f) {
                         const int frame = std::clamp(static_cast<int>(
                             (view_deg - views::kFirstYawDeg) / views::kYawStepDeg + 0.5f),
                             0, views::kFrameCount - 1);
-                        // Match the side sprite's current mip. A 2× texture
-                        // improves detail without enlarging the fish on screen.
                         const bool use_turn_hires = src == hires;
                         const bool toward_camera = f.turn_depth_direction < 0.0f;
-                        views::Pose sprite;
-                        if (f.asset_id == assets::AssetId::kFishClownfish) {
-                            const auto* frames = clown_rig
-                                ? (toward_camera ? pec::kFrontBodies : pec::kRearBodies)
-                                : use_turn_hires
-                                    ? (toward_camera ? clown::kFrontHiResFrames : clown::kRearHiResFrames)
-                                    : (toward_camera ? clown::kFrontFrames : clown::kRearFrames);
-                            sprite = {frames[frame].rgb565, frames[frame].alpha,
-                                use_turn_hires ? clown::kHiResWidth : clown::kWidth,
-                                use_turn_hires ? clown::kHiResHeight : clown::kHeight};
-                        } else {
-                            sprite = views::Get(static_cast<uint16_t>(f.asset_id),
-                                                frame, toward_camera, use_turn_hires);
-                        }
+                        const auto sprite = views::Get(static_cast<uint16_t>(f.asset_id),
+                                                       frame, toward_camera, use_turn_hires);
                         if (sprite.alpha) {
-                            const float turn_scale = sc * a->width / sprite.width;
-                            // Axial view must not flip as the horizontal heading changes.
+                            const float base_turn_scale = sc * a->width / sprite.width;
+                            // 在每档离散角度内叠乘连续余弦宽度微调，消除 12° 档位之间的阶梯跳变。
+                            float width_interp = 1.0f;
+                            if (frame < views::kFrameCount - 1) {
+                                constexpr float kDegToRad = kFishTurnPi / 180.0f;
+                                const float frame_deg = static_cast<float>(
+                                    views::kFirstYawDeg + frame * views::kYawStepDeg);
+                                const float cos_v = gfx::FastSin((90.0f - view_deg) * kDegToRad);
+                                const float cos_f = std::max(0.26f, gfx::FastSin((90.0f - frame_deg) * kDegToRad));
+                                width_interp = std::clamp(cos_v / cos_f, 0.91f, 1.09f);
+                            }
                             const float sprite_facing = frame == views::kFrameCount - 1 ? 1.0f : facing;
+                            const float turn_blend = std::clamp((view_deg - 24.0f) * (1.0f / 26.0f), 0.0f, 1.0f);
+                            const float base_swish = GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive;
+                            const float turn_swish = std::lerp(base_swish, 0.035f * f.tail_drive, turn_blend) *
+                                                     std::fabs(side);
+
+                            // 半侧面朝镜头(58°..86°)先在鱼体后方绘制远侧胸鳍并随角度渐展，消除 72° 突现与穿模贴脸。
+                            const float far_fold = (rig && toward_camera && view_deg >= 58.0f)
+                                ? std::clamp((view_deg - 58.0f) * (1.0f / 30.0f), 0.0f, 1.0f) * 0.72f
+                                : 0.0f;
+                            const bool draw_far_behind = far_fold >= 0.16f && view_deg < 86.0f;
+                            if (draw_far_behind) {
+                                draw_pectoral(-axial_root * sc * facing, (side_root_y + 0.45f) * sc,
+                                              -facing, sprite_facing, far_fold, 1.44f);
+                            }
+
                             canvas.BlitFish(sprite.rgb565, sprite.alpha, sprite.width, sprite.height,
                                 proj.subpixel_x, proj.subpixel_y, sprite_facing,
-                                f.wave_phase, tail_amp * std::fabs(side), turn_scale, turn_scale,
+                                f.wave_phase, tail_amp * std::fabs(side),
+                                base_turn_scale * width_interp, base_turn_scale,
                                 water_haze_color_, fish_haze, screen_pitch,
-                                nullptr, nullptr, 0.035f * f.tail_drive * std::fabs(side),
+                                nullptr, nullptr, turn_swish,
                                 0.0f, 0.0f, light, red_gain, clip_y0, clip_y1, true);
+
                             if (rig) {
-                                if (toward_camera && view_deg >= 72.0f) {
+                                if (toward_camera && view_deg >= 86.0f) {
                                     draw_pectoral(-axial_root * sc, (side_root_y + 0.45f) * sc,
-                                                   1.0f, sprite_facing, 0.74f, 0.24f);
+                                                   1.0f, sprite_facing, 0.72f, 0.24f);
                                     draw_pectoral(axial_root * sc, (side_root_y + 0.45f) * sc,
-                                                   -1.0f, sprite_facing, 0.74f, 1.44f);
+                                                   -1.0f, sprite_facing, 0.72f, 1.44f);
                                 } else {
                                     const float root = std::lerp(side_root_x * 0.92f, axial_root,
                                                                  view_deg / 90.0f);
-                                    const float fold = toward_camera ? 0.91f :
-                                        std::clamp((75.0f - view_deg) * (1.0f / 33.0f), 0.0f, 0.88f);
+                                    const float near_fold = toward_camera
+                                        ? std::lerp(0.92f, 0.74f, std::clamp((view_deg - 54.0f) / 36.0f, 0.0f, 1.0f))
+                                        : std::clamp((75.0f - view_deg) * (1.0f / 35.0f), 0.0f, 0.88f);
                                     draw_pectoral(root * sc * facing, (side_root_y + 0.4f) * sc,
-                                                  facing, sprite_facing, fold, 0.3f);
+                                                  facing, sprite_facing, near_fold, 0.24f);
                                 }
                             }
                             continue;
                         }
                     }
                 }
-                const auto& body_cache = clown_rig ? clownfish_pectoral_body_texture_ : texture;
-                const bool cached_matches = !generic_hires || generic_rig;
-                const auto* body_rgb = clown_rig ? pec::kSideBody.rgb565
-                    : generic_rig ? generic_body.rgb565 : src->rgb565;
-                const auto* body_alpha = clown_rig ? pec::kSideBody.alpha
-                    : generic_rig ? generic_body.alpha : src->alpha;
+                const bool cached_matches = !generic_hires || rig;
+                const auto* body_rgb = rig ? generic_body.rgb565 : src->rgb565;
+                const auto* body_alpha = rig ? generic_body.alpha : src->alpha;
                 canvas.BlitFish(body_rgb, body_alpha, src->width, src->height,
                                 proj.subpixel_x, proj.subpixel_y, side,
                                 f.wave_phase, tail_amp, sc * mip_scale_x * f.yaw_squash,
                                 sc * mip_scale_y, water_haze_color_, fish_haze, screen_pitch,
-                                cached_matches ? body_cache.alpha_blocks : nullptr,
-                                cached_matches ? body_cache.expanded_colors : nullptr,
+                                cached_matches ? texture.alpha_blocks : nullptr,
+                                cached_matches ? texture.expanded_colors : nullptr,
                                 GetSpeciesTraits(f.asset_id).swish_amp * f.tail_drive,
                                 f.fin_phase, rig ? 0.0f : f.fin_amp, light, red_gain, clip_y0, clip_y1, true);
                 if (rig) {
@@ -3109,7 +3081,7 @@ void RealisticTank::RenderBand(const RenderJob& job, int clip_y0, int clip_y1) c
                                 proj.subpixel_x, center_y, side, shark_.wave_phase, tail_amp * sc,
                                 sc * mip_scale_x, sc * mip_scale_y, water_haze_color_, DepthHaze(shark_.wz),
                                 shark_.pitch * side, texture.alpha_blocks, texture.expanded_colors,
-                                swish_amp, 0.0f, 0.0f, light, red_gain, clip_y0, clip_y1);
+                                swish_amp, 0.0f, 0.0f, light, red_gain, clip_y0, clip_y1, true);
             }
         } else if (it.kind == RenderKind::kWhaleMom) {
             const auto* wa = store.Get(assets::AssetId::kWhaleShark);

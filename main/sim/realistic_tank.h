@@ -423,8 +423,6 @@ private:
     uint16_t* baked_bg_ = nullptr;
     CachedSpriteTexture sprite_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
     CachedSpriteTexture sprite_hires_textures_[static_cast<int>(assets::AssetId::kCount)] = {};
-    CachedSpriteTexture clownfish_pectoral_body_texture_ = {};
-    CachedSpriteTexture clownfish_pectoral_fin_texture_ = {};
     uint16_t water_haze_color_ = 0;
     uint16_t floor_shadow_color_ = 0;
 

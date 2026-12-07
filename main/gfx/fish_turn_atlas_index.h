@@ -4,20 +4,21 @@
 namespace gfx::fish_turn_atlas {
 inline constexpr Entry kIndex[] = {
     {2, 26, 13, 0u},  // Neon tetra
-    {3, 34, 34, 70980u},  // Freshwater angelfish
-    {4, 35, 34, 313740u},  // Discus
-    {5, 38, 25, 563640u},  // Goldfish
-    {6, 29, 18, 763140u},  // Guppy
-    {7, 28, 15, 872760u},  // Corydoras
-    {9, 38, 18, 960960u},  // Blue tang
-    {10, 34, 24, 1104600u},  // Yellow tang
-    {11, 34, 25, 1275960u},  // Butterflyfish
-    {12, 28, 13, 1454460u},  // Boxfish
-    {13, 32, 22, 1530900u},  // Cardinalfish
-    {40, 40, 25, 1678740u},  // Emperor angelfish
-    {41, 32, 14, 1888740u},  // Royal gramma
-    {42, 34, 14, 1982820u},  // Purple firefish
-    {43, 30, 16, 2082780u},  // Flame hawkfish
+    {3, 34, 34, 60840u},  // Freshwater angelfish
+    {4, 35, 34, 268920u},  // Discus
+    {5, 38, 25, 483120u},  // Goldfish
+    {6, 29, 18, 654120u},  // Guppy
+    {7, 28, 15, 748080u},  // Corydoras
+    {8, 30, 16, 823680u},  // Clownfish
+    {9, 38, 18, 910080u},  // Blue tang
+    {10, 34, 24, 1033200u},  // Yellow tang
+    {11, 34, 25, 1180080u},  // Butterflyfish
+    {12, 28, 13, 1333080u},  // Boxfish
+    {13, 32, 22, 1398600u},  // Cardinalfish
+    {40, 40, 25, 1525320u},  // Emperor angelfish
+    {41, 32, 14, 1705320u},  // Royal gramma
+    {42, 34, 14, 1785960u},  // Purple firefish
+    {43, 30, 16, 1871640u},  // Flame hawkfish
 };
-inline constexpr unsigned kPayloadBytes = 2183580u;
+inline constexpr unsigned kPayloadBytes = 1958040u;
 }  // namespace gfx::fish_turn_atlas

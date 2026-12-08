@@ -12,6 +12,10 @@ namespace koi {
 class KoiPondScene {
 public:
     KoiPondScene() = default;
+    ~KoiPondScene();
+
+    KoiPondScene(const KoiPondScene&) = delete;
+    KoiPondScene& operator=(const KoiPondScene&) = delete;
 
     bool Init(int width, int height, gfx::BandWorker* worker);
     void Update(float dt_sec);
@@ -39,9 +43,18 @@ private:
     static constexpr int kMaxSparkles = 20;
     static constexpr int kSurfaceTileSize = 8;
     static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
-    static constexpr int kSurfaceRows = 112 / kSurfaceTileSize;
+    static constexpr int kSurfaceRows = 240 / kSurfaceTileSize;
+    static constexpr int kOverheadWidth = 160;
+    static constexpr int kOverheadHeight = 120;
 
     enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
+
+    struct OverheadTexel {
+        uint8_t leaf;     // 0=开阔天窗, 255=浓密树影（含岸边收暗）
+        uint8_t sky;      // 头顶天空与云影亮度
+        uint8_t foliage;  // 树叶透光层次
+        uint8_t sun;      // 树冠缝隙漏下的阳光斑块强度（决定波光粼粼区域）
+    };
 
     struct Pellet {
         bool active = false;
@@ -110,7 +123,12 @@ private:
         int sorted_koi[kMaxKoi] = {};
         int koi_count = 0;
         int surface_tick = -1;
-        uint16_t surface_alpha[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int16_t slope_x[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int16_t slope_y[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int8_t breeze_dx = 0;
+        int8_t breeze_dy = 0;
+        int fine_phase_a = 0;
+        int fine_phase_b = 0;
     };
 
     struct FishAvoidance {
@@ -121,6 +139,7 @@ private:
     void SpawnInitialKoi();
     void InitLotusCove();
     void InitSurfaceTiles(const KoiAssetStore& store);
+    void InitOverheadMap(const KoiAssetStore& store);
     void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
@@ -151,6 +170,7 @@ private:
     DriftingLeaf leaves_[kMaxLeaves] = {};
     Sparkle sparkles_[kMaxSparkles] = {};
     SurfaceTile surface_tiles_[kSurfaceRows][kSurfaceCols] = {};
+    OverheadTexel* overhead_map_ = nullptr;
 
     mutable RenderSnapshot snapshot_ = {};
 };

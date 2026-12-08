@@ -4,6 +4,7 @@
 #include "gfx/canvas.h"
 #include "koi_assets.h"
 #include "koi_spine.h"
+#include "koi_water_surface.h"
 
 #include <cstdint>
 
@@ -20,7 +21,7 @@ public:
     const uint16_t* BackgroundPixels() const;
     const char* SceneName() const { return "ChineseKoiPond"; }
 
-    // 轻触水面：激起双圈涟漪并撒下浮水锦鲤粮，吸引周围锦鲤上浮抢食
+    // 轻触水面：激起水波并撒下浮水锦鲤粮，吸引周围锦鲤上浮抢食
     void OnTouch(int x, int y);
 
     // 短按 BOOT：触发诗意小事件（落红枫叶或庭院细雨涟漪）
@@ -33,13 +34,12 @@ private:
     static constexpr int kMaxKoi = 12;
     static constexpr int kInitialKoi = 12;
     static constexpr int kMaxPellets = 18;
-    static constexpr int kMaxRipples = 28;
     static constexpr int kMaxLeaves = 3;
     static constexpr int kMaxLotus = 8;
     static constexpr int kMaxSparkles = 20;
-    static constexpr int kSurfaceTileSize = 8;
-    static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
-    static constexpr int kSurfaceRows = 112 / kSurfaceTileSize;
+    static constexpr int kSurfaceTileSize = KoiWaterSurface::kCell;
+    static constexpr int kSurfaceCols = KoiWaterSurface::kCols;
+    static constexpr int kSurfaceRows = KoiWaterSurface::kRows;
 
     enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
 
@@ -52,17 +52,6 @@ private:
         float age = 0.0f;
         float phase = 0.0f;
         uint16_t color = 0;
-    };
-
-    struct Ripple {
-        bool active = false;
-        float x = 0.0f;
-        float y = 0.0f;
-        float radius = 2.0f;
-        float max_radius = 36.0f;
-        float speed = 26.0f;
-        uint8_t peak_alpha = 110;
-        bool double_ring = false;
     };
 
     struct FloatingLotus {
@@ -110,7 +99,7 @@ private:
         int sorted_koi[kMaxKoi] = {};
         int koi_count = 0;
         int surface_tick = -1;
-        uint16_t surface_alpha[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int16_t surface_alpha[kSurfaceRows + 1][kSurfaceCols + 1] = {};
     };
 
     struct FishAvoidance {
@@ -121,7 +110,7 @@ private:
     void SpawnInitialKoi();
     void InitLotusCove();
     void InitSurfaceTiles(const KoiAssetStore& store);
-    void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
+    void EmitRipple(float x, float y, uint8_t alpha, bool strong = false);
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
     void PickOpenWaterPoint(float& out_x, float& out_y, float min_shore_dist = 16.0f) const;
@@ -131,7 +120,6 @@ private:
     void PrepareWaterSurface(RenderSnapshot& snap) const;
     void RenderWaterSurfaceBand(const RenderSnapshot& snap, const KoiAssetStore& store,
                                 int clip_y0, int clip_y1) const;
-    void RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
     void RenderPelletsAndSparklesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
 
     static void BandWorkerEntry(void* ctx, int clip_y0, int clip_y1);
@@ -146,7 +134,7 @@ private:
 
     KoiFish koi_[kMaxKoi] = {};
     Pellet pellets_[kMaxPellets] = {};
-    Ripple ripples_[kMaxRipples] = {};
+    KoiWaterSurface water_surface_;
     FloatingLotus lotus_[kMaxLotus] = {};
     DriftingLeaf leaves_[kMaxLeaves] = {};
     Sparkle sparkles_[kMaxSparkles] = {};

@@ -41,12 +41,11 @@ private:
     static constexpr int kMaxLeaves = 3;
     static constexpr int kMaxLotus = 8;
     static constexpr int kMaxSparkles = 20;
-    static constexpr int kSurfaceTileSize = 8;
+    static constexpr int kSurfaceTileSize = 16;
     static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
     static constexpr int kSurfaceRows = 240 / kSurfaceTileSize;
     static constexpr int kOverheadWidth = 120;
     static constexpr int kOverheadHeight = 90;
-    static constexpr int kNoiseSize = 32;
 
     enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
 
@@ -55,12 +54,6 @@ private:
     struct OverheadTexel {
         uint8_t leaf;     // 0=清透蓝天窗, 255=浓密树冠暗影
         uint8_t sky_sun;  // 高 4 位: 天空云影明暗 (0..15), 低 4 位: 阳光斑块强度 (0..15)
-    };
-
-    // 轻量有机微扰法线（32×32×2 = 2 KB 内部 SRAM），仅用于轻柔打散 8×8 网格直边。
-    struct NoiseSlope {
-        int8_t gx;
-        int8_t gy;
     };
 
     struct Pellet {
@@ -145,7 +138,6 @@ private:
     void InitLotusCove();
     void InitSurfaceTiles(const KoiAssetStore& store);
     void InitOverheadMap(const KoiAssetStore& store);
-    void InitNoiseSlopeTile();
     void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
@@ -179,7 +171,6 @@ private:
     Sparkle sparkles_[kMaxSparkles] = {};
     SurfaceTile surface_tiles_[kSurfaceRows][kSurfaceCols] = {};
     OverheadTexel* overhead_map_ = nullptr;
-    NoiseSlope* noise_slope_ = nullptr;
 
     mutable RenderSnapshot snapshot_ = {};
 };

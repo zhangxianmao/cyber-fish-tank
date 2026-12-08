@@ -44,14 +44,21 @@ private:
     static constexpr int kSurfaceTileSize = 8;
     static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
     static constexpr int kSurfaceRows = 240 / kSurfaceTileSize;
-    static constexpr int kOverheadWidth = 80;
-    static constexpr int kOverheadHeight = 60;
+    static constexpr int kOverheadWidth = 160;
+    static constexpr int kOverheadHeight = 120;
+    static constexpr int kNoiseSize = 64;
 
     enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
 
-    struct OverheadTexel {
-        uint8_t leaf;     // 0=开阔天窗, 255=浓密树影（含岸边收暗）
-        uint8_t sky_sun;  // 高 4 位: 天空/云影亮度 (0..15)，低 4 位: 阳光斑块强度 (0..15)
+    // 1 字节紧凑环境贴图（160×120 = 19.2 KB 常驻内部 SRAM）：
+    // 高 5 位 sky_open (0..31): 0=浓密树影, 31=清透天窗（含云影层次与岸边收暗）
+    // 低 3 位 sun      (0..7) : 树冠缝隙漏下的阳光斑块强度
+    using OverheadTexel = uint8_t;
+
+    // 有机非周期水波法线坡度图（64×64×2 B = 8 KB 常驻内部 SRAM，无缝平铺）
+    struct NoiseSlope {
+        int8_t gx;
+        int8_t gy;
     };
 
     struct Pellet {
@@ -121,12 +128,13 @@ private:
         int sorted_koi[kMaxKoi] = {};
         int koi_count = 0;
         int surface_tick = -1;
-        int16_t slope_x[kSurfaceRows + 1][kSurfaceCols + 1] = {};
-        int16_t slope_y[kSurfaceRows + 1][kSurfaceCols + 1] = {};
-        int8_t breeze_dx = 0;
-        int8_t breeze_dy = 0;
-        int fine_phase_a = 0;
-        int fine_phase_b = 0;
+        int wave_ox1 = 0;
+        int wave_oy1 = 0;
+        int wave_ox2 = 0;
+        int wave_oy2 = 0;
+        int breeze_dx = 0;
+        int breeze_dy = 0;
+        float surface_time = 0.0f;
     };
 
     struct FishAvoidance {
@@ -138,6 +146,7 @@ private:
     void InitLotusCove();
     void InitSurfaceTiles(const KoiAssetStore& store);
     void InitOverheadMap(const KoiAssetStore& store);
+    void InitNoiseSlopeTile();
     void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
@@ -148,6 +157,8 @@ private:
     void PrepareWaterSurface(RenderSnapshot& snap) const;
     void RenderWaterSurfaceBand(const RenderSnapshot& snap, const KoiAssetStore& store,
                                 int clip_y0, int clip_y1) const;
+    void RenderSunGlintsBand(const RenderSnapshot& snap, const KoiAssetStore& store,
+                             int clip_y0, int clip_y1) const;
     void RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
     void RenderPelletsAndSparklesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
 
@@ -169,6 +180,7 @@ private:
     Sparkle sparkles_[kMaxSparkles] = {};
     SurfaceTile surface_tiles_[kSurfaceRows][kSurfaceCols] = {};
     OverheadTexel* overhead_map_ = nullptr;
+    NoiseSlope* noise_slope_ = nullptr;
 
     mutable RenderSnapshot snapshot_ = {};
 };

@@ -29,12 +29,12 @@ constexpr float kFoodStartTailBoost = 0.18f;
 constexpr float kShoreFadePx = 6.0f;
 constexpr float kSurfaceShoreFadePx = 10.0f;
 
-// 64 点细碎微波正弦查表（范围 -64..+64），用于 8x8 网格内生成像素级水纹与碎光。
-constexpr int8_t kFineSin[64] = {
-      0,   6,  12,  19,  24,  30,  36,  41,  45,  49,  53,  56,  59,  61,  63,  64,
-     64,  64,  63,  61,  59,  56,  53,  49,  45,  41,  36,  30,  24,  19,  12,   6,
-      0,  -6, -12, -19, -24, -30, -36, -41, -45, -49, -53, -56, -59, -61, -63, -64,
-    -64, -64, -63, -61, -59, -56, -53, -49, -45, -41, -36, -30, -24, -19, -12,  -6,
+// 4×4 有序 Bayer 抖动表（0..15），用于 5-bit 权重平滑消色带，无噪点、无网格感。
+constexpr uint8_t kBayer4[4][4] = {
+    { 0,  8,  2, 10},
+    {12,  4, 14,  6},
+    { 3, 11,  1,  9},
+    {15,  7, 13,  5},
 };
 
 inline float Smoothstep(float edge0, float edge1, float x) {
@@ -42,7 +42,6 @@ inline float Smoothstep(float edge0, float edge1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-// 仅在 InitOverheadMap 预烘焙时调用的 2D 确定性梯度/值噪声与多八度 FBM。
 inline float Hash21(int ix, int iy) {
     uint32_t h = static_cast<uint32_t>(ix) * 374761393U ^ static_cast<uint32_t>(iy) * 668265263U;
     h = (h ^ (h >> 13)) * 1274126177U;
@@ -64,12 +63,34 @@ inline float ValueNoise2D(float x, float y) {
     return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
 }
 
+// 周期无缝可平铺的 2D 值噪声，用于烘焙 64×64 有机水波法线图。
+inline float TileableNoise2D(float x, float y, int period, int seed) {
+    const int ix = static_cast<int>(std::floorf(x));
+    const int iy = static_cast<int>(std::floorf(y));
+    const float fx = x - static_cast<float>(ix);
+    const float fy = y - static_cast<float>(iy);
+    const float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+    const float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+    auto wrap = [period](int v) {
+        int m = v % period;
+        return m < 0 ? m + period : m;
+    };
+    const int x0 = wrap(ix) + seed * 31;
+    const int x1 = wrap(ix + 1) + seed * 31;
+    const int y0 = wrap(iy) + seed * 17;
+    const int y1 = wrap(iy + 1) + seed * 17;
+    const float a = Hash21(x0, y0);
+    const float b = Hash21(x1, y0);
+    const float c = Hash21(x0, y1);
+    const float d = Hash21(x1, y1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+
 float FbmNoise(float x, float y, int octaves) {
     float sum = 0.0f;
     float amp = 0.5f;
     for (int i = 0; i < octaves; ++i) {
         sum += amp * ValueNoise2D(x, y);
-        // 每层旋转 37° 并错开偏移，消除轴对齐网格感（参考 deskworlds TURN 矩阵）。
         const float nx = 1.6f * x + 1.2f * y + 17.1f;
         const float ny = -1.2f * x + 1.6f * y + 9.2f;
         x = nx;
@@ -77,17 +98,6 @@ float FbmNoise(float x, float y, int octaves) {
         amp *= 0.5f;
     }
     return sum;
-}
-
-inline unsigned SurfaceDither8(unsigned x, unsigned y) {
-    // 2×2 空间哈希抖动（0..255），消除 RGB565 暗水面色带。
-    const unsigned pixel = (x & 1U) + ((y & 1U) << 1);
-    uint32_t hash = (x >> 1) * 0x9E3779B9U ^ (y >> 1) * 0x85EBCA6BU;
-    hash = (hash ^ (hash >> 16)) * 0x7FEB352DU;
-    hash ^= hash >> 16;
-    const unsigned bin = pixel ^ (hash >> 30);
-    const unsigned offset = (hash >> (pixel * 6)) & 63U;
-    return bin * 64U + offset;
 }
 
 inline float RandF(float lo, float hi) {
@@ -130,8 +140,8 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
     const float inv_hw = 1.0f / half_w;
     const float wave_freq = double_ring ? (kTwoPi / half_w) : (kPi / half_w);
     const float amp_scale = (static_cast<float>(peak_alpha) * (1.0f / 255.0f)) * fade;
-    const uint16_t crest_col = gfx::Rgb565(168, 206, 224);
-    const uint16_t glint_col = gfx::Rgb565(255, 242, 204);
+    const uint16_t crest_col = gfx::Rgb565(132, 178, 198);
+    const uint16_t glint_col = gfx::Rgb565(255, 244, 208);
     const uint16_t trough_col = gfx::Rgb565(2, 8, 12);
     uint16_t* pixels = canvas.data();
 
@@ -139,7 +149,7 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
         const float dy = (static_cast<float>(y) + 0.5f) - cy;
         const float dy2 = dy * dy;
         uint16_t* row = pixels + y * w;
-        const int oy = std::min(ov_h - 1, y >> 2);
+        const int oy = std::min(ov_h - 1, y >> 1);
 
         for (int x = min_x; x <= max_x; ++x) {
             const float dx = (static_cast<float>(x) + 0.5f) - cx;
@@ -164,21 +174,21 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
             const float water = std::min(1.0f, shore / kShoreFadePx);
             const float shade = wave * (0.24f + 0.76f * sky_dot) * env * water;
 
-            if (shade > 0.03f) {
-                const float shoulder = shade * (1.15f - 0.35f * shade);
-                const uint8_t a = static_cast<uint8_t>(std::min(76.0f, shoulder * 155.0f));
+            if (shade > 0.035f) {
+                const float shoulder = shade * (1.12f - 0.35f * shade);
+                const uint8_t a = static_cast<uint8_t>(std::min(68.0f, shoulder * 140.0f));
                 if (a >= 4) row[x] = gfx::AddRgb565(row[x], crest_col, a);
-                if (ov_bytes && sky_dot > 0.68f && wave > 0.55f) {
-                    const int ox = std::min(ov_w - 1, x >> 2);
-                    const uint8_t sun4 = ov_bytes[(oy * ov_w + ox) * 2 + 1] & 0x0FU;
-                    if (sun4 >= 4) {
-                        const float sp = (sky_dot - 0.68f) * (wave - 0.55f) * env * water * (static_cast<float>(sun4) * (1.0f / 15.0f));
-                        const uint8_t ga = static_cast<uint8_t>(std::min(165.0f, sp * 1100.0f));
+                if (ov_bytes && sky_dot > 0.74f && wave > 0.64f) {
+                    const int ox = std::min(ov_w - 1, x >> 1);
+                    const uint8_t sun3 = ov_bytes[oy * ov_w + ox] & 0x07U;
+                    if (sun3 >= 3) {
+                        const float sp = (sky_dot - 0.74f) * (wave - 0.64f) * env * water * (static_cast<float>(sun3) * (1.0f / 7.0f));
+                        const uint8_t ga = static_cast<uint8_t>(std::min(145.0f, sp * 1200.0f));
                         if (ga >= 12) row[x] = gfx::AddRgb565(row[x], glint_col, ga);
                     }
                 }
             } else if (shade < -0.025f) {
-                const uint8_t a = static_cast<uint8_t>(std::min(52.0f, (-shade) * 115.0f));
+                const uint8_t a = static_cast<uint8_t>(std::min(50.0f, (-shade) * 110.0f));
                 if (a >= 4) row[x] = gfx::BlendRgb565(row[x], trough_col, a);
             }
         }
@@ -191,6 +201,10 @@ KoiPondScene::~KoiPondScene() {
     if (overhead_map_) {
         heap_caps_free(overhead_map_);
         overhead_map_ = nullptr;
+    }
+    if (noise_slope_) {
+        heap_caps_free(noise_slope_);
+        noise_slope_ = nullptr;
     }
 }
 
@@ -209,6 +223,7 @@ bool KoiPondScene::Init(int width, int height, gfx::BandWorker* worker) {
     snapshot_.surface_tick = -1;
     InitSurfaceTiles(store);
     InitOverheadMap(store);
+    InitNoiseSlopeTile();
     ambient_drop_timer_ = RandF(4.5f, 8.5f);
     drizzle_timer_ = 0.0f;
     drizzle_drops_left_ = 0;
@@ -1134,7 +1149,7 @@ void KoiPondScene::InitSurfaceTiles(const KoiAssetStore& store) {
 void KoiPondScene::InitOverheadMap(const KoiAssetStore& store) {
     const size_t bytes = static_cast<size_t>(kOverheadWidth) * kOverheadHeight * sizeof(OverheadTexel);
     if (!overhead_map_) {
-        // 80×60×2 = 9.6 KB 常驻内部 SRAM，彻底消除每帧数万次 PSRAM 随机读 Cache Miss。
+        // 160×120×1 = 19.2 KB 常驻内部 SRAM，保证细腻天窗边界且零 PSRAM 随机读。
         overhead_map_ = static_cast<OverheadTexel*>(heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         if (!overhead_map_) {
             overhead_map_ = static_cast<OverheadTexel*>(heap_caps_malloc(bytes, MALLOC_CAP_8BIT));
@@ -1146,146 +1161,176 @@ void KoiPondScene::InitOverheadMap(const KoiAssetStore& store) {
         return;
     }
 
-    // 参考 deskworlds OVERHEAD_FRAG / SUN_FRAG：一次性预烘焙头顶树冠、天空云影与阳光斑块。
+    // 参考 deskworlds OVERHEAD_FRAG / SUN_FRAG：生成“浓密深绿树荫 + 柔和天窗 + 稀疏阳光斑块”。
     for (int oy = 0; oy < kOverheadHeight; ++oy) {
-        const float sy = static_cast<float>(oy * 4 + 2);
+        const int sy = oy * 2 + 1;
         const float py = (static_cast<float>(oy) / static_cast<float>(kOverheadHeight) - 0.5f) * 2.2f;
         for (int ox = 0; ox < kOverheadWidth; ++ox) {
-            const float sx = static_cast<float>(ox * 4 + 2);
+            const int sx = ox * 2 + 1;
             const float px = (static_cast<float>(ox) / static_cast<float>(kOverheadWidth) - 0.5f) * 2.93f;
 
-            // 树冠稀疏开窗主轮廓 + 细碎叶隙（旋转坐标系消除网格感）
-            const float canopy_n = FbmNoise(px * 0.72f + 3.7f, py * 0.72f + 1.9f, 4);
-            const float open = 1.0f - Smoothstep(0.35f, 0.54f, canopy_n);
-            const float rx = 0.6f * px - 0.8f * py;
-            const float ry = 0.8f * px + 0.6f * py;
-            const float holes = FbmNoise(rx * 3.4f + 7.0f, ry * 3.4f + 7.0f, 3)
-                              + 0.24f * (ValueNoise2D(px * 13.0f + 2.0f, py * 13.0f + 2.0f) - 0.5f);
-            float leaf = Smoothstep(0.41f, 0.61f, holes + (1.0f - open) * 0.48f);
+            // 域扭曲让树冠边界完全有机柔和，绝无块状感
+            const float wx = px + 0.28f * (FbmNoise(px * 1.1f + 1.3f, py * 1.1f + 4.7f, 2) - 0.5f);
+            const float wy = py + 0.28f * (FbmNoise(px * 1.1f + 8.2f, py * 1.1f + 2.1f, 2) - 0.5f);
 
-            // 四周靠近池岸/假山垂荫处自然收暗（hush），池心保留几片清亮天窗
-            const float shore = store.SamplePixelShoreDistance(static_cast<int>(sx), static_cast<int>(sy));
-            const float shore_hush = 1.0f - Smoothstep(2.0f, 26.0f, shore);
-            const float edge_hush = std::max(Smoothstep(0.68f, 0.96f, std::fabs(px / 1.465f)),
-                                             Smoothstep(0.66f, 0.96f, std::fabs(py / 1.1f)));
-            const float hush = std::max(shore_hush * 0.88f, edge_hush * 0.75f);
+            const float canopy_n = FbmNoise(wx * 0.72f + 3.7f, wy * 0.72f + 1.9f, 4);
+            const float open = 1.0f - Smoothstep(0.37f, 0.56f, canopy_n);
+            const float rx = 0.6f * wx - 0.8f * wy;
+            const float ry = 0.8f * wx + 0.6f * wy;
+            const float holes = FbmNoise(rx * 2.8f + 7.0f, ry * 2.8f + 7.0f, 3)
+                              + 0.18f * (ValueNoise2D(wx * 9.0f + 2.0f, wy * 9.0f + 2.0f) - 0.5f);
+            float leaf = Smoothstep(0.43f, 0.63f, holes + (1.0f - open) * 0.52f);
+
+            // 池岸与四角垂荫自然收暗（hush），仅保留池中偏开阔处的清晰天窗
+            const float shore = store.SamplePixelShoreDistance(sx, sy);
+            const float shore_hush = 1.0f - Smoothstep(3.0f, 28.0f, shore);
+            const float edge_hush = std::max(Smoothstep(0.62f, 0.94f, std::fabs(px / 1.465f)),
+                                             Smoothstep(0.60f, 0.94f, std::fabs(py / 1.1f)));
+            const float hush = std::max(shore_hush * 0.92f, edge_hush * 0.82f);
             leaf = std::max(leaf, hush);
 
-            // 天空柔和云影
-            const float sky = FbmNoise(px * 0.95f + 3.0f, py * 0.95f + 3.0f, 3);
+            // 天窗亮度融入柔和云影明暗变化
+            const float cloud = 0.65f + 0.35f * FbmNoise(px * 0.95f + 3.0f, py * 0.95f + 3.0f, 3);
+            const float sky_open = (1.0f - leaf) * cloud;
 
-            // 阳光斑块（由右上方树冠缝隙斜射落到池面，决定波光粼粼的亮区）
-            const float qx = px + 0.42f;
-            const float qy = py - 0.34f;
-            const float sx_rot = (0.8f * qx + 0.6f * qy) * 0.72f + 3.7f;
-            const float sy_rot = (-0.6f * qx + 0.8f * qy) * 0.72f + 1.9f;
+            // 阳光斑块（从右上方树冠缝隙斜落，决定波光粼粼的闪耀区域）
+            const float qx = wx + 0.38f;
+            const float qy = wy - 0.30f;
+            const float sx_rot = (0.8f * qx + 0.6f * qy) * 0.75f + 3.7f;
+            const float sy_rot = (-0.6f * qx + 0.8f * qy) * 0.75f + 1.9f;
             const float sun_n = FbmNoise(sx_rot, sy_rot, 3);
-            const float sun = (1.0f - Smoothstep(0.32f, 0.49f, sun_n)) * (1.0f - hush * 0.85f);
+            const float sun = (1.0f - Smoothstep(0.31f, 0.48f, sun_n)) * (1.0f - hush * 0.90f);
 
-            const uint8_t sky4 = static_cast<uint8_t>(std::clamp(sky * 15.0f + 0.5f, 0.0f, 15.0f));
-            const uint8_t sun4 = static_cast<uint8_t>(std::clamp(sun * 15.0f + 0.5f, 0.0f, 15.0f));
-            auto& dst = overhead_map_[oy * kOverheadWidth + ox];
-            dst.leaf = static_cast<uint8_t>(std::clamp(leaf * 255.0f, 0.0f, 255.0f));
-            dst.sky_sun = static_cast<uint8_t>((sky4 << 4) | sun4);
+            const uint8_t sky5 = static_cast<uint8_t>(std::clamp(sky_open * 31.0f + 0.5f, 0.0f, 31.0f));
+            const uint8_t sun3 = static_cast<uint8_t>(std::clamp(sun * 7.0f + 0.5f, 0.0f, 7.0f));
+            overhead_map_[oy * kOverheadWidth + ox] = static_cast<uint8_t>((sky5 << 3) | sun3);
         }
     }
 }
 
+void KoiPondScene::InitNoiseSlopeTile() {
+    const size_t bytes = static_cast<size_t>(kNoiseSize) * kNoiseSize * sizeof(NoiseSlope);
+    if (!noise_slope_) {
+        // 64×64×2 = 8 KB 常驻内部 SRAM，模拟 deskworlds 非周期有机水波梯度场，彻底杜绝正交网格。
+        noise_slope_ = static_cast<NoiseSlope*>(heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        if (!noise_slope_) {
+            noise_slope_ = static_cast<NoiseSlope*>(heap_caps_malloc(bytes, MALLOC_CAP_8BIT));
+        }
+    }
+    if (!noise_slope_) return;
+
+    float* height = static_cast<float*>(heap_caps_malloc(kNoiseSize * kNoiseSize * sizeof(float), MALLOC_CAP_8BIT));
+    if (!height) return;
+
+    // 1. 构建无缝可平铺的多八度域扭曲有机水波高度场
+    for (int y = 0; y < kNoiseSize; ++y) {
+        const float v = static_cast<float>(y) / static_cast<float>(kNoiseSize);
+        for (int x = 0; x < kNoiseSize; ++x) {
+            const float u = static_cast<float>(x) / static_cast<float>(kNoiseSize);
+            // 先做轻微无缝域扭曲，打破任何轴向对齐
+            const float du = (TileableNoise2D(u * 3.0f, v * 3.0f, 3, 11) - 0.5f) * 0.22f;
+            const float dv = (TileableNoise2D(u * 3.0f + 1.3f, v * 3.0f + 2.1f, 3, 23) - 0.5f) * 0.22f;
+            const float wu = u + du;
+            const float wv = v + dv;
+            const float h = 0.54f * TileableNoise2D(wu * 3.0f, wv * 3.0f, 3, 1)
+                          + 0.30f * TileableNoise2D(wu * 6.0f + 1.7f, wv * 6.0f + 2.9f, 6, 5)
+                          + 0.16f * TileableNoise2D(wu * 11.0f + 4.3f, wv * 11.0f + 0.7f, 11, 9);
+            height[y * kNoiseSize + x] = h;
+        }
+    }
+
+    // 2. 环绕中心差分求连续法线斜率 (gx, gy)，缩放到 int8 (-96..+96)
+    constexpr int kMask = kNoiseSize - 1;
+    for (int y = 0; y < kNoiseSize; ++y) {
+        const int ym = (y - 1) & kMask;
+        const int yp = (y + 1) & kMask;
+        for (int x = 0; x < kNoiseSize; ++x) {
+            const int xm = (x - 1) & kMask;
+            const int xp = (x + 1) & kMask;
+            const float gx = (height[y * kNoiseSize + xp] - height[y * kNoiseSize + xm]) * 460.0f;
+            const float gy = (height[yp * kNoiseSize + x] - height[ym * kNoiseSize + x]) * 460.0f;
+            noise_slope_[y * kNoiseSize + x] = {
+                static_cast<int8_t>(std::clamp(gx, -96.0f, 96.0f)),
+                static_cast<int8_t>(std::clamp(gy, -96.0f, 96.0f)),
+            };
+        }
+    }
+    heap_caps_free(height);
+}
+
 void KoiPondScene::PrepareWaterSurface(RenderSnapshot& snap) const {
-    constexpr float kSurfaceHz = 10.0f;
+    constexpr float kSurfaceHz = 12.0f;
     const int tick = static_cast<int>(elapsed_sec_ * kSurfaceHz);
     if (snap.surface_tick == tick) return;
     snap.surface_tick = tick;
     const float t = static_cast<float>(tick) / kSurfaceHz;
+    snap.surface_time = t;
 
-    // 微风轻拂头顶树影的缓慢摆动偏移（80×60 贴图坐标系，±1 texel ≈ ±4 屏幕像素）
-    snap.breeze_dx = static_cast<int8_t>(std::lroundf(1.0f * gfx::FastSin(t * 0.31f)));
-    snap.breeze_dy = static_cast<int8_t>(std::lroundf(1.0f * gfx::FastSin(t * 0.27f + 1.57f)));
-    snap.fine_phase_a = static_cast<int>(t * 12.0f) & 63;
-    snap.fine_phase_b = static_cast<int>(t * 17.0f) & 63;
+    // 两层有机噪声波纹沿非正交方向缓慢平流，绝不产生规则网格或驻波。
+    snap.wave_ox1 = static_cast<int>(std::floorf(t * 4.2f)) & (kNoiseSize - 1);
+    snap.wave_oy1 = static_cast<int>(std::floorf(t * 2.1f)) & (kNoiseSize - 1);
+    snap.wave_ox2 = static_cast<int>(std::floorf(-t * 5.4f)) & (kNoiseSize - 1);
+    snap.wave_oy2 = static_cast<int>(std::floorf(t * 6.8f)) & (kNoiseSize - 1);
 
-    // 参考 deskworlds CHOP_FRAG：4 组斜交微风波列 + 相位弯曲 + 漂移阵风包络，
-    // 在 41×31 粗网格上生成连续平滑的水面法线坡度场 (slope_x, slope_y)。
-    for (int row = 0; row <= kSurfaceRows; ++row) {
-        const float py = (static_cast<float>(row * kSurfaceTileSize) / 240.0f - 0.5f) * 2.2f;
-        for (int col = 0; col <= kSurfaceCols; ++col) {
-            const float px = (static_cast<float>(col * kSurfaceTileSize) / 320.0f - 0.5f) * 2.93f;
-
-            const float wx = px + 0.16f * gfx::FastSin(py * 2.4f + t * 0.35f)
-                                + 0.07f * gfx::FastSin(px * 4.3f - py * 3.1f - t * 0.42f);
-            const float wy = py + 0.16f * gfx::FastSin(px * 2.1f - t * 0.29f + 1.3f)
-                                + 0.07f * gfx::FastSin(px * 3.7f + py * 4.1f + t * 0.38f);
-
-            const float w0 = gfx::FastSin((wx * 0.92f + wy * 0.39f) * 14.5f - t * 2.4f);
-            const float w1 = gfx::FastSin((wx * -0.50f + wy * 0.87f) * 19.5f - t * 3.1f + 1.3f);
-            const float w2 = gfx::FastSin((wx * 0.26f - wy * 0.97f) * 26.0f - t * 3.8f + 4.1f);
-            const float w3 = gfx::FastSin((wx * 0.71f + wy * 0.71f) * 6.8f - t * 1.4f + 0.7f);
-
-            const float gx = 0.92f * 0.34f * w0 - 0.50f * 0.28f * w1 + 0.26f * 0.22f * w2 + 0.71f * 0.42f * w3;
-            const float gy = 0.39f * 0.34f * w0 + 0.87f * 0.28f * w1 - 0.97f * 0.22f * w2 + 0.71f * 0.42f * w3;
-
-            const float g_wave = 0.5f + 0.5f * gfx::FastSin(px * 1.55f + py * 0.95f - t * 0.45f)
-                                             * gfx::FastSin(px * 0.85f - py * 1.65f + t * 0.31f + 0.9f);
-            const float gust = 0.52f + 1.05f * g_wave;
-
-            snap.slope_x[row][col] = static_cast<int16_t>(std::clamp(gx * gust * 145.0f, -240.0f, 240.0f));
-            snap.slope_y[row][col] = static_cast<int16_t>(std::clamp(gy * gust * 145.0f, -240.0f, 240.0f));
-        }
-    }
+    // 微风轻拂头顶树影的极慢摇曳偏移（160×120 贴图坐标系，±2 texel）
+    snap.breeze_dx = static_cast<int>(std::lroundf(1.8f * gfx::FastSin(t * 0.29f)));
+    snap.breeze_dy = static_cast<int>(std::lroundf(1.4f * gfx::FastSin(t * 0.24f + 1.57f)));
 }
 
 IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
                                                   const KoiAssetStore& store,
                                                   int clip_y0, int clip_y1) const {
-    if (!overhead_map_) return;
+    if (!overhead_map_ || !noise_slope_) return;
     auto& canvas = *snap.canvas;
     const int width = canvas.width();
     const int x_limit = std::min(width, kSurfaceCols * kSurfaceTileSize);
     const int y_limit = std::min({clip_y1, canvas.height(), kSurfaceRows * kSurfaceTileSize});
     uint16_t* const pixels = canvas.data();
     const OverheadTexel* const overhead = overhead_map_;
+    const NoiseSlope* const slope_tile = noise_slope_;
+    constexpr int kNMask = kNoiseSize - 1;
+
+    const int ox1 = snap.wave_ox1;
+    const int oy1 = snap.wave_oy1;
+    const int ox2 = snap.wave_ox2;
+    const int oy2 = snap.wave_oy2;
     const int breeze_dx = snap.breeze_dx;
     const int breeze_dy = snap.breeze_dy;
-    const int phase_a = snap.fine_phase_a;
-    const int phase_b = snap.fine_phase_b;
-
-    constexpr int kGlintTargetX = 74;
-    constexpr int kGlintTargetY = -52;
-    constexpr int kGlintRadius2 = 960;
 
     for (int y = std::max(0, clip_y0); y < y_limit; ++y) {
         uint16_t* const row = pixels + y * width;
         const int grid_y = y >> 3;
-        const int fy = y & 7;
-        const int inv_fy = 8 - fy;
-        const auto& sx0_row = snap.slope_x[grid_y];
-        const auto& sx1_row = snap.slope_x[grid_y + 1];
-        const auto& sy0_row = snap.slope_y[grid_y];
-        const auto& sy1_row = snap.slope_y[grid_y + 1];
-        const int base_oy = (y >> 2) + breeze_dy;
-        const int fine_ya = y * 2 + phase_a;
-        const int fine_yb = -y * 3 + phase_b;
-        const int fine_yc = y * 3 + phase_a + 16;
-        const int fine_yd = y * 5 - phase_b;
+        const uint8_t* const bayer_row = kBayer4[y & 3];
+        const NoiseSlope* const s1_row = slope_tile + (((y >> 1) + oy1) & kNMask) * kNoiseSize;
+        const NoiseSlope* const s2_row = slope_tile + ((y + oy2) & kNMask) * kNoiseSize;
+        const int base_oy = (y >> 1) + breeze_dy;
 
         for (int col = 0; (col << 3) < x_limit; ++col) {
             const SurfaceTile tile = surface_tiles_[grid_y][col];
             if (tile == SurfaceTile::kLand) continue;
 
-            const int sx_l = sx0_row[col] * inv_fy + sx1_row[col] * fy;
-            const int sx_r = sx0_row[col + 1] * inv_fy + sx1_row[col + 1] * fy;
-            const int sy_l = sy0_row[col] * inv_fy + sy1_row[col] * fy;
-            const int sy_r = sy0_row[col + 1] * inv_fy + sy1_row[col + 1] * fy;
-
             const int x0 = col << 3;
             const int x1 = std::min(x0 + kSurfaceTileSize, x_limit);
-            int sx_acc = sx_l << 3;
-            int sy_acc = sy_l << 3;
-            const int dsx2 = (sx_r - sx_l) * 2;
-            const int dsy2 = (sy_r - sy_l) * 2;
 
-            // 每 2 个水平像素成对计算倒影查表与菲涅耳基础权重，大幅降低内部循环开销。
-            for (int x = x0; x < x1; x += 2, sx_acc += dsx2, sy_acc += dsy2) {
+            for (int x = x0; x < x1; ++x) {
+                // 1. 双层有机非周期噪声法线叠加（完全无网格感，纯内部 SRAM 读取）
+                const NoiseSlope& n1 = s1_row[((x >> 1) + ox1) & kNMask];
+                const NoiseSlope& n2 = s2_row[(x + ox2) & kNMask];
+                const int nx = static_cast<int>(n1.gx) + (static_cast<int>(n2.gx) >> 1);
+                const int ny = static_cast<int>(n1.gy) + (static_cast<int>(n2.gy) >> 1);
+
+                // 2. 用有机波坡柔和扭曲坐标，查询 160×120 头顶树冠与天窗倒影
+                int ov_x = (x >> 1) + (nx >> 5) + breeze_dx;
+                int ov_y = base_oy + (ny >> 5);
+                if (ov_x < 0) ov_x = 0; else if (ov_x >= kOverheadWidth) ov_x = kOverheadWidth - 1;
+                if (ov_y < 0) ov_y = 0; else if (ov_y >= kOverheadHeight) ov_y = kOverheadHeight - 1;
+                const uint8_t ov = overhead[ov_y * kOverheadWidth + ov_x];
+                const int sky_open = ov >> 3;  // 0..31
+
+                // 树荫区且波面未朝向天光时直接跳过 PSRAM 读写，既保深邃通透又大幅提帧！
+                const int sun_dot = -((nx * 195 - ny * 160) >> 8);  // 迎光波面 > 0
+                if (sky_open == 0 && sun_dot < 18) continue;
+
                 int shore_weight = 256;
                 if (tile == SurfaceTile::kShore) {
                     const float dist = store.SamplePixelShoreDistance(x, y);
@@ -1297,110 +1342,135 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
                     }
                 }
 
-                const int sx = sx_acc >> 6;
-                const int sy = sy_acc >> 6;
-                const int fine_x = (kFineSin[(x * 3 + fine_ya) & 63]
-                                  + kFineSin[(x * 5 + fine_yb) & 63]) >> 2;
-                const int fine_y = (kFineSin[(fine_yc - x * 2) & 63]
-                                  + kFineSin[(x * 2 + fine_yd) & 63]) >> 2;
-                const int nx = sx + fine_x;
-                const int ny = sy + fine_y;
+                // 3. 克制的物理菲涅耳反射（彻底杜绝发白）：
+                //    平静天窗仅 4%~7%，迎光起伏波面柔升至 12%~21%，呈现清透湖蓝丝绸倒影。
+                const int slope2 = (nx * nx + ny * ny) >> 10;  // 0..~24
+                int facing = sun_dot > 0 ? sun_dot : 0;
+                int alpha = (sky_open * 3) >> 2;               // 平静天窗 0..23 (0..9%)
+                alpha += ((sky_open + 6) * (facing + slope2)) >> 6;
+                if (alpha > 60) alpha = 60;                    // 封顶 ~23%，绝不糊白
+                if (shore_weight < 256) {
+                    alpha = (alpha * shore_weight) >> 8;
+                }
+                if (alpha < 4) continue;
 
-                // 1. 内部 SRAM 单周期查表采样头顶树冠与天空倒影
-                int ox = (x >> 2) + ((nx * 3) >> 7) + breeze_dx;
-                int oy = base_oy + ((ny * 3) >> 7);
-                if (ox < 0) ox = 0; else if (ox >= kOverheadWidth) ox = kOverheadWidth - 1;
-                if (oy < 0) oy = 0; else if (oy >= kOverheadHeight) oy = kOverheadHeight - 1;
-                const OverheadTexel ov = overhead[oy * kOverheadWidth + ox];
+                // 4. 亮鱼表面“水膜覆盖感”：仅对浅水高亮鱼身略微增强天窗波光
+                const uint16_t dst = row[x];
+                const int luma = ((dst >> 11) & 31) + ((dst >> 6) & 31) + (dst & 31);
+                if (luma > 28 && sky_open > 4) {
+                    alpha += ((luma - 28) * sky_open) >> 7;
+                    if (alpha > 72) alpha = 72;
+                }
 
-                // 2. 定向天光（迎光坡面提亮，背光压暗）+ 树冠叶影混合
-                const int sun_dot = -((nx * 205 - ny * 154) >> 8);
-                int sky_boost = 136 + ((sun_dot * 3) >> 1);
-                if (sky_boost < 76) sky_boost = 76;
-                else if (sky_boost > 290) sky_boost = 290;
+                // 5. 清冷通透的淡湖蓝/青灰天光色（随迎光坡度平滑提亮，拒绝惨白）
+                int boost = 148 + (sun_dot * 2);
+                if (boost < 92) boost = 92;
+                else if (boost > 256) boost = 256;
 
-                const int sky4 = ov.sky_sun >> 4;
-                const int sun4 = ov.sky_sun & 0x0F;
-                const int sky_lum = ((112 + sky4 * 10) * sky_boost) >> 8;
-                int sky_r = (sky_lum * 22) >> 8;
-                int sky_g = (sky_lum * 52) >> 8;
-                int sky_b = (sky_lum * 28) >> 8;
-                if (sky_r > 31) sky_r = 31;
-                if (sky_g > 63) sky_g = 63;
-                if (sky_b > 31) sky_b = 31;
-
-                const int fol_r = 1 + (sky4 >> 2);
-                const int fol_g = 4 + ((sky4 * 5) >> 3);
-                const int fol_b = 1 + (sky4 >> 3);
-
-                const int leaf = ov.leaf;
-                const int inv_leaf = 255 - leaf;
-                const int ref_r = (sky_r * inv_leaf + fol_r * leaf) >> 8;
-                const int ref_g = (sky_g * inv_leaf + fol_g * leaf) >> 8;
-                const int ref_b = (sky_b * inv_leaf + fol_b * leaf) >> 8;
+                // RGB565 目标倒影色：湖蓝灰 -> 迎光微银青，饱和克制
+                const int ref_r = (13 * boost) >> 8;  // 约 4..13 (RGB8: 32..104)
+                const int ref_g = (35 * boost) >> 8;  // 约 12..35 (RGB8: 48..140)
+                const int ref_b = (21 * boost) >> 8;  // 约 7..21 (RGB8: 56..168)
                 const uint32_t ref_exp = gfx::detail::ExpandRgb565(
                     static_cast<uint16_t>((ref_r << 11) | (ref_g << 5) | ref_b));
 
-                const int slope2 = (nx * nx + ny * ny) >> 9;
-                int base_fresnel = 18 + (slope2 > 68 ? 68 : slope2);  // 0..86
-                if (shore_weight < 256) {
-                    base_fresnel = (base_fresnel * shore_weight) >> 8;
+                // 4×4 Bayer 抖动映射 0..255 -> 0..32 权重，一条 32 位展开指令完成无色带混色
+                const int dith = bayer_row[x & 3] >> 1;  // 0..7
+                uint32_t w5 = static_cast<uint32_t>((alpha + dith) >> 3);
+                if (w5 == 0U) continue;
+                if (w5 > 32U) w5 = 32U;
+
+                row[x] = gfx::detail::CollapseRgb565(
+                    gfx::detail::BlendExpandedRgb565(gfx::detail::ExpandRgb565(dst), ref_exp, w5));
+            }
+        }
+    }
+}
+
+IRAM_ATTR void KoiPondScene::RenderSunGlintsBand(const RenderSnapshot& snap,
+                                                 const KoiAssetStore& store,
+                                                 int clip_y0, int clip_y1) const {
+    if (!overhead_map_ || !noise_slope_) return;
+    auto& canvas = *snap.canvas;
+    const int w = canvas.width();
+    const int h = canvas.height();
+    uint16_t* const pixels = canvas.data();
+    const OverheadTexel* const overhead = overhead_map_;
+    const NoiseSlope* const slope_tile = noise_slope_;
+    constexpr int kNMask = kNoiseSize - 1;
+
+    // 稀疏有机碎光：将水面划分为 16×14 的非规则抖动微区，每区最多 1 颗随有机水波
+    // 恰好对准太阳反射倾角时瞬间闪耀又熄灭的暖金白星芒，彻底杜绝白块与网格感。
+    constexpr int kCellW = 16;
+    constexpr int kCellH = 14;
+    const int ox1 = snap.wave_ox1;
+    const int oy1 = snap.wave_oy1;
+    const int ox2 = snap.wave_ox2;
+    const int oy2 = snap.wave_oy2;
+    const float t = snap.surface_time;
+
+    // 目标镜面反射倾角（太阳来自右上方），仅极尖锐窗口内命中
+    constexpr int kTargetNx = 56;
+    constexpr int kTargetNy = -44;
+    constexpr int kGlintWin2 = 520;
+    const uint16_t core_col = gfx::Rgb565(255, 248, 220);
+    const uint16_t halo_col = gfx::Rgb565(232, 224, 188);
+
+    const int row0 = std::max(0, (clip_y0 - 2) / kCellH);
+    const int row1 = std::min((h - 1) / kCellH, (clip_y1 + 1) / kCellH);
+    const int cols = w / kCellW;
+
+    for (int cy = row0; cy <= row1; ++cy) {
+        for (int cx = 0; cx < cols; ++cx) {
+            uint32_t hsh = static_cast<uint32_t>(cx) * 0x9E3779B9U ^ static_cast<uint32_t>(cy) * 0x85EBCA6BU;
+            hsh = (hsh ^ (hsh >> 16)) * 0x7FEB352DU;
+            hsh ^= hsh >> 16;
+
+            // 每格唯一有机锚点 + 随水波轻微缓慢游动（±2 px）
+            const float phase = static_cast<float>(hsh & 255U) * (kTwoPi / 256.0f);
+            const int px = cx * kCellW + 2 + static_cast<int>((hsh >> 8) % (kCellW - 4))
+                         + static_cast<int>(std::lroundf(1.8f * gfx::FastSin(t * 0.7f + phase)));
+            const int py = cy * kCellH + 2 + static_cast<int>((hsh >> 16) % (kCellH - 4))
+                         + static_cast<int>(std::lroundf(1.5f * gfx::FastSin(t * 0.55f + phase * 1.3f)));
+            if (px < 2 || px >= w - 2 || py < clip_y0 || py >= clip_y1) continue;
+
+            // 仅在阳光穿透斑块且离岸有一定距离的水域闪烁
+            const uint8_t ov = overhead[(py >> 1) * kOverheadWidth + (px >> 1)];
+            const int sun3 = ov & 0x07;
+            if (sun3 < 3) continue;
+
+            const float shore = store.SamplePixelShoreDistance(px, py);
+            if (shore < 6.0f) continue;
+
+            // 读取同一有机法线场的当前倾角，叠加微弱高频相位起伏模拟锐利水珠闪耀
+            const NoiseSlope& n1 = slope_tile[(((py >> 1) + oy1) & kNMask) * kNoiseSize + (((px >> 1) + ox1) & kNMask)];
+            const NoiseSlope& n2 = slope_tile[((py + oy2) & kNMask) * kNoiseSize + ((px + ox2) & kNMask)];
+            const int nx = static_cast<int>(n1.gx) + (static_cast<int>(n2.gx) >> 1);
+            const int ny = static_cast<int>(n1.gy) + (static_cast<int>(n2.gy) >> 1);
+
+            const int dx = nx - kTargetNx;
+            const int dy = ny - kTargetNy;
+            const int d2 = dx * dx + dy * dy;
+            if (d2 >= kGlintWin2) continue;
+
+            // 极尖锐三次峰值 + 柔和呼吸包络，让星芒自然一闪一灭
+            const float u = 1.0f - static_cast<float>(d2) * (1.0f / static_cast<float>(kGlintWin2));
+            const float pulse = 0.55f + 0.45f * gfx::FastSin(t * (2.6f + (hsh & 7U) * 0.35f) + phase);
+            const float peak = u * u * u * pulse * (static_cast<float>(sun3) * (1.0f / 7.0f));
+            const int core_a = static_cast<int>(std::min(220.0f, peak * 380.0f));
+            if (core_a < 28) continue;
+
+            pixels[py * w + px] = gfx::AddRgb565(pixels[py * w + px], core_col, static_cast<uint8_t>(core_a));
+            // 仅最亮的少数主星芒带十字 1px 柔光晕
+            if (core_a > 105) {
+                const uint8_t ha = static_cast<uint8_t>((core_a - 75) >> 1);
+                pixels[py * w + (px - 1)] = gfx::AddRgb565(pixels[py * w + (px - 1)], halo_col, ha);
+                pixels[py * w + (px + 1)] = gfx::AddRgb565(pixels[py * w + (px + 1)], halo_col, ha);
+                if (py - 1 >= clip_y0) {
+                    pixels[(py - 1) * w + px] = gfx::AddRgb565(pixels[(py - 1) * w + px], halo_col, ha);
                 }
-
-                // 阳光波光粼粼预判（仅在阳光斑块内计算）
-                int glint_add = 0;
-                if (sun4 >= 3) {
-                    const int dgx = nx - kGlintTargetX;
-                    const int dgy = ny - kGlintTargetY;
-                    const int g2 = dgx * dgx + dgy * dgy;
-                    if (g2 < kGlintRadius2) {
-                        const int t = (kGlintRadius2 - g2) >> 3;  // 0..120
-                        glint_add = (((t * t) >> 9) * sun4) >> 3;
-                        if (shore_weight < 256) {
-                            glint_add = (glint_add * shore_weight) >> 8;
-                        }
-                    }
-                }
-
-                // 3. 对相邻 2 像素做 32 位展开混色 + 亮鱼水膜感 + 逐像素抖动防色带
-                const int pair_end = std::min(x + 2, x1);
-                for (int px = x; px < pair_end; ++px) {
-                    uint16_t dst = row[px];
-                    const int luma = ((dst >> 11) & 31) + ((dst >> 6) & 31) + (dst & 31);
-                    int fresnel = base_fresnel;
-                    if (luma > 24) {
-                        const int bright = luma - 24;
-                        fresnel += (bright * 5) >> 4;
-                        if (fresnel > 108) fresnel = 108;
-                        // 树影覆过亮鱼背部时的微压暗
-                        if (leaf > 128 && bright > 12) {
-                            const uint32_t dim_exp = gfx::detail::BlendExpandedRgb565(
-                                gfx::detail::ExpandRgb565(dst), 0U, 3U);
-                            dst = gfx::detail::CollapseRgb565(dim_exp);
-                        }
-                    }
-
-                    // 用 3-bit 抖动把 0..255 权重映射到 0..32，利用 ExpandRgb565 一条公式完成无色带 3 通道混色
-                    const int dith = static_cast<int>(SurfaceDither8(static_cast<unsigned>(px),
-                                                                     static_cast<unsigned>(y))) >> 5;  // 0..7
-                    uint32_t w5 = static_cast<uint32_t>((fresnel + dith) >> 3);
-                    if (w5 > 32U) w5 = 32U;
-                    uint16_t out = w5 > 0U
-                        ? gfx::detail::CollapseRgb565(
-                              gfx::detail::BlendExpandedRgb565(gfx::detail::ExpandRgb565(dst), ref_exp, w5))
-                        : dst;
-
-                    // 波光粼粼：仅在偶数/奇数字节错位点亮单颗锐利碎钻，避免变成 2px 粗块
-                    if (glint_add > 0 && ((px ^ y) & 1) == 0) {
-                        int r = ((out >> 11) & 31) + glint_add;
-                        int g = ((out >> 5) & 63) + (glint_add * 2) - (glint_add >> 3);
-                        int b = (out & 31) + ((glint_add * 3) >> 2);
-                        if (r > 31) r = 31;
-                        if (g > 63) g = 63;
-                        if (b > 31) b = 31;
-                        out = static_cast<uint16_t>((r << 11) | (g << 5) | b);
-                    }
-                    row[px] = out;
+                if (py + 1 < clip_y1) {
+                    pixels[(py + 1) * w + px] = gfx::AddRgb565(pixels[(py + 1) * w + px], halo_col, ha);
                 }
             }
         }
@@ -1462,8 +1532,9 @@ void KoiPondScene::RenderBand(const RenderSnapshot& snap, int clip_y0, int clip_
         RenderKoiBand(canvas, koi_[snap.sorted_koi[k]], store, clip_y0, clip_y1);
     }
 
-    // 2. 全池水面光学合成（树冠天光倒影、微风反光与波光粼粼）+ 局部物理涟漪。
+    // 2. 全池水面光学合成（树冠天窗有机水波倒影 + 稀疏阳光星芒 + 物理涟漪）。
     RenderWaterSurfaceBand(snap, store, clip_y0, clip_y1);
+    RenderSunGlintsBand(snap, store, clip_y0, clip_y1);
     RenderRipplesBand(canvas, clip_y0, clip_y1);
     RenderPelletsAndSparklesBand(canvas, clip_y0, clip_y1);
 

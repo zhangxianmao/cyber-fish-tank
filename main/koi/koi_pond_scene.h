@@ -44,18 +44,20 @@ private:
     static constexpr int kSurfaceTileSize = 8;
     static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
     static constexpr int kSurfaceRows = 240 / kSurfaceTileSize;
-    static constexpr int kOverheadWidth = 160;
-    static constexpr int kOverheadHeight = 120;
-    static constexpr int kNoiseSize = 64;
+    static constexpr int kOverheadWidth = 120;
+    static constexpr int kOverheadHeight = 90;
+    static constexpr int kNoiseSize = 32;
 
     enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
 
-    // 1 字节紧凑环境贴图（160×120 = 19.2 KB 常驻内部 SRAM）：
-    // 高 5 位 sky_open (0..31): 0=浓密树影, 31=清透天窗（含云影层次与岸边收暗）
-    // 低 3 位 sun      (0..7) : 树冠缝隙漏下的阳光斑块强度
-    using OverheadTexel = uint8_t;
+    // 2 字节紧凑环境贴图（120×90×2 = 21.6 KB 常驻内部 SRAM）：
+    // 兼顾精细树冠轮廓、清蓝天窗/幽绿树影双色层次与阳光斑块。
+    struct OverheadTexel {
+        uint8_t leaf;     // 0=清透蓝天窗, 255=浓密树冠暗影
+        uint8_t sky_sun;  // 高 4 位: 天空云影明暗 (0..15), 低 4 位: 阳光斑块强度 (0..15)
+    };
 
-    // 有机非周期水波法线坡度图（64×64×2 B = 8 KB 常驻内部 SRAM，无缝平铺）
+    // 轻量有机微扰法线（32×32×2 = 2 KB 内部 SRAM），仅用于轻柔打散 8×8 网格直边。
     struct NoiseSlope {
         int8_t gx;
         int8_t gy;
@@ -127,11 +129,8 @@ private:
         gfx::Canvas* canvas = nullptr;
         int sorted_koi[kMaxKoi] = {};
         int koi_count = 0;
-        int surface_tick = -1;
-        int wave_ox1 = 0;
-        int wave_oy1 = 0;
-        int wave_ox2 = 0;
-        int wave_oy2 = 0;
+        int16_t slope_x[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int16_t slope_y[kSurfaceRows + 1][kSurfaceCols + 1] = {};
         int breeze_dx = 0;
         int breeze_dy = 0;
         float surface_time = 0.0f;

@@ -44,16 +44,14 @@ private:
     static constexpr int kSurfaceTileSize = 8;
     static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
     static constexpr int kSurfaceRows = 240 / kSurfaceTileSize;
-    static constexpr int kOverheadWidth = 160;
-    static constexpr int kOverheadHeight = 120;
+    static constexpr int kOverheadWidth = 80;
+    static constexpr int kOverheadHeight = 60;
 
     enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
 
     struct OverheadTexel {
         uint8_t leaf;     // 0=开阔天窗, 255=浓密树影（含岸边收暗）
-        uint8_t sky;      // 头顶天空与云影亮度
-        uint8_t foliage;  // 树叶透光层次
-        uint8_t sun;      // 树冠缝隙漏下的阳光斑块强度（决定波光粼粼区域）
+        uint8_t sky_sun;  // 高 4 位: 天空/云影亮度 (0..15)，低 4 位: 阳光斑块强度 (0..15)
     };
 
     struct Pellet {

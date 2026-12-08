@@ -12,6 +12,10 @@ namespace koi {
 class KoiPondScene {
 public:
     KoiPondScene() = default;
+    ~KoiPondScene();
+
+    KoiPondScene(const KoiPondScene&) = delete;
+    KoiPondScene& operator=(const KoiPondScene&) = delete;
 
     bool Init(int width, int height, gfx::BandWorker* worker);
     void Update(float dt_sec);
@@ -37,11 +41,20 @@ private:
     static constexpr int kMaxLeaves = 3;
     static constexpr int kMaxLotus = 8;
     static constexpr int kMaxSparkles = 20;
-    static constexpr int kSurfaceTileSize = 8;
+    static constexpr int kSurfaceTileSize = 16;
     static constexpr int kSurfaceCols = 320 / kSurfaceTileSize;
-    static constexpr int kSurfaceRows = 112 / kSurfaceTileSize;
+    static constexpr int kSurfaceRows = 240 / kSurfaceTileSize;
+    static constexpr int kOverheadWidth = 120;
+    static constexpr int kOverheadHeight = 90;
 
     enum class SurfaceTile : uint8_t { kLand, kShore, kWater };
+
+    // 2 字节紧凑环境贴图（120×90×2 = 21.6 KB 常驻内部 SRAM）：
+    // 兼顾精细树冠轮廓、清蓝天窗/幽绿树影双色层次与阳光斑块。
+    struct OverheadTexel {
+        uint8_t leaf;     // 0=清透蓝天窗, 255=浓密树冠暗影
+        uint8_t sky_sun;  // 高 4 位: 天空云影明暗 (0..15), 低 4 位: 阳光斑块强度 (0..15)
+    };
 
     struct Pellet {
         bool active = false;
@@ -109,8 +122,11 @@ private:
         gfx::Canvas* canvas = nullptr;
         int sorted_koi[kMaxKoi] = {};
         int koi_count = 0;
-        int surface_tick = -1;
-        uint16_t surface_alpha[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int16_t slope_x[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int16_t slope_y[kSurfaceRows + 1][kSurfaceCols + 1] = {};
+        int breeze_dx = 0;
+        int breeze_dy = 0;
+        float surface_time = 0.0f;
     };
 
     struct FishAvoidance {
@@ -121,6 +137,7 @@ private:
     void SpawnInitialKoi();
     void InitLotusCove();
     void InitSurfaceTiles(const KoiAssetStore& store);
+    void InitOverheadMap(const KoiAssetStore& store);
     void EmitRipple(float x, float y, float max_radius, float speed, uint8_t alpha, bool double_ring = false);
     void EmitSplashSparkles(float x, float y);
     void SpawnDriftingLeaf(bool from_edge);
@@ -131,6 +148,8 @@ private:
     void PrepareWaterSurface(RenderSnapshot& snap) const;
     void RenderWaterSurfaceBand(const RenderSnapshot& snap, const KoiAssetStore& store,
                                 int clip_y0, int clip_y1) const;
+    void RenderSunGlintsBand(const RenderSnapshot& snap, const KoiAssetStore& store,
+                             int clip_y0, int clip_y1) const;
     void RenderRipplesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
     void RenderPelletsAndSparklesBand(gfx::Canvas& canvas, int clip_y0, int clip_y1) const;
 
@@ -151,6 +170,7 @@ private:
     DriftingLeaf leaves_[kMaxLeaves] = {};
     Sparkle sparkles_[kMaxSparkles] = {};
     SurfaceTile surface_tiles_[kSurfaceRows][kSurfaceCols] = {};
+    OverheadTexel* overhead_map_ = nullptr;
 
     mutable RenderSnapshot snapshot_ = {};
 };

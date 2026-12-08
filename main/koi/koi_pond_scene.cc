@@ -17,9 +17,14 @@ constexpr float kPi = 3.1415927f;
 constexpr float kTwoPi = 6.2831853f;
 constexpr float kFoodNoticePx = 210.0f;
 constexpr float kFoodCompetitionPx = 26.0f;
+constexpr float kFoodLockRadiusPx = 12.0f;
 constexpr float kTapStartlePx = 18.0f;
-constexpr float kBiteRadiusPx = 11.0f;
-constexpr float kFoodBrakePx = 22.0f;
+constexpr float kMinKoiScale = 0.45f;
+constexpr float kMaxKoiScale = 1.00f;
+constexpr float kFeedGrowthStep = 0.01f;
+constexpr float kHungerShrinkStep = 0.01f;
+constexpr float kHungerIntervalSec = 60.0f;
+constexpr float kFoodBrakePx = 14.0f;
 constexpr float kFoodFullBoostPx = 50.0f;
 constexpr float kFoodThrustBoost = 0.24f;
 constexpr float kFeedStartSeconds = 0.55f;
@@ -85,6 +90,41 @@ inline float WrapAngle(float a) {
     while (a > kPi) a -= kTwoPi;
     while (a < -kPi) a += kTwoPi;
     return a;
+}
+
+// 计算画面中真实可见鼻尖前沿坐标及单位前向向量（贴图鼻尖前缘有 3 源像素透明留白）。
+inline void ComputeKoiNoseTip(const KoiFish& fish, float& tip_x, float& tip_y,
+                              float& fwd_x, float& fwd_y, float& out_eff_scale) {
+    out_eff_scale = fish.scale * (1.0f - fish.depth * 0.13f);
+    float fx = fish.render_x[0] - fish.render_x[1];
+    float fy = fish.render_y[0] - fish.render_y[1];
+    const float seg_d = std::sqrtf(fx * fx + fy * fy);
+    if (seg_d > 1e-3f) {
+        fx /= seg_d;
+        fy /= seg_d;
+    } else {
+        fx = std::cosf(fish.heading);
+        fy = std::sinf(fish.heading);
+    }
+    fwd_x = fx;
+    fwd_y = fy;
+    const float nose_pad = 3.0f * out_eff_scale;
+    tip_x = fish.render_x[0] - fx * nose_pad;
+    tip_y = fish.render_y[0] - fy * nose_pad;
+}
+
+// 判断食物是否与真实鱼嘴/鱼头区域碰撞：
+// 正前方严格限制在 2.2 px 内（食物半径 1.5 px，杜绝隔空吞食），横向与纵深贴合真实鱼头轮廓。
+inline bool IsPelletTouchingMouth(float tip_x, float tip_y, float fwd_x, float fwd_y,
+                                  float eff_scale, float px, float py) {
+    const float dx = px - tip_x;
+    const float dy = py - tip_y;
+    const float along = dx * fwd_x + dy * fwd_y;
+    const float lat = std::fabs(dx * (-fwd_y) + dy * fwd_x);
+    const float max_front = 2.2f;
+    const float max_back = 9.0f * eff_scale;
+    const float max_lat = 2.2f + 4.8f * eff_scale;
+    return along <= max_front && along >= -max_back && lat <= max_lat;
 }
 
 // 局部涟漪以定向天光描出纤细波峰肩部与波谷暗槽，经过阳光斑块时泛起金色碎闪。
@@ -488,7 +528,7 @@ void KoiPondScene::OnTouch(int x, int y) {
         const float dist = RandF(3.0f, 15.0f);
         float px = std::clamp(fx + std::cosf(ang) * dist, 14.0f, static_cast<float>(width_ - 14));
         float py = std::clamp(fy + std::sinf(ang) * dist, 14.0f, static_cast<float>(height_ - 14));
-        if (store.SampleShoreDistance(px, py) < 6.0f) {
+        if (store.SampleShoreDistance(px, py) < 11.0f) {
             px = fx;
             py = fy;
         }
@@ -553,7 +593,7 @@ void KoiPondScene::MeasureFishAvoidance(FishAvoidance (&avoidance)[kMaxKoi]) con
             if (depth_delta >= 0.17f) continue;
             const float ox = other.node_x[3] - fish.node_x[0];
             const float oy = other.node_y[3] - fish.node_y[0];
-            const float broad_radius = look + 65.0f;
+            const float broad_radius = look + 40.0f + other.scale * 55.0f;
             if (ox * ox + oy * oy >= broad_radius * broad_radius) continue;
 
             const float dx = fx * look - forward_x[j] * other.speed * 0.45f;
@@ -667,6 +707,19 @@ void KoiPondScene::Update(float dt_sec) {
 
         const float hx = f.node_x[0];
         const float hy = f.node_y[0];
+        float prev_tip_x = hx;
+        float prev_tip_y = hy;
+        float prev_fwd_x = std::cosf(f.heading);
+        float prev_fwd_y = std::sinf(f.heading);
+        float prev_eff_scale = f.scale;
+        ComputeKoiNoseTip(f, prev_tip_x, prev_tip_y, prev_fwd_x, prev_fwd_y, prev_eff_scale);
+
+        // 连续 1 分钟未吃到食物则回落 0.01 体型，最低不低于 kMinKoiScale
+        f.hunger_timer += dt_sec;
+        while (f.hunger_timer >= kHungerIntervalSec) {
+            f.hunger_timer -= kHungerIntervalSec;
+            f.target_scale = std::max(kMinKoiScale, f.target_scale - kHungerShrinkStep);
+        }
 
         // 所有察觉饵料的鱼都可追食，只在近处轻微偏向竞争较少的颗粒。
         f.spook_timer = std::max(0.0f, f.spook_timer - dt_sec);
@@ -677,11 +730,11 @@ void KoiPondScene::Update(float dt_sec) {
             for (int p = 0; p < kMaxPellets; ++p) {
                 const auto& food = pellets_[p];
                 if (!food.active) continue;
-                const float dx = food.x - hx;
-                const float dy = food.y - hy;
+                const float dx = food.x - prev_tip_x;
+                const float dy = food.y - prev_tip_y;
                 const float d2 = dx * dx + dy * dy;
                 float score = d2;
-                if (d2 >= kBiteRadiusPx * kBiteRadiusPx && d2 < 46.0f * 46.0f) {
+                if (d2 >= kFoodLockRadiusPx * kFoodLockRadiusPx && d2 < 46.0f * 46.0f) {
                     const int others = food_competitors[p] - (d2 < kFoodCompetitionPx * kFoodCompetitionPx);
                     score += 55.0f * std::max(0, others);
                 }
@@ -758,23 +811,13 @@ void KoiPondScene::Update(float dt_sec) {
         float food_approach = 0.0f;
 
         if (food_idx >= 0) {
-            auto& food = pellets_[food_idx];
-            const float dx = food.x - hx;
-            const float dy = food.y - hy;
-            if (best_d2 < kBiteRadiusPx * kBiteRadiusPx) {
-                food.active = false;
-                EmitRipple(food.x, food.y, 36.0f, 26.0f, 185, true);
-                EmitSplashSparkles(food.x, food.y);
-                // 吃完进入短暂悬停或滑行品味，再决定下一方向
-                f.state = ((esp_random() & 1U) == 0) ? KoiState::kHover : KoiState::kGlide;
-                f.state_timer = RandF(1.4f, 2.6f);
-                f.wander_angle = RandF(-0.9f, 0.9f);
-            } else {
-                desired_ang = std::atan2f(dy, dx);
-                braking_for_food = best_d2 < kFoodBrakePx * kFoodBrakePx;
-                if (best_d2 < 52.0f * 52.0f) {
-                    food_approach = 1.0f - std::sqrtf(best_d2) / 52.0f;
-                }
+            const auto& food = pellets_[food_idx];
+            const float dx = food.x - prev_tip_x;
+            const float dy = food.y - prev_tip_y;
+            desired_ang = std::atan2f(dy, dx);
+            braking_for_food = best_d2 < kFoodBrakePx * kFoodBrakePx;
+            if (best_d2 < 52.0f * 52.0f) {
+                food_approach = 1.0f - std::sqrtf(best_d2) / 52.0f;
             }
         } else {
             // 松散结伴跟随：约 22% 概率跟随附近同深度领头鱼尾后 0.6 L
@@ -819,27 +862,33 @@ void KoiPondScene::Update(float dt_sec) {
             }
         }
 
-        float desired_turn = WrapAngle(desired_ang - f.heading) * 1.65f;
-
-        // 抢食保持朝向食物，近身交会时才明显让位。
-        const auto& avoid = avoidance[i];
         const bool feeding = f.state == KoiState::kFeed;
+        const bool close_to_food = feeding && food_idx >= 0 && best_d2 < 26.0f * 26.0f;
+        const float aim_gain = close_to_food ? 2.65f : 1.65f;
+        float desired_turn = WrapAngle(desired_ang - f.heading) * aim_gain;
+
+        // 抢食保持朝向食物，临门咬食阶段淡出鱼间避让防止同伴挤偏嘴位。
+        const auto& avoid = avoidance[i];
+        const float close_fade = (feeding && food_idx >= 0)
+            ? std::clamp((std::sqrtf(best_d2) - 8.0f) / 16.0f, 0.0f, 1.0f)
+            : 1.0f;
         const float urgency = std::clamp((avoid.brake - 0.16f) / 0.60f, 0.0f, 1.0f);
-        const float yield_turn = avoid.turn * (feeding ? 0.40f + 0.60f * urgency : 1.0f);
+        const float yield_turn = avoid.turn * (feeding ? (0.40f + 0.60f * urgency) * close_fade : 1.0f);
         desired_turn = desired_turn * (1.0f - std::fabs(yield_turn)) + 1.7f * yield_turn;
 
         // 4.6 单向锁定施密特回差 SDF 避岸转向（消除边角左右横跳抽搐与急拧麻花）
+        // 池塘 SDF 最大饱和距离为 63.5 px，对大体型鱼封顶探测/安全距离确保在池心仍能正常解锁转向。
         const float ca_h = std::cosf(f.heading);
         const float sa_h = std::sinf(f.heading);
-        const float mid_probe = 0.48f * body_len;
-        const float probe_dist = 0.90f * body_len;
+        const float mid_probe = std::min(34.0f, 0.48f * body_len);
+        const float probe_dist = std::min(62.0f, 0.90f * body_len);
         const float probe_x = hx + ca_h * probe_dist;
         const float probe_y = hy + sa_h * probe_dist;
         const float d_head = store.SampleShoreDistance(hx, hy);
         const float d_mid = store.SampleShoreDistance(hx + ca_h * mid_probe, hy + sa_h * mid_probe);
         const float d_probe = store.SampleShoreDistance(probe_x, probe_y);
         const float d_eff = std::min({d_probe, d_mid + 3.0f, d_head + 6.0f});
-        const float safe_dist = 0.92f * body_len;
+        const float safe_dist = std::min(50.0f, 0.92f * body_len);
 
         if (d_eff > safe_dist + 10.0f) {
             f.avoid_dir = 0;
@@ -907,12 +956,22 @@ void KoiPondScene::Update(float dt_sec) {
             }
         }
 
-        // 4.7 严格速度受限最小转弯半径（r_min = 0.62 L，所有状态一致生效，杜绝原地急拧麻花）
-        const float r_min = 0.62f * body_len;
+        // 4.7 严格速度受限最小转弯半径（r_min = 0.62 L，封顶 50 px；临门对准食物时适度收紧确保咬中）
+        const float small_ratio = std::clamp(
+            (kMaxKoiScale - f.scale) / (kMaxKoiScale - kMinKoiScale), 0.0f, 1.0f);
+        float r_min = std::min(50.0f, 0.62f * body_len);
         const bool turning_to_food = feeding && f.avoid_dir == 0;
-        const float turn_rate_cap = turning_to_food ? 1.20f : 1.05f;
-        const float turn_response = turning_to_food ? 4.2f : 3.2f;
-        const float max_turn_rate = std::clamp(f.speed / std::max(20.0f, r_min), 0.18f, turn_rate_cap);
+        if (turning_to_food && close_to_food) {
+            r_min = std::min(r_min, 24.0f);
+        }
+        const float turn_rate_cap = turning_to_food
+            ? ((close_to_food ? 1.65f : 1.15f) + 0.35f * small_ratio)
+            : 1.05f;
+        const float turn_response = turning_to_food
+            ? ((close_to_food ? 6.5f : 4.0f) + 1.0f * small_ratio)
+            : 3.2f;
+        const float min_turn_floor = (turning_to_food && close_to_food) ? 0.85f : 0.18f;
+        const float max_turn_rate = std::clamp(f.speed / std::max(16.0f, r_min), min_turn_floor, turn_rate_cap);
         desired_turn = std::clamp(desired_turn, -max_turn_rate, max_turn_rate);
         f.turn_rate += (desired_turn - f.turn_rate) * std::min(1.0f, dt_sec * turn_response);
 
@@ -966,8 +1025,9 @@ void KoiPondScene::Update(float dt_sec) {
                     tgt_fin_l = 1.24f;
                     tgt_fin_r = 1.24f;
                 } else {
-                    f.target_beat_amp = 1.22f;
-                    f.target_beat_hz = 1.65f;
+                    // 体型越小追食摆尾越急促灵动，体型越大越沉稳从容
+                    f.target_beat_amp = 1.12f + 0.14f * small_ratio;
+                    f.target_beat_hz = 1.42f + 0.40f * small_ratio;
                     tgt_fin_l = 0.34f;
                     tgt_fin_r = 0.34f;
                 }
@@ -992,7 +1052,7 @@ void KoiPondScene::Update(float dt_sec) {
         f.fin_left_ang += (tgt_fin_l - f.fin_left_ang) * fin_alpha;
         f.fin_right_ang += (tgt_fin_r - f.fin_right_ang) * fin_alpha;
 
-        const float brake = feeding ? std::clamp((avoid.brake - 0.33f) / 0.55f, 0.0f, 1.0f) : avoid.brake;
+        const float brake = feeding ? std::clamp((avoid.brake - 0.33f) / 0.55f, 0.0f, 1.0f) * close_fade : avoid.brake;
         constexpr float kBoostStart2 = kFoodBrakePx * kFoodBrakePx;
         constexpr float kBoostRange2 = kFoodFullBoostPx * kFoodFullBoostPx - kBoostStart2;
         const float pursuit = feeding ? std::clamp((best_d2 - kBoostStart2) / kBoostRange2, 0.0f, 1.0f) : 0.0f;
@@ -1001,20 +1061,66 @@ void KoiPondScene::Update(float dt_sec) {
         const float start_boost = boost * std::max(0.0f, f.state_timer / kFeedStartSeconds);
         f.target_beat_amp += kFoodStartTailBoost * start_boost;
 
-        // 推力-阻力速度模型：摆尾强推力大，滑行时推力消失自然减速
+        // 推力-阻力速度模型：摆尾强推力大，滑行时推力消失自然减速；追食时体型越小推进越快
         const float size_factor = 1.12f - f.scale * 0.25f;
-        const float c_thrust = 24.6f * size_factor;
+        const float feed_size_scale = (feeding && !braking_for_food) ? (0.94f + 0.14f * small_ratio) : 1.0f;
+        const float c_thrust = 24.6f * size_factor * feed_size_scale;
         constexpr float c_drag = 1.45f;
         const float thrust_gain = kFoodThrustBoost * boost + kFoodStartThrustBoost * start_boost;
         const float thrust = c_thrust * f.beat_amp * f.beat_hz * (1.0f + thrust_gain);
         f.speed = std::max(1.4f, f.speed + (thrust - c_drag * f.speed) * dt_sec);
-        const float speed_limit = brake > 0.0f ? 48.0f - 41.0f * brake : f.speed;
+        const float speed_limit = brake > 0.0f ? 54.0f - 47.0f * brake : f.speed;
         if (f.speed > speed_limit) {
             f.speed += (speed_limit - f.speed) * std::min(1.0f, 5.0f * dt_sec);
         }
 
         // 推进骨骼并在物理脊柱与渲染脊柱的全 10 个节点上执行 SDF 防穿模约束（绝不甩尾穿岸）
         StepKoiSpine(f, dt_sec, &store);
+
+        // 4.85 真实鱼嘴-食物碰撞判定（含近嘴口微弱吸食水流，既紧贴鱼嘴绝不隔空吞食又精准吃光）
+        if (has_food && f.spook_timer <= 0.0f) {
+            float tip_x = f.render_x[0];
+            float tip_y = f.render_y[0];
+            float fwd_x = std::cosf(f.heading);
+            float fwd_y = std::sinf(f.heading);
+            float cur_eff_scale = f.scale;
+            ComputeKoiNoseTip(f, tip_x, tip_y, fwd_x, fwd_y, cur_eff_scale);
+            const float mid_tip_x = 0.5f * (prev_tip_x + tip_x);
+            const float mid_tip_y = 0.5f * (prev_tip_y + tip_y);
+
+            for (int p = 0; p < kMaxPellets; ++p) {
+                auto& food = pellets_[p];
+                if (!food.active) continue;
+
+                // 嘴部正前方极近处（<= 10 px）产生微弱吸食水流，模拟锦鲤张口吸粮
+                if (feeding) {
+                    const float dx = food.x - tip_x;
+                    const float dy = food.y - tip_y;
+                    const float along = dx * fwd_x + dy * fwd_y;
+                    const float lat = std::fabs(dx * (-fwd_y) + dy * fwd_x);
+                    if (along > 1.0f && along < 10.0f && lat < 6.5f) {
+                        const float d = std::max(1.0f, std::sqrtf(dx * dx + dy * dy));
+                        const float pull = std::min(d, 26.0f * dt_sec);
+                        food.x -= (dx / d) * pull;
+                        food.y -= (dy / d) * pull;
+                    }
+                }
+
+                if (IsPelletTouchingMouth(tip_x, tip_y, fwd_x, fwd_y, cur_eff_scale, food.x, food.y) ||
+                    IsPelletTouchingMouth(mid_tip_x, mid_tip_y, fwd_x, fwd_y, cur_eff_scale, food.x, food.y)) {
+                    food.active = false;
+                    f.hunger_timer = 0.0f;
+                    f.target_scale = std::min(kMaxKoiScale, f.target_scale + kFeedGrowthStep);
+                    EmitRipple(food.x, food.y, 36.0f, 26.0f, 185, true);
+                    EmitSplashSparkles(food.x, food.y);
+                    // 吃完进入短暂悬停或滑行品味，再决定下一方向
+                    f.state = ((esp_random() & 1U) == 0) ? KoiState::kHover : KoiState::kGlide;
+                    f.state_timer = RandF(1.4f, 2.6f);
+                    f.wander_angle = RandF(-0.9f, 0.9f);
+                    break;
+                }
+            }
+        }
 
         // 4.9 浅层锦鲤游动与冲刺分水尾波互动
         f.wake_timer -= dt_sec;

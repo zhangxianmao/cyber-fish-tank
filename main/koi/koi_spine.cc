@@ -71,6 +71,8 @@ void ApplyRigidPondBoundary(KoiFish& fish, float scale_ratio, const KoiAssetStor
 void InitKoiSpine(KoiFish& fish, float x, float y, float heading, float scale, float depth) {
     fish.heading = WrapAngle(heading);
     fish.scale = scale;
+    fish.target_scale = scale;
+    fish.hunger_timer = 0.0f;
     fish.depth = depth;
     fish.target_depth = depth;
     fish.pitch_scale = 1.0f;
@@ -90,7 +92,14 @@ void InitKoiSpine(KoiFish& fish, float x, float y, float heading, float scale, f
 }
 
 void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
-    // 1. 深度平顺浮沉 + 上浮/下潜透视微缩
+    // 1. 体型平滑成长/回落 + 深度平顺浮沉 + 上浮/下潜透视微缩
+    const float scale_err = fish.target_scale - fish.scale;
+    if (std::fabs(scale_err) > 1e-4f) {
+        fish.scale += scale_err * std::min(1.0f, dt_sec * 2.5f);
+    } else {
+        fish.scale = fish.target_scale;
+    }
+
     const float depth_err = fish.target_depth - fish.depth;
     fish.depth += depth_err * std::min(1.0f, dt_sec * 1.15f);
     const float target_pitch = (std::fabs(depth_err) > 0.08f) ? 0.94f : 1.0f;
@@ -161,8 +170,10 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
         const float d_mid = store->SampleShoreDistance(fish.node_x[kSpineNodes / 2], fish.node_y[kSpineNodes / 2]);
         const float d_tail = store->SampleShoreDistance(fish.node_x[kSpineNodes - 2], fish.node_y[kSpineNodes - 2]);
         const float d_min = std::min(d_mid, d_tail);
-        if (d_min < 16.0f) {
-            shore_amp_scale = std::clamp((d_min - 5.0f) / 11.0f, 0.35f, 1.0f);
+        const float shore_margin = 16.0f * std::max(1.0f, scale_ratio);
+        const float shore_floor = 5.0f * std::max(1.0f, scale_ratio);
+        if (d_min < shore_margin) {
+            shore_amp_scale = std::clamp((d_min - shore_floor) / (shore_margin - shore_floor), 0.35f, 1.0f);
         }
     }
 

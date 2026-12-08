@@ -25,6 +25,8 @@ struct KoiFish {
 
     // 尺寸与水深（depth: 0.0 = 贴近水面明亮清晰，1.0 = 深水幽暗略小）
     float scale = 0.56f;
+    float target_scale = 0.56f;
+    float hunger_timer = 0.0f;  // 距上次吃到食物的累计时长（秒）
     float depth = 0.25f;
     float target_depth = 0.25f;
     float depth_timer = 5.0f;

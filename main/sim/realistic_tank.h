@@ -134,6 +134,10 @@ private:
 
         float wave_phase = 0.0f;
         float wander_timer = 0.0f;
+        int8_t vertical_dir = 0;          // 自由游动当前上下方向：-1 向下，0 平游，+1 向上
+        float vertical_lock_timer = 0.0f; // 自由游动上下方向保持倒计时（>= 1s 内不反向）
+        int8_t depth_dir = 0;             // 自由游动当前纵深方向：-1 向近景，0 保持，+1 向远景
+        float depth_lock_timer = 0.0f;    // 自由游动纵深方向保持倒计时（>= 1s 内不反向）
         float panic_timer = 0.0f;
         float shark_alert = 0.0f;
         float regroup_timer = 0.0f;
@@ -368,7 +372,9 @@ private:
     assets::AssetId PickEdibleFishAsset() const;
     void PickNewSwimmerTarget(Swimmer& f) const;
     void TurnFishOutsideView(Swimmer& fish) const;
-    void TryStartFishTurn(Swimmer& fish, bool shark_head_on) const;
+    float MinFishTurnZ(const Swimmer& fish, const assets::Asset& asset) const;
+    bool CanFishTurnInView(const Swimmer& fish, bool ignore_depth_size_limit = false) const;
+    void TryStartFishTurn(Swimmer& fish, bool shark_head_on, bool for_food = false) const;
     void UpdateFishTurn(Swimmer& fish, float dt_sec) const;
     void UpdateFishPose(Swimmer& f, float dt_sec);
     void UpdateFishPropulsion(Swimmer& fish, float requested_speed, float dt_sec);

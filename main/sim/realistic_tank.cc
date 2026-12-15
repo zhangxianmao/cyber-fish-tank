@@ -635,16 +635,20 @@ bool RealisticTank::SpawnEdibleFish(assets::AssetId id, FishSpawn spawn) {
     }
 
     f.vx = f.facing_right ? f.cruise_speed : -f.cruise_speed;
-    f.vy = RandF(-6.0f, 6.0f);
-    f.vz = RandF(-14.0f, 14.0f);
+    f.vy = RandF(-2.5f, 2.5f);
+    f.vz = RandF(-10.0f, 10.0f);
     f.pitch_slope = 0.0f;
     f.yaw_squash = 1.0f;
     f.tail_drive = 1.0f;
     f.being_eaten = false;
     f.wave_phase = RandF(0.0f, 6.28f);
     f.pectoral_phase = f.wave_phase * 0.73f + 0.41f;
-    f.bob_freq = RandF(1.2f, 2.6f);
+    f.bob_freq = RandF(0.45f, 0.90f);
     f.bob_phase = RandF(0.0f, 6.2831853f);
+    f.vertical_dir = 0;
+    f.vertical_lock_timer = RandF(0.6f, 1.4f);
+    f.depth_dir = 0;
+    f.depth_lock_timer = RandF(0.6f, 1.4f);
     f.panic_timer = 0.0f;
     f.bubble_timer = RandF(5.0f, 15.0f);
     // 分品种差异化寿命(约 1~2 分钟)；初始缸内鱼赋予随机初始年龄以便自然错峰更替，新游入鱼从 0 岁开始。
@@ -701,7 +705,7 @@ void RealisticTank::PickNewSwimmerTarget(Swimmer& f) const {
     f.tz = RandF(near_z, far_z);
     if (f.is_edible_fish) {
         const float direction = f.facing_right ? 1.0f : -1.0f;
-        f.tx = f.wx + direction * RandF(72.0f, 155.0f);
+        f.tx = f.wx + direction * RandF(95.0f, 175.0f);
     } else {
         const float half_vis_at_tz = width_ * 0.5f * (f.tz / kFocalLen);
         const float max_x = half_vis_at_tz + 85.0f;
@@ -717,8 +721,8 @@ void RealisticTank::PickNewSwimmerTarget(Swimmer& f) const {
         }
     }
 
-    const float min_wy = f.is_bottom ? -68.0f : -50.0f;
-    const float max_wy = f.is_bottom ? -36.0f : (f.is_jelly ? 68.0f : 76.0f);
+    const float min_wy = f.is_bottom ? -66.0f : -46.0f;
+    const float max_wy = f.is_bottom ? -38.0f : (f.is_jelly ? 68.0f : 68.0f);
     f.ty = RandF(min_wy, max_wy);
     f.wander_timer = RandF(3.5f, 8.0f);
 }
@@ -749,18 +753,53 @@ void RealisticTank::TurnFishOutsideView(Swimmer& fish) const {
 }
 
 /*
- * 函数名称：RealisticTank::TryStartFishTurn
- * 输入参数：fish，候选鱼；shark_head_on，鲨鱼是否从前方接近
- * 返回参数：无
- * 功能介绍：在整条鱼可见且有转向空间时启动连续掉头（每次入屏最多翻转一次）
- * 使用说明：普通鱼悬停结束或遇到迎面目标时调用
+ * 函数名称：RealisticTank::MinFishTurnZ
+ * 输入参数：fish，候选鱼；asset，该鱼基础贴图
+ * 返回参数：允许屏内转身的最小世界纵深 wz
+ * 功能介绍：结合鱼缸后半部分中线与屏幕投影宽高上限，鱼越大要求越靠后才能转身
+ * 使用说明：供 CanFishTurnInView 与 TryStartFishTurn 共用，确保判定一致
  */
-void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
+float RealisticTank::MinFishTurnZ(const Swimmer& fish, const assets::Asset& asset) const
 {
-    if (fish.leaving || fish.turned_in_view || fish.turn_timer > 0.0f ||
-        fish.turn_cooldown > 0.0f || fish.panic_timer > 0.0f) return;
+    const float proj_k = kFocalLen * kSpriteProjectionScale * fish.base_scale;
+    const float min_z_for_w = (static_cast<float>(asset.width) * proj_k) / tuning::kTurnMaxVisibleWidth;
+    const float min_z_for_h = (static_cast<float>(asset.height) * proj_k) / tuning::kTurnMaxVisibleHeight;
+    return std::max({tuning::kTurnBackHalfMinZ, min_z_for_w, min_z_for_h});
+}
+
+/*
+ * 函数名称：RealisticTank::CanFishTurnInView
+ * 输入参数：fish，候选鱼；ignore_depth_size_limit，是否放行前半缸/大体型限制（抢食时为 true）
+ * 返回参数：是否满足状态与（可选）后半纵深/可视尺寸条件以启动屏内转身
+ * 功能介绍：自由游动时限制仅在鱼缸后半部分且鱼身投影不过大时才允许屏内转身；抢食不受该限制
+ * 使用说明：在 Update 与 TryStartFishTurn 中复用，前排大鱼平时游出屏幕后再折返
+ */
+bool RealisticTank::CanFishTurnInView(const Swimmer& fish, bool ignore_depth_size_limit) const
+{
+    if (!fish.is_edible_fish || fish.leaving || fish.turned_in_view ||
+        fish.turn_timer > 0.0f || fish.turn_cooldown > 0.0f || fish.panic_timer > 0.0f) {
+        return false;
+    }
+    if (ignore_depth_size_limit) return true;
+    if (fish.wz < tuning::kTurnBackHalfMinZ) return false;
+    const auto* asset = assets::AssetStore::GetInstance().Get(fish.asset_id);
+    if (!asset) return false;
+    return fish.wz >= MinFishTurnZ(fish, *asset);
+}
+
+/*
+ * 函数名称：RealisticTank::TryStartFishTurn
+ * 输入参数：fish，候选鱼；shark_head_on，鲨鱼是否从前方接近；for_food，是否为抢食触发的转身
+ * 返回参数：无
+ * 功能介绍：启动连续掉头（每次入屏最多翻转一次；非抢食时限制在后半缸且投影尺寸不超限）
+ * 使用说明：普通鱼悬停结束、抢食或遇到迎面目标时调用
+ */
+void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on, bool for_food) const
+{
+    if (!CanFishTurnInView(fish, for_food)) return;
     const auto* asset = assets::AssetStore::GetInstance().Get(fish.asset_id);
     if (!asset) return;
+    const float min_turn_z = MinFishTurnZ(fish, *asset);
     const auto p = Project3D(fish.wx, fish.wy, fish.wz);
     const float scale = p.scale * fish.base_scale;
     const float half_w = (asset->width + 3.0f) * scale * 0.5f;
@@ -782,8 +821,15 @@ void RealisticTank::TryStartFishTurn(Swimmer& fish, bool shark_head_on) const
     fish.turn_use_views = visible_width >= 18.0f &&
         gfx::fish_turn_atlas::Find(static_cast<uint16_t>(fish.asset_id)) != nullptr;
     fish.turn_depth_velocity = fish.vz;
-    const float split_z = shark_head_on ? shark_.wz : 320.0f;
-    fish.turn_depth_direction = (fish.wz > 425.0f || (fish.wz > 220.0f && fish.wz < split_z)) ? -1.0f : 1.0f;
+    if (for_food) {
+        // 抢食转身优先向更深处划弧，避免前排鱼转身时贴近前壁，仅贴近后壁时略微前折。
+        fish.turn_depth_direction = (fish.wz > 432.0f) ? -1.0f : 1.0f;
+    } else {
+        // 后半缸转身优先向更深处划弧，避免贴近中线时朝镜头前探变大；仅贴近后壁或深处躲避鲨鱼时略微前折。
+        const bool room_forward = fish.wz > min_turn_z + 24.0f;
+        fish.turn_depth_direction =
+            (fish.wz > 432.0f || (shark_head_on && room_forward && fish.wz < shark_.wz)) ? -1.0f : 1.0f;
+    }
 }
 
 /*
@@ -922,21 +968,23 @@ void RealisticTank::UpdateFishPose(Swimmer& f, float dt_sec) {
     }
     else f.yaw_squash += (target_width - f.yaw_squash) * std::min(1.0f, dt_sec * 4.0f);
 
-    // 温和叠加透视速度导数，避免鱼在屏幕最左/最右边缘水平游向深处时因 screen_vx 趋零而无故大抬头。
-    const float persp_z = f.vz * (0.45f / 340.0f);
-    const float screen_vx = f.vx - f.wx * persp_z;
-    const float screen_vy = -f.vy + f.wy * persp_z;
-    const float screen_run = std::max(std::fabs(f.vx) * 0.65f, std::fabs(screen_vx));
-    const float vel_pitch = screen_vy / std::max(14.0f, screen_run);
-    float target_pitch = std::clamp(vel_pitch * 0.68f, -0.44f, 0.44f);
-    float pitch_blend = pose_blend;
+    // 以鱼体真实三维垂向速度计算俯仰角，不再混入纵深透视偏移（避免 vz 切换导致顶部/底部鱼无故点头）。
+    const float horiz_run = std::max({18.0f, std::fabs(f.vx), horizontal_speed * 0.85f});
+    const float eff_vy = (f.seeking_food || fleeing)
+                             ? f.vy
+                             : std::copysign(std::max(0.0f, std::fabs(f.vy) - 2.0f), f.vy);
+    const float vel_pitch = -eff_vy / horiz_run;
+    float target_pitch = std::clamp(vel_pitch * (fleeing ? 0.68f : 0.50f),
+                                    fleeing ? -0.44f : -0.28f,
+                                    fleeing ? 0.44f : 0.28f);
+    float pitch_blend = fleeing ? pose_blend : std::min(1.0f, dt_sec * 3.0f);
     if (f.turn_timer > 0.0f) {
         target_pitch *= std::fabs(f.turn_side);  // settle toward level at head/tail-on
     } else if (f.seeking_food) {
         target_pitch = std::clamp(f.food_aim_pitch * 0.55f + vel_pitch * 0.45f, -0.62f, 0.62f);
         pitch_blend = std::min(1.0f, dt_sec * 10.0f);
     } else if (hovering) {
-        target_pitch *= std::clamp(screen_run / 16.0f, 0.0f, 1.0f);
+        target_pitch = 0.0f;
     }
     f.pitch_slope += (target_pitch - f.pitch_slope) * pitch_blend;
 }
@@ -2261,10 +2309,11 @@ void RealisticTank::Update(float dt_sec) {
             if (f.panic_timer <= 0.0f) {
                 // 每条鱼独立的随机变速心情：偶尔原地悬停观察、慢悠悠滑行、或轻快小窜一段
                 f.mood_timer -= dt_sec;
-                const bool may_turn = f.is_edible_fish && !f.leaving && !f.turned_in_view &&
-                                      f.turn_timer <= 0.0f && f.turn_cooldown <= 0.0f;
+                const bool may_turn = CanFishTurnInView(f);
+                const bool may_turn_for_food = CanFishTurnInView(f, true);
                 bool turn_requested = may_turn && f.mood_timer <= 0.0f && f.cur_speed_mult < 0.4f &&
                                       (esp_random() % 4 == 0);
+                bool food_turn_requested = false;
                 if (f.leaving) {
                     // 寿终离场鱼保持平稳向前游出最近朝向的缸外边缘，不再悬停或折返。
                     if (f.cur_speed_mult < 0.90f) f.cur_speed_mult = RandF(0.92f, 1.12f);
@@ -2333,8 +2382,8 @@ void RealisticTank::Update(float dt_sec) {
                             f.cur_speed_mult = 1.35f;
                             f.mood_timer = std::max(f.mood_timer, 1.5f);
                         }
-                        if (may_turn && dx * direction < -18.0f) {
-                            turn_requested = true;
+                        if (may_turn_for_food && dx * direction < -18.0f) {
+                            food_turn_requested = true;
                         }
                     }
                 }
@@ -2350,7 +2399,7 @@ void RealisticTank::Update(float dt_sec) {
                 const float inv_d = 1.0f / (std::sqrt(dx * dx + dy * dy + dz * dz) + 0.001f);
                 float des_vx = dx * inv_d * eff_speed;
                 float des_vy = dy * inv_d * (eff_speed * (food_idx >= 0 ? 0.88f : 0.50f)) +
-                               gfx::FastSin(elapsed_sec_ * f.bob_freq + f.bob_phase) * (food_idx >= 0 ? 1.0f : 3.5f);
+                               gfx::FastSin(elapsed_sec_ * f.bob_freq + f.bob_phase) * (food_idx >= 0 ? 0.8f : 0.6f);
                 float des_vz = dz * inv_d * (eff_speed * (food_idx >= 0 ? 0.55f : 0.42f));
                 if (food_idx >= 0 && f.is_edible_fish) {
                     // 避免垂直直上直下像电梯：保持足够的斜线前进分量，让鱼斜着扑向食物。
@@ -2457,6 +2506,8 @@ void RealisticTank::Update(float dt_sec) {
                         des_vy = des_vy * 0.75f + (wdy * 0.15f);
                     }
                 }
+                const float min_wy_bound = f.is_bottom ? -70.0f : -56.0f;
+                const float max_wy_bound = f.is_bottom ? -34.0f : 78.0f;
                 if (f.is_edible_fish) {
                     const float min_speed = std::max(kMinFishForwardSpeed, eff_speed * 0.22f);
                     des_vx = direction * std::max(min_speed, des_vx * direction);
@@ -2464,20 +2515,110 @@ void RealisticTank::Update(float dt_sec) {
                     des_vz = std::clamp(des_vz, -max_vz, max_vz);
                     const bool shark_head_on = may_turn && shark_present && f.shark_alert > 0.5f &&
                         f.facing_right != shark_.facing_right && (shark_.wx - f.wx) * direction > 0.0f;
-                    if (turn_requested || shark_head_on) TryStartFishTurn(f, shark_head_on);
+                    if (food_turn_requested || turn_requested || shark_head_on) {
+                        TryStartFishTurn(f, shark_head_on, food_turn_requested);
+                    }
+
+                    // 自由游动时锁定上下与纵深方向至少 1 秒，抑制 Boids 推挤或目标切换导致的来回点头。
+                    const bool free_swimming = !f.leaving && food_idx < 0 && f.turn_timer <= 0.0f;
+                    if (free_swimming) {
+                        auto apply_axis_lock = [&](float& des_v, float pos, float min_p, float max_p,
+                                                   float margin, float enter_th, float leave_th,
+                                                   int8_t& dir, float& lock_timer) -> int8_t {
+                            lock_timer = std::max(0.0f, lock_timer - dt_sec);
+                            if (pos <= min_p + margin) {
+                                if (dir < 0 || des_v < 0.0f) {
+                                    dir = 1;
+                                    lock_timer = tuning::kFreeSwimDirHoldSec;
+                                }
+                                des_v = std::max(des_v, 0.0f);
+                                return 1;
+                            }
+                            if (pos >= max_p - margin) {
+                                if (dir > 0 || des_v > 0.0f) {
+                                    dir = -1;
+                                    lock_timer = tuning::kFreeSwimDirHoldSec;
+                                }
+                                des_v = std::min(des_v, 0.0f);
+                                return -1;
+                            }
+                            int8_t want_dir = dir;
+                            if (des_v > enter_th) want_dir = 1;
+                            else if (des_v < -enter_th) want_dir = -1;
+                            else if (std::fabs(des_v) < leave_th) want_dir = 0;
+
+                            if (want_dir != dir && lock_timer <= 0.0f) {
+                                dir = want_dir;
+                                lock_timer = tuning::kFreeSwimDirHoldSec;
+                            }
+                            if (dir > 0) des_v = std::max(des_v, 0.0f);
+                            else if (dir < 0) des_v = std::min(des_v, 0.0f);
+                            else des_v = 0.0f;
+                            return 0;
+                        };
+                        const int8_t y_edge = apply_axis_lock(des_vy, f.wy, min_wy_bound, max_wy_bound,
+                                                              6.0f, 4.0f, 1.8f,
+                                                              f.vertical_dir, f.vertical_lock_timer);
+                        if (y_edge > 0 && f.ty < min_wy_bound + 16.0f) {
+                            f.ty = std::min(max_wy_bound - 10.0f, min_wy_bound + RandF(18.0f, 40.0f));
+                        } else if (y_edge < 0 && f.ty > max_wy_bound - 16.0f) {
+                            f.ty = std::max(min_wy_bound + 10.0f, max_wy_bound - RandF(18.0f, 40.0f));
+                        }
+                        apply_axis_lock(des_vz, f.wz, 185.0f, 468.0f,
+                                        12.0f, 4.5f, 2.0f,
+                                        f.depth_dir, f.depth_lock_timer);
+                    } else {
+                        f.vertical_lock_timer = 0.0f;
+                        f.depth_lock_timer = 0.0f;
+                        f.vertical_dir = (f.vy > 3.0f) ? 1 : ((f.vy < -3.0f) ? -1 : 0);
+                        f.depth_dir = (f.vz > 3.5f) ? 1 : ((f.vz < -3.5f) ? -1 : 0);
+                    }
                 }
                 f.vx += (des_vx - f.vx) * steer;
                 f.vy += (des_vy - f.vy) * steer;
                 f.vz += (des_vz - f.vz) * steer;
+            } else if (f.is_edible_fish) {
+                f.vertical_lock_timer = 0.0f;
+                f.depth_lock_timer = 0.0f;
+                f.vertical_dir = (f.vy > 3.0f) ? 1 : ((f.vy < -3.0f) ? -1 : 0);
+                f.depth_dir = (f.vz > 3.5f) ? 1 : ((f.vz < -3.5f) ? -1 : 0);
             }
 
             // 高度和深度边界柔顺折返。
             const float min_wy = f.is_bottom ? -70.0f : -56.0f;
             const float max_wy = f.is_bottom ? -34.0f : 78.0f;
-            if (f.wy < min_wy) f.vy = std::fabs(f.vy) * 0.5f + 8.0f;
-            if (f.wy > max_wy) f.vy = -std::fabs(f.vy) * 0.5f - 8.0f;
-            if (f.wz < 185.0f && f.vz < 0.0f) { f.vz = std::fabs(f.vz) * 0.5f + 6.0f; PickNewSwimmerTarget(f); }
-            if (f.wz > 468.0f && f.vz > 0.0f) { f.vz = -std::fabs(f.vz) * 0.5f - 6.0f; PickNewSwimmerTarget(f); }
+            if (f.wy < min_wy) {
+                f.vy = std::fabs(f.vy) * 0.5f + 6.0f;
+                if (f.is_edible_fish) {
+                    f.vertical_dir = 1;
+                    f.vertical_lock_timer = tuning::kFreeSwimDirHoldSec;
+                    if (f.ty < min_wy + 16.0f) f.ty = std::min(max_wy - 10.0f, min_wy + RandF(18.0f, 40.0f));
+                }
+            }
+            if (f.wy > max_wy) {
+                f.vy = -std::fabs(f.vy) * 0.5f - 6.0f;
+                if (f.is_edible_fish) {
+                    f.vertical_dir = -1;
+                    f.vertical_lock_timer = tuning::kFreeSwimDirHoldSec;
+                    if (f.ty > max_wy - 16.0f) f.ty = std::max(min_wy + 10.0f, max_wy - RandF(18.0f, 40.0f));
+                }
+            }
+            if (f.wz < 185.0f && f.vz < 0.0f) {
+                f.vz = std::fabs(f.vz) * 0.5f + 6.0f;
+                if (f.is_edible_fish) {
+                    f.depth_dir = 1;
+                    f.depth_lock_timer = tuning::kFreeSwimDirHoldSec;
+                }
+                PickNewSwimmerTarget(f);
+            }
+            if (f.wz > 468.0f && f.vz > 0.0f) {
+                f.vz = -std::fabs(f.vz) * 0.5f - 6.0f;
+                if (f.is_edible_fish) {
+                    f.depth_dir = -1;
+                    f.depth_lock_timer = tuning::kFreeSwimDirHoldSec;
+                }
+                PickNewSwimmerTarget(f);
+            }
 
             if (f.is_edible_fish) {
                 // 惊吓和避让可以改变速度与深度，鱼身继续朝前游。

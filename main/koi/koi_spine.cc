@@ -13,8 +13,8 @@ constexpr float kSpriteLengthPx = 108.0f;  // 112px 贴图内鼻尖到尾梢有�
 constexpr float kTwoPi = 6.2831853f;
 constexpr float kWaveNumber = 5.85f;       // 约 0.93 个完整身体波长（亚鲹科式）
 constexpr float kBaseAngAmp = 0.52f;       // 标定后在 L≈57px、beat_amp=1.0 时尾梢单侧摆幅 ~5.3 px
-constexpr float kMaxJointRad = 0.17f;      // 单节最大路径关节夹角（全身约 88° 舒展 C 弧，杜绝折角麻花）
-constexpr float kMaxRenderJointRad = 0.22f; // 叠加行波后的最终单节最大夹角（最小曲率半径 >= 28 px）
+constexpr float kMaxJointRad = 0.17f;      // 巡游时单节最大路径夹角
+constexpr float kMaxRenderJointRad = 0.22f; // 巡游叠加行波后的单节夹角上限
 
 inline float WrapAngle(float a) {
     while (a > 3.1415927f) a -= kTwoPi;
@@ -91,7 +91,15 @@ void InitKoiSpine(KoiFish& fish, float x, float y, float heading, float scale, f
     }
 }
 
-void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
+/*
+ * 函数名称：StepKoiSpine
+ * 输入参数：fish 为待更新的锦鲤，dt_sec 为帧间隔秒数，store 可为空
+ * 返回参数：无
+ * 功能介绍：按转速调节脊柱曲率，叠加摆尾并修正岸边位置
+ * 使用说明：完成航向控制后调用，保留每段长度和鱼嘴位置供碰撞检测
+ */
+void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store)
+{
     // 1. 体型平滑成长/回落 + 深度平顺浮沉 + 上浮/下潜透视微缩
     const float scale_err = fish.target_scale - fish.scale;
     if (std::fabs(scale_err) > 1e-4f) {
@@ -109,13 +117,20 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
     const float seg_len = (kSpriteLengthPx * eff_scale * fish.pitch_scale) / static_cast<float>(kSpineNodes - 1);
     const float scale_ratio = eff_scale / 0.55f;
 
-    // 2. 头部按 heading / speed 推进
-    fish.heading = WrapAngle(fish.heading + fish.turn_rate * dt_sec);
-    fish.node_x[0] += std::cosf(fish.heading) * fish.speed * dt_sec;
-    fish.node_y[0] += std::sinf(fish.heading) * fish.speed * dt_sec;
+    /* 2. 急转时支点从鼻尖向胸鳍移动，让鱼头主动划弧，减小尾部横扫。 */
+    const float curl = std::clamp((std::fabs(fish.turn_rate) - 0.65f) * 0.60f, 0.0f, 1.0f);
+    const float pivot_px = seg_len * curl;
+    const float yaw = fish.turn_rate * dt_sec;
+    const float mid_heading = fish.heading + 0.5f * yaw;
+    const float ca = std::cosf(mid_heading);
+    const float sa = std::sinf(mid_heading);
+    fish.heading = WrapAngle(fish.heading + yaw);
+    fish.node_x[0] += ca * fish.speed * dt_sec - sa * pivot_px * yaw;
+    fish.node_y[0] += sa * fish.speed * dt_sec + ca * pivot_px * yaw;
 
-    // 3. 跟随路径 + 柔和回直 + 同向曲率平滑，杜绝前后节反向拐点拧成麻花
+    /* 3. 急转时放宽中后段曲率，保留颈部限幅。 */
     const float straighten = std::max(0.0f, 1.0f - dt_sec * (1.6f + 0.09f * fish.speed));
+    const float body_limit = kMaxJointRad + 0.105f * curl;
     float prev_ang = fish.heading;
     float joint_diff[kSpineNodes] = {};
 
@@ -124,15 +139,24 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
         const float dy = fish.node_y[i - 1] - fish.node_y[i];
         const float seg_ang = (dx * dx + dy * dy > 1e-5f) ? std::atan2f(dy, dx) : prev_ang;
         float diff = WrapAngle(seg_ang - prev_ang);
-        diff = std::clamp(diff, -kMaxJointRad, kMaxJointRad) * straighten;
+        const float limit = (i <= 2) ? kMaxJointRad : body_limit;
+        diff = std::clamp(diff, -limit, limit) * straighten;
         joint_diff[i] = diff;
         prev_ang = WrapAngle(prev_ang + diff);
+    }
+
+    /* 胸部先弯，尾柄稍后跟上。回正仍由跟随路径逐节完成。 */
+    const float bend = -std::copysign(body_limit, fish.turn_rate);
+    for (int i = 3; i < kSpineNodes; ++i)
+    {
+        const float response = 10.0f - 0.75f * static_cast<float>(i);
+        joint_diff[i] += (bend - joint_diff[i]) * std::min(1.0f, dt_sec * curl * response);
     }
 
     // 轻量相邻曲率低通平滑，消除 S/Z 形残余拧折，重建舒展物理脊柱
     for (int i = 2; i < kSpineNodes; ++i) {
         joint_diff[i] = std::clamp(0.75f * joint_diff[i] + 0.25f * joint_diff[i - 1],
-                                   -kMaxJointRad, kMaxJointRad);
+                                   -body_limit, body_limit);
     }
 
     float base_ang[kSpineNodes];
@@ -153,7 +177,8 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
         fish.target_beat_amp = (0.72f + 0.34f * spd_ratio) * turn_boost;
         fish.target_beat_hz = std::clamp(0.65f + 0.52f * spd_ratio, 0.55f, 2.20f);
     }
-    const float wave_alpha = std::min(1.0f, dt_sec * 2.8f);  // τ ≈ 0.36 s
+    const float wave_response = (fish.state == KoiState::kFeed) ? 5.0f : 2.8f;
+    const float wave_alpha = std::min(1.0f, dt_sec * wave_response);
     fish.beat_amp += (fish.target_beat_amp - fish.beat_amp) * wave_alpha;
     fish.beat_hz += (fish.target_beat_hz - fish.beat_hz) * wave_alpha;
 
@@ -177,7 +202,7 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
         }
     }
 
-    // 5. 关节角度行波重建 render 脊柱 + 最终单节总弯角硬钳制（保证最小曲率半径 >= 28 px）
+    // 5. 关节角度行波重建 render 脊柱 + 最终单节总弯角硬钳制
     const float amp_rad = kBaseAngAmp * fish.beat_amp * turn_wave_scale * shore_amp_scale;
     fish.render_x[0] = fish.node_x[0];
     fish.render_y[0] = fish.node_y[0];
@@ -191,7 +216,8 @@ void StepKoiSpine(KoiFish& fish, float dt_sec, const KoiAssetStore* store) {
         const float phi = amp_rad * env * tail_gain * gfx::FastSin(fish.wave_phase - kWaveNumber * s - extra_lag);
         const float raw_ang = WrapAngle(base_ang[i] + phi);
         float rel_ang = WrapAngle(raw_ang - prev_render_ang);
-        rel_ang = std::clamp(rel_ang, -kMaxRenderJointRad, kMaxRenderJointRad);
+        const float limit = (i <= 2) ? kMaxRenderJointRad : kMaxRenderJointRad + 0.09f * curl;
+        rel_ang = std::clamp(rel_ang, -limit, limit);
         const float seg_ang = WrapAngle(prev_render_ang + rel_ang);
         prev_render_ang = seg_ang;
         fish.render_x[i] = fish.render_x[i - 1] - std::cosf(seg_ang) * seg_len;

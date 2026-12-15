@@ -16,6 +16,8 @@ constexpr const char* kTag = "KoiPond";
 constexpr float kPi = 3.1415927f;
 constexpr float kTwoPi = 6.2831853f;
 constexpr float kFoodNoticePx = 210.0f;
+constexpr float kFoodShoreMarginPx = 15.0f;  /* 给满尺寸鱼头和贴图鼻尖留出进食空间 */
+constexpr float kFoodBehindPenaltyPx = 15.0f;
 constexpr float kFoodCompetitionPx = 26.0f;
 constexpr float kFoodLockRadiusPx = 12.0f;
 constexpr float kTapStartlePx = 18.0f;
@@ -127,12 +129,19 @@ inline bool IsPelletTouchingMouth(float tip_x, float tip_y, float fwd_x, float f
     return along <= max_front && along >= -max_back && lat <= max_lat;
 }
 
-// 局部涟漪以定向天光描出纤细波峰肩部与波谷暗槽，经过阳光斑块时泛起金色碎闪。
+/*
+ * 函数名称：DrawPhysicalRippleBand
+ * 输入参数：画布、水域、可选天光贴图及宽高、圆心与半径像素、强度、单双环和行区间
+ * 返回参数：无
+ * 功能介绍：按光照方向绘制涟漪的亮边、暗槽和碎光
+ * 使用说明：仅修改当前分带内的水面像素
+ */
 IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& store,
                                       const uint8_t* ov_bytes, int ov_w, int ov_h,
                                       float cx, float cy, float radius, float max_radius,
                                       uint8_t peak_alpha, bool double_ring,
-                                      int clip_y0, int clip_y1) {
+                                      int clip_y0, int clip_y1)
+{
     if (radius < 3.0f || peak_alpha < 8) return;
     const float prog = std::clamp(radius / std::max(1.0f, max_radius), 0.0f, 1.0f);
     const float fade = std::min(1.0f, prog * 5.0f) * (1.0f - prog) * (1.0f - prog * 0.35f);
@@ -175,7 +184,7 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
             const float d = std::sqrtf(d2);
             const float rel = d - radius;
             const float u = 1.0f - std::fabs(rel) * inv_hw;
-            const float env = u * u * amp_scale;
+            const float env = u * (1.5f - 0.5f * u) * amp_scale;
             if (env < 0.025f) continue;
             const float shore = store.SamplePixelShoreDistance(x, y);
             if (shore <= 0.0f) continue;
@@ -188,11 +197,11 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
             // 太阳来自右上方 (0.76, -0.65)，仅在波峰肩部描出清脆亮线与暗槽。
             const float sky_dot = (nx * 0.76f - ny * 0.65f);
             const float water = std::min(1.0f, shore / kShoreFadePx);
-            const float shade = wave * (0.24f + 0.76f * sky_dot) * env * water;
+            const float shade = wave * (0.42f + 0.58f * sky_dot) * env * water;
 
             if (shade > 0.035f) {
                 const float shoulder = shade * (1.12f - 0.35f * shade);
-                const uint8_t a = static_cast<uint8_t>(std::min(68.0f, shoulder * 140.0f));
+                const uint8_t a = static_cast<uint8_t>(std::min(86.0f, shoulder * 188.0f));
                 if (a >= 4) row[x] = gfx::AddRgb565(row[x], crest_col, a);
                 if (ov_bytes && sky_dot > 0.72f && wave > 0.60f) {
                     const int ox = std::min(ov_w - 1, (x * ov_w) / w);
@@ -205,7 +214,7 @@ IRAM_ATTR void DrawPhysicalRippleBand(gfx::Canvas& canvas, const KoiAssetStore& 
                     }
                 }
             } else if (shade < -0.025f) {
-                const uint8_t a = static_cast<uint8_t>(std::min(50.0f, (-shade) * 110.0f));
+                const uint8_t a = static_cast<uint8_t>(std::min(42.0f, (-shade) * 80.0f));
                 if (a >= 4) row[x] = gfx::BlendRgb565(row[x], trough_col, a);
             }
         }
@@ -485,18 +494,47 @@ void KoiPondScene::SpawnDriftingLeaf(bool from_edge) {
     lf.lifespan = RandF(28.0f, 44.0f);
 }
 
-void KoiPondScene::OnTouch(int x, int y) {
+/*
+ * 函数名称：OnTouch
+ * 输入参数：x、y 为屏幕触点的像素坐标
+ * 返回参数：无
+ * 功能介绍：将落点修正到可觅食水域，撒粮并激起涟漪
+ * 使用说明：锦鲤池初始化完成后响应点按
+ */
+void KoiPondScene::OnTouch(int x, int y)
+{
     const auto& store = KoiAssetStore::GetInstance();
     float fx = static_cast<float>(x);
     float fy = static_cast<float>(y);
-    for (int step = 0; step < 6; ++step) {
+    for (int step = 0; step < 6; ++step)
+    {
         const float d = store.SampleShoreDistance(fx, fy);
-        if (d >= 10.0f) break;
-        float gx = 0.0f, gy = 0.0f;
+        if (d >= kFoodShoreMarginPx)
+        {
+            break;
+        }
+        float gx = 0.0f;
+        float gy = 0.0f;
         store.SampleShoreGradient(fx, fy, gx, gy);
-        const float push = std::max(6.0f, 12.0f - d);
+        const float push = std::max(6.0f, kFoodShoreMarginPx + 2.0f - d);
         fx = std::clamp(fx + gx * push, 16.0f, static_cast<float>(width_ - 16));
         fy = std::clamp(fy + gy * push, 16.0f, static_cast<float>(height_ - 16));
+    }
+
+    /* 假山边缘的梯度可能指向屏外，受限后仍在岸上时沿触点到池心搜寻。 */
+    if (store.SampleShoreDistance(fx, fy) < kFoodShoreMarginPx)
+    {
+        constexpr int steps = 32;
+        for (int step = 1; step <= steps; ++step)
+        {
+            const float t = static_cast<float>(step) / steps;
+            fx = x + (0.5f * width_ - x) * t;
+            fy = y + (0.5f * height_ - y) * t;
+            if (store.SampleShoreDistance(fx, fy) >= kFoodShoreMarginPx)
+            {
+                break;
+            }
+        }
     }
 
     EmitRipple(fx, fy, 48.0f, 30.0f, 205, true);
@@ -528,7 +566,8 @@ void KoiPondScene::OnTouch(int x, int y) {
         const float dist = RandF(3.0f, 15.0f);
         float px = std::clamp(fx + std::cosf(ang) * dist, 14.0f, static_cast<float>(width_ - 14));
         float py = std::clamp(fy + std::sinf(ang) * dist, 14.0f, static_cast<float>(height_ - 14));
-        if (store.SampleShoreDistance(px, py) < 11.0f) {
+        if (store.SampleShoreDistance(px, py) < kFoodShoreMarginPx)
+        {
             px = fx;
             py = fy;
         }
@@ -624,7 +663,15 @@ void KoiPondScene::MeasureFishAvoidance(FishAvoidance (&avoidance)[kMaxKoi]) con
     }
 }
 
-void KoiPondScene::Update(float dt_sec) {
+/*
+ * 函数名称：Update
+ * 输入参数：dt_sec 为本帧经过的秒数，范围 0 到 0.1
+ * 返回参数：无
+ * 功能介绍：更新锦鲤的游动、追食、成长和水面事件
+ * 使用说明：主循环在渲染前调用，按帧初姿态估算避让
+ */
+void KoiPondScene::Update(float dt_sec)
+{
     elapsed_sec_ += dt_sec;
     const auto& store = KoiAssetStore::GetInstance();
 
@@ -679,8 +726,13 @@ void KoiPondScene::Update(float dt_sec) {
         }
         p.vx *= pellet_drag;
         p.vy *= pellet_drag;
-        p.x += (p.vx + gfx::FastSin(elapsed_sec_ * 1.7f + p.phase) * 1.3f) * dt_sec;
-        p.y += (p.vy + gfx::FastSin(elapsed_sec_ * 1.4f + p.phase + 1.3f) * 1.0f) * dt_sec;
+        const float px = p.x + (p.vx + gfx::FastSin(elapsed_sec_ * 1.7f + p.phase) * 1.3f) * dt_sec;
+        const float py = p.y + (p.vy + gfx::FastSin(elapsed_sec_ * 1.4f + p.phase + 1.3f)) * dt_sec;
+        if (store.SampleShoreDistance(px, py) >= kFoodShoreMarginPx)
+        {
+            p.x = px;
+            p.y = py;
+        }
         has_food = true;
     }
 
@@ -721,11 +773,11 @@ void KoiPondScene::Update(float dt_sec) {
             f.target_scale = std::max(kMinKoiScale, f.target_scale - kHungerShrinkStep);
         }
 
-        // 所有察觉饵料的鱼都可追食，只在近处轻微偏向竞争较少的颗粒。
+        /* 视野内同时考虑距离、鱼嘴朝向和近处竞争。 */
         f.spook_timer = std::max(0.0f, f.spook_timer - dt_sec);
         int food_idx = -1;
         float best_d2 = 0.0f;
-        float best_score = kFoodNoticePx * kFoodNoticePx;
+        float best_score = 0.0f;
         if (has_food && f.spook_timer <= 0.0f) {
             for (int p = 0; p < kMaxPellets; ++p) {
                 const auto& food = pellets_[p];
@@ -733,12 +785,17 @@ void KoiPondScene::Update(float dt_sec) {
                 const float dx = food.x - prev_tip_x;
                 const float dy = food.y - prev_tip_y;
                 const float d2 = dx * dx + dy * dy;
-                float score = d2;
+                /* 距离接近时优先选择嘴前的颗粒，避免为身后略近的一粒反复掉头。 */
+                const float ahead = dx * prev_fwd_x + dy * prev_fwd_y;
+                const float behind = std::max(0.0f, -ahead);
+                float score = d2 + std::min(kFoodBehindPenaltyPx * kFoodBehindPenaltyPx,
+                                            behind * behind);
                 if (d2 >= kFoodLockRadiusPx * kFoodLockRadiusPx && d2 < 46.0f * 46.0f) {
                     const int others = food_competitors[p] - (d2 < kFoodCompetitionPx * kFoodCompetitionPx);
                     score += 55.0f * std::max(0, others);
                 }
-                if (score < best_score) {
+                if (d2 < kFoodNoticePx * kFoodNoticePx && (food_idx < 0 || score < best_score))
+                {
                     food_idx = p;
                     best_d2 = d2;
                     best_score = score;
@@ -808,19 +865,21 @@ void KoiPondScene::Update(float dt_sec) {
         const float body_len = 108.0f * f.scale * (1.0f - f.depth * 0.13f);
         float desired_ang = f.heading;
         bool braking_for_food = false;
-        float food_approach = 0.0f;
+        float food_dist = 0.0f;
 
         if (food_idx >= 0) {
             const auto& food = pellets_[food_idx];
             const float dx = food.x - prev_tip_x;
             const float dy = food.y - prev_tip_y;
             desired_ang = std::atan2f(dy, dx);
-            braking_for_food = best_d2 < kFoodBrakePx * kFoodBrakePx;
-            if (best_d2 < 52.0f * 52.0f) {
-                food_approach = 1.0f - std::sqrtf(best_d2) / 52.0f;
-            }
+            food_dist = std::sqrtf(best_d2);
+            braking_for_food = food_dist < kFoodBrakePx;
         } else {
             // 松散结伴跟随：约 22% 概率跟随附近同深度领头鱼尾后 0.6 L
+            if (f.state == KoiState::kTurn)
+            {
+                f.leader_idx = -1;
+            }
             if (f.leader_idx >= 0) {
                 f.leader_timer -= dt_sec;
                 const auto& ld = koi_[f.leader_idx];
@@ -863,32 +922,40 @@ void KoiPondScene::Update(float dt_sec) {
         }
 
         const bool feeding = f.state == KoiState::kFeed;
-        const bool close_to_food = feeding && food_idx >= 0 && best_d2 < 26.0f * 26.0f;
-        const float aim_gain = close_to_food ? 2.65f : 1.65f;
-        float desired_turn = WrapAngle(desired_ang - f.heading) * aim_gain;
+        const float close_fade = feeding ? Smoothstep(8.0f, 30.0f, food_dist) : 1.0f;
+        float aim_err = WrapAngle(desired_ang - f.heading);
+        /* 正后方目标跨过 ±π 时延续已开始的转向，避免左右反复切换。 */
+        if (feeding && std::fabs(aim_err) > 2.80f && std::fabs(f.turn_rate) > 0.4f)
+        {
+            aim_err = std::copysign(std::fabs(aim_err), f.turn_rate);
+        }
+        const float aim_gain = feeding ? 6.0f - 2.5f * close_fade : 1.65f;
+        float desired_turn = aim_err * aim_gain;
 
         // 抢食保持朝向食物，临门咬食阶段淡出鱼间避让防止同伴挤偏嘴位。
         const auto& avoid = avoidance[i];
-        const float close_fade = (feeding && food_idx >= 0)
-            ? std::clamp((std::sqrtf(best_d2) - 8.0f) / 16.0f, 0.0f, 1.0f)
-            : 1.0f;
         const float urgency = std::clamp((avoid.brake - 0.16f) / 0.60f, 0.0f, 1.0f);
-        const float yield_turn = avoid.turn * (feeding ? (0.40f + 0.60f * urgency) * close_fade : 1.0f);
+        const float yield_turn = avoid.turn *
+            (feeding ? (0.23f + 0.38f * urgency) * close_fade : 1.0f);
         desired_turn = desired_turn * (1.0f - std::fabs(yield_turn)) + 1.7f * yield_turn;
 
         // 4.6 单向锁定施密特回差 SDF 避岸转向（消除边角左右横跳抽搐与急拧麻花）
         // 池塘 SDF 最大饱和距离为 63.5 px，对大体型鱼封顶探测/安全距离确保在池心仍能正常解锁转向。
         const float ca_h = std::cosf(f.heading);
         const float sa_h = std::sinf(f.heading);
-        const float mid_probe = std::min(34.0f, 0.48f * body_len);
-        const float probe_dist = std::min(62.0f, 0.90f * body_len);
+        /* 追食按当前速度预判，避免远探点越过饵料后把浅滩误判为必须绕开的障碍。 */
+        const float probe_dist = feeding
+            ? std::min(12.0f + 0.55f * f.speed, food_dist)
+            : std::min(62.0f, 0.90f * body_len);
+        const float mid_probe = feeding ? 0.5f * probe_dist : std::min(34.0f, 0.48f * body_len);
         const float probe_x = hx + ca_h * probe_dist;
         const float probe_y = hy + sa_h * probe_dist;
         const float d_head = store.SampleShoreDistance(hx, hy);
         const float d_mid = store.SampleShoreDistance(hx + ca_h * mid_probe, hy + sa_h * mid_probe);
         const float d_probe = store.SampleShoreDistance(probe_x, probe_y);
         const float d_eff = std::min({d_probe, d_mid + 3.0f, d_head + 6.0f});
-        const float safe_dist = std::min(50.0f, 0.92f * body_len);
+        const float safe_dist = feeding ? 12.0f + 8.0f * f.scale
+                                        : std::min(50.0f, 0.92f * body_len);
 
         if (d_eff > safe_dist + 10.0f) {
             f.avoid_dir = 0;
@@ -947,8 +1014,7 @@ void KoiPondScene::Update(float dt_sec) {
                 }
                 const float shore_turn = err * (1.40f + 0.75f * w);
                 // 饵料在浅滩时，临近入口允许更贴岸；实际全身边界约束仍生效。
-                const float headroom = std::clamp((d_head - 8.0f) / 6.0f, 0.0f, 1.0f);
-                const float steer_w = w * (1.0f - 0.80f * food_approach * headroom);
+                const float steer_w = feeding ? w * close_fade : w;
                 desired_turn = desired_turn * (1.0f - steer_w) + shore_turn * steer_w;
                 if (w > 0.25f) {
                     f.wander_angle *= (1.0f - w * 0.55f);
@@ -956,24 +1022,30 @@ void KoiPondScene::Update(float dt_sec) {
             }
         }
 
-        // 4.7 严格速度受限最小转弯半径（r_min = 0.62 L，封顶 50 px；临门对准食物时适度收紧确保咬中）
+        /* 4.7 巡游按弧线跟随，掉头和抢食由胸鳍辅助，低速也能转过身。 */
         const float small_ratio = std::clamp(
             (kMaxKoiScale - f.scale) / (kMaxKoiScale - kMinKoiScale), 0.0f, 1.0f);
-        float r_min = std::min(50.0f, 0.62f * body_len);
-        const bool turning_to_food = feeding && f.avoid_dir == 0;
-        if (turning_to_food && close_to_food) {
-            r_min = std::min(r_min, 24.0f);
+        const bool pivot = f.state == KoiState::kTurn;
+        const float cruise_radius = std::min(35.0f, 0.57f * body_len);
+        float max_turn_rate = std::clamp(f.speed / cruise_radius, 0.32f, 1.35f);
+        float turn_response = 4.2f;
+        if (feeding)
+        {
+            max_turn_rate = 2.55f + 0.45f * small_ratio + 0.55f * (1.0f - close_fade);
+            turn_response = 9.0f + 3.0f * (1.0f - close_fade);
         }
-        const float turn_rate_cap = turning_to_food
-            ? ((close_to_food ? 1.65f : 1.15f) + 0.35f * small_ratio)
-            : 1.05f;
-        const float turn_response = turning_to_food
-            ? ((close_to_food ? 6.5f : 4.0f) + 1.0f * small_ratio)
-            : 3.2f;
-        const float min_turn_floor = (turning_to_food && close_to_food) ? 0.85f : 0.18f;
-        const float max_turn_rate = std::clamp(f.speed / std::max(16.0f, r_min), min_turn_floor, turn_rate_cap);
+        else if (pivot)
+        {
+            max_turn_rate = 2.15f;
+            turn_response = 7.0f;
+        }
         desired_turn = std::clamp(desired_turn, -max_turn_rate, max_turn_rate);
         f.turn_rate += (desired_turn - f.turn_rate) * std::min(1.0f, dt_sec * turn_response);
+
+        /* 侧后方先刹车弯身，对准后才恢复冲刺。近嘴时更早收力。 */
+        const float turn_brake = feeding
+            ? Smoothstep(0.24f, 1.48f, std::fabs(aim_err) + 0.35f * (1.0f - close_fade))
+            : 0.0f;
 
         // 4.8 状态驱动的摆尾频率/幅度、推力-阻力速度耦合、胸鳍目标张角
         float tgt_fin_l = 0.52f;
@@ -1027,13 +1099,21 @@ void KoiPondScene::Update(float dt_sec) {
                 } else {
                     // 体型越小追食摆尾越急促灵动，体型越大越沉稳从容
                     f.target_beat_amp = 1.12f + 0.14f * small_ratio;
-                    f.target_beat_hz = 1.42f + 0.40f * small_ratio;
+                    f.target_beat_hz = 1.60f + 0.22f * small_ratio;
                     tgt_fin_l = 0.34f;
                     tgt_fin_r = 0.34f;
                 }
                 break;
         }
 
+        if (feeding)
+        {
+            const float rudder = Smoothstep(0.35f, 2.0f, std::fabs(f.turn_rate));
+            const float inner = 1.16f * rudder;
+            const float outer = 0.30f * rudder;
+            tgt_fin_l = tgt_fin_l * (1.0f - rudder) + (f.turn_rate > 0.0f ? outer : inner);
+            tgt_fin_r = tgt_fin_r * (1.0f - rudder) + (f.turn_rate > 0.0f ? inner : outer);
+        }
         if (depth_changing) {
             f.target_beat_amp *= 1.12f;
         }
@@ -1057,13 +1137,13 @@ void KoiPondScene::Update(float dt_sec) {
         constexpr float kBoostRange2 = kFoodFullBoostPx * kFoodFullBoostPx - kBoostStart2;
         const float pursuit = feeding ? std::clamp((best_d2 - kBoostStart2) / kBoostRange2, 0.0f, 1.0f) : 0.0f;
         // 起步的推力和摆尾增量一起淡出，近食或避让时提前收力。
-        const float boost = pursuit * (1.0f - brake);
+        const float boost = pursuit * (1.0f - brake) * (1.0f - turn_brake);
         const float start_boost = boost * std::max(0.0f, f.state_timer / kFeedStartSeconds);
         f.target_beat_amp += kFoodStartTailBoost * start_boost;
 
         // 推力-阻力速度模型：摆尾强推力大，滑行时推力消失自然减速；追食时体型越小推进越快
         const float size_factor = 1.12f - f.scale * 0.25f;
-        const float feed_size_scale = (feeding && !braking_for_food) ? (0.94f + 0.14f * small_ratio) : 1.0f;
+        const float feed_size_scale = (feeding && !braking_for_food) ? (1.03f + 0.05f * small_ratio) : 1.0f;
         const float c_thrust = 24.6f * size_factor * feed_size_scale;
         constexpr float c_drag = 1.45f;
         const float thrust_gain = kFoodThrustBoost * boost + kFoodStartThrustBoost * start_boost;
@@ -1072,6 +1152,14 @@ void KoiPondScene::Update(float dt_sec) {
         const float speed_limit = brake > 0.0f ? 54.0f - 47.0f * brake : f.speed;
         if (f.speed > speed_limit) {
             f.speed += (speed_limit - f.speed) * std::min(1.0f, 5.0f * dt_sec);
+        }
+
+        if (feeding)
+        {
+            const float approach_limit = 6.0f + 1.45f * food_dist;
+            const float corner_limit = 54.0f - 48.0f * turn_brake;
+            const float limit = std::min(approach_limit, corner_limit);
+            f.speed -= std::max(0.0f, f.speed - limit) * std::min(1.0f, 9.0f * dt_sec);
         }
 
         // 推进骨骼并在物理脊柱与渲染脊柱的全 10 个节点上执行 SDF 防穿模约束（绝不甩尾穿岸）
@@ -1223,7 +1311,15 @@ void KoiPondScene::InitSurfaceTiles(const KoiAssetStore& store) {
     }
 }
 
-void KoiPondScene::InitOverheadMap(const KoiAssetStore& store) {
+/*
+ * 函数名称：InitOverheadMap
+ * 输入参数：store 提供池岸距离场
+ * 返回参数：无
+ * 功能介绍：生成树冠、天空及阳光分布贴图
+ * 使用说明：场景初始化时调用，分配失败时跳过水面倒影
+ */
+void KoiPondScene::InitOverheadMap(const KoiAssetStore& store)
+{
     const size_t bytes = static_cast<size_t>(kOverheadWidth) * kOverheadHeight * sizeof(OverheadTexel);
     if (!overhead_map_) {
         // 120×90×2 = 21.6 KB 常驻内部 SRAM：保留清透晴空天窗与幽绿树冠双色层次且零 PSRAM 访问。
@@ -1257,8 +1353,8 @@ void KoiPondScene::InitOverheadMap(const KoiAssetStore& store) {
             const float ry = 0.8f * wx + 0.6f * wy;
             const float holes = FbmNoise(rx * 3.1f + 7.0f, ry * 3.1f + 7.0f, 3)
                               + 0.22f * (ValueNoise2D(wx * 11.0f + 2.0f, wy * 11.0f + 2.0f) - 0.5f);
-            // 更清脆的枝叶边缘过渡（0.43..0.59），天窗更透亮、树荫更沉稳
-            float leaf = Smoothstep(0.43f, 0.59f, holes + (1.0f - open) * 0.52f);
+            /* 保留树荫，扩大池心能映出天空的过渡带。 */
+            float leaf = Smoothstep(0.42f, 0.68f, holes + (1.0f - open) * 0.36f);
 
             // 池岸与四角垂荫自然收暗（hush），池心留出清亮天窗
             const float shore = store.SamplePixelShoreDistance(sx, sy);
@@ -1287,14 +1383,22 @@ void KoiPondScene::InitOverheadMap(const KoiAssetStore& store) {
     }
 }
 
-void KoiPondScene::PrepareWaterSurface(RenderSnapshot& snap) const {
-    // 每帧满帧平滑推进（绝不降频跳格），21×16 网格（336 点）耗时 < 0.9 ms，丝滑且极快。
+/*
+ * 函数名称：PrepareWaterSurface
+ * 输入参数：snap 用于保存本帧时间、微风偏移和坡度网格
+ * 返回参数：无
+ * 功能介绍：合成风浪与贴近水面的锦鲤引起的分水波
+ * 使用说明：分带渲染开始前调用一次，随后双核只读
+ */
+void KoiPondScene::PrepareWaterSurface(RenderSnapshot& snap) const
+{
+    /* 微风偏移保留 6 位小数，与波面斜率合并后再取整，避免整片树影同步跳动。 */
     const float t = elapsed_sec_;
     snap.surface_time = t;
-    snap.breeze_dx = static_cast<int>(std::lroundf(1.6f * gfx::FastSin(t * 0.29f)));
-    snap.breeze_dy = static_cast<int>(std::lroundf(1.3f * gfx::FastSin(t * 0.24f + 1.57f)));
+    snap.breeze_dx = static_cast<int>(std::lroundf(1.6f * 64.0f * gfx::FastSin(t * 0.29f)));
+    snap.breeze_dy = static_cast<int>(std::lroundf(1.3f * 64.0f * gfx::FastSin(t * 0.24f + 1.57f)));
 
-    // 4 组非正交弯曲连续行波 + 缓慢漂移的阵风包络 gust，16×16 块内双线性插值丝滑无折角。
+    /* 四组不同方向的行波和缓慢移动的阵风。 */
     for (int row = 0; row <= kSurfaceRows; ++row) {
         const float py = (static_cast<float>(row * kSurfaceTileSize) / 240.0f - 0.5f) * 2.2f;
         for (int col = 0; col <= kSurfaceCols; ++col) {
@@ -1321,11 +1425,63 @@ void KoiPondScene::PrepareWaterSurface(RenderSnapshot& snap) const {
             snap.slope_y[row][col] = static_cast<int16_t>(std::clamp(gy * gust * 144.0f, -224.0f, 224.0f));
         }
     }
+
+    /* 浅水鱼从两肩向后分水，局部改变倒影和碎光，共用双核渲染前的坡度网格。 */
+    for (const auto& fish : koi_)
+    {
+        if (!fish.active || fish.depth >= 0.40f || fish.speed <= 10.0f)
+        {
+            continue;
+        }
+        const float strength = Smoothstep(10.0f, 36.0f, fish.speed) *
+            (1.0f - Smoothstep(0.08f, 0.40f, fish.depth));
+        const float hx = fish.render_x[0];
+        const float hy = fish.render_y[0];
+        const float fx = std::cosf(fish.heading);
+        const float fy = std::sinf(fish.heading);
+        const float length = 26.0f + 24.0f * fish.scale;
+        const float reach = length + 12.0f;
+        const int left = std::max(0, static_cast<int>((hx - reach) / kSurfaceTileSize));
+        const int right = std::min(kSurfaceCols, static_cast<int>((hx + reach) / kSurfaceTileSize));
+        const int top = std::max(0, static_cast<int>((hy - reach) / kSurfaceTileSize));
+        const int bottom = std::min(kSurfaceRows, static_cast<int>((hy + reach) / kSurfaceTileSize));
+        for (int row = top; row <= bottom; ++row)
+        {
+            for (int col = left; col <= right; ++col)
+            {
+                const float dx = col * kSurfaceTileSize - hx;
+                const float dy = row * kSurfaceTileSize - hy;
+                const float back = -(dx * fx + dy * fy);
+                if (back <= -12.0f || back >= length)
+                {
+                    continue;
+                }
+                const float side = dy * fx - dx * fy;
+                const float edge = std::fabs(side) - (9.0f * fish.scale + 0.45f * back);
+                const float ridge = std::max(0.0f, 1.0f - std::fabs(edge) / 15.0f);
+                const float envelope = Smoothstep(-12.0f, 4.0f, back) * (1.0f - back / length);
+                const float slope = 105.0f * strength * ridge * envelope;
+                const float lateral = slope * std::clamp(side * 0.125f, -1.0f, 1.0f);
+                auto& sx = snap.slope_x[row][col];
+                auto& sy = snap.slope_y[row][col];
+                sx = std::clamp(sx + static_cast<int>(0.45f * fx * slope - fy * lateral), -224, 224);
+                sy = std::clamp(sy + static_cast<int>(0.45f * fy * slope + fx * lateral), -224, 224);
+            }
+        }
+    }
 }
 
+/*
+ * 函数名称：RenderWaterSurfaceBand
+ * 输入参数：snap 为帧快照，store 为资源库，行范围左闭右开
+ * 返回参数：无
+ * 功能介绍：根据波面斜率采样树影和天光，合成水面倒影
+ * 使用说明：鱼体绘制后调用，按水平相邻两像素混色
+ */
 IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
                                                   const KoiAssetStore& store,
-                                                  int clip_y0, int clip_y1) const {
+                                                  int clip_y0, int clip_y1) const
+{
     if (!overhead_map_) return;
     auto& canvas = *snap.canvas;
     const int width = canvas.width();
@@ -1348,7 +1504,7 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
         const auto& sy1_row = snap.slope_y[grid_y + 1];
         const uint8_t* const bayer_row = kBayer4[y & 3];
         // 映射到 120×90 贴图纵坐标: y * 90 / 240 = y * 3 / 8
-        const int base_oy = ((y * 3) >> 3) + breeze_dy;
+        const int base_oy = y * 24 + breeze_dy;
 
         for (int col = 0; (col << 4) < x_limit; ++col) {
             const SurfaceTile tile = surface_tiles_[grid_y][col];
@@ -1373,8 +1529,8 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
                 const int ny = sy_acc >> 8;
 
                 // 1. 连续坡度流畅扭曲采样 120×90 头顶“晴空天窗 + 幽绿树影”贴图
-                int ox = ((x * 3) >> 3) + ((nx * 3) >> 6) + breeze_dx;
-                int oy = base_oy + ((ny * 3) >> 6);
+                int ox = (x * 24 + nx * 3 + breeze_dx) >> 6;
+                int oy = (base_oy + ny * 3) >> 6;
                 if (ox < 0) ox = 0; else if (ox >= kOverheadWidth) ox = kOverheadWidth - 1;
                 if (oy < 0) oy = 0; else if (oy >= kOverheadHeight) oy = kOverheadHeight - 1;
                 const OverheadTexel ov = overhead[oy * kOverheadWidth + ox];
@@ -1400,11 +1556,14 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
                 // 2. 基础菲涅耳权重与清透双色倒影（迎光波峰带银青光泽，背光波谷微沉）
                 const int inv_leaf = 255 - leaf;
                 const int slope2 = (nx * nx + ny * ny) >> 10;  // 0..~48
-                const int open_factor = 48 + ((inv_leaf * 13) >> 4);  // 48..255
-                int base_fresnel = (12 + (slope2 > 48 ? 48 : slope2)) * open_factor >> 8;
+                const int open_factor = 64 + ((inv_leaf * 12) >> 4);
+                int base_fresnel = (16 + std::min(48, slope2)) * open_factor >> 8;
                 if (sun_dot > 10) {
                     // 迎光波面肩部光泽强化，拉开流动立体起伏感
-                    base_fresnel += ((sun_dot - 10) * (open_factor + 32)) >> 9;
+                    base_fresnel += ((sun_dot - 10) * (open_factor + 48)) >> 9;
+                    /* 光斑内的迎光波峰更亮，与星点共用同一太阳方向。 */
+                    const int sun4 = ov.sky_sun & 15;
+                    base_fresnel += (std::max(0, sun_dot - 36) * sun4) >> 5;
                 } else if (sun_dot < -12) {
                     // 背光波谷轻微收敛，对比更清透
                     base_fresnel -= ((-sun_dot - 12) * open_factor) >> 11;
@@ -1416,7 +1575,7 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
                 }
                 if (deep_shade && base_fresnel < 4) continue;
 
-                int sky_boost = 136 + ((sun_dot * 7) >> 2);
+                int sky_boost = 156 + 2 * sun_dot;
                 if (sky_boost < 78) sky_boost = 78;
                 else if (sky_boost > 280) sky_boost = 280;
 
@@ -1426,9 +1585,11 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
                 int sky_r = (sky_lum * 15) >> 8;
                 int sky_g = (sky_lum * 44) >> 8;
                 int sky_b = (sky_lum * 28) >> 8;
-                if (sky_r > 25) sky_r = 25;
-                if (sky_g > 56) sky_g = 56;
-                if (sky_b > 31) sky_b = 31;
+                /* 波峰穿过树隙时映出一线银光，保留背光面的松绿色。 */
+                const int silver = (std::clamp(sun_dot - 48, 0, 48) * (ov.sky_sun & 15)) >> 6;
+                sky_r = std::min(31, sky_r + silver);
+                sky_g = std::min(63, sky_g + silver);
+                sky_b = std::min(31, sky_b + silver);
 
                 // 幽深松绿树冠倒影色
                 const int fol_r = 1 + (sky4 >> 3);
@@ -1484,9 +1645,17 @@ IRAM_ATTR void KoiPondScene::RenderWaterSurfaceBand(const RenderSnapshot& snap,
     }
 }
 
+/*
+ * 函数名称：RenderSunGlintsBand
+ * 输入参数：snap 为帧快照，store 为资源库，行范围左闭右开
+ * 返回参数：无
+ * 功能介绍：在迎光的波面和涟漪上叠加碎光
+ * 使用说明：水面倒影完成后调用，仅写入当前分带
+ */
 IRAM_ATTR void KoiPondScene::RenderSunGlintsBand(const RenderSnapshot& snap,
                                                  const KoiAssetStore& store,
-                                                 int clip_y0, int clip_y1) const {
+                                                 int clip_y0, int clip_y1) const
+{
     if (!overhead_map_) return;
     auto& canvas = *snap.canvas;
     const int w = canvas.width();
@@ -1500,9 +1669,9 @@ IRAM_ATTR void KoiPondScene::RenderSunGlintsBand(const RenderSnapshot& snap,
     constexpr int kCellH = 11;
     const float t = snap.surface_time;
 
-    constexpr int kTargetNx = 60;
-    constexpr int kTargetNy = -44;
-    constexpr int kGlintWin2 = 880;
+    constexpr int kTargetNx = -60;
+    constexpr int kTargetNy = 44;
+    constexpr int kGlintWin2 = 1550;
     const uint16_t core_col = gfx::Rgb565(255, 250, 226);
     const uint16_t halo_col = gfx::Rgb565(220, 232, 214);
 
@@ -1572,9 +1741,9 @@ IRAM_ATTR void KoiPondScene::RenderSunGlintsBand(const RenderSnapshot& snap,
             if (d2 >= kGlintWin2) continue;
 
             const float u = 1.0f - static_cast<float>(d2) * (1.0f / static_cast<float>(kGlintWin2));
-            const float pulse = 0.50f + 0.50f * gfx::FastSin(t * (2.3f + (hsh & 7U) * 0.32f) + phase);
+            const float pulse = 0.64f + 0.36f * gfx::FastSin(t * (2.3f + (hsh & 7U) * 0.32f) + phase);
             const float peak = u * u * u * pulse * (static_cast<float>(sun4) * (1.0f / 15.0f));
-            const int core_a = static_cast<int>(std::min(235.0f, peak * 460.0f));
+            const int core_a = static_cast<int>(std::min(235.0f, peak * 410.0f));
             if (core_a < 26) continue;
 
             pixels[py * w + px] = gfx::AddRgb565(pixels[py * w + px], core_col, static_cast<uint8_t>(core_a));
